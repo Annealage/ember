@@ -56,7 +56,7 @@ whether or not the session it arrives on has advertised it.
 
 **Results.** Text and image content passes through; any other kind is left
 out, with a line saying so. A remote ``isError`` is a failed call (``fail``'s
-shape), and a remote that cannot be reached, answers with an error or does
+shape; a JSON error object contributes fixed text for an allowlisted code only), and a remote that cannot be reached, answers with an error or does
 not answer in time gives a failed call whose message says which, and what to
 do. Everything a remote returns is untrusted input, like any tool result:
 nothing here reads it as an instruction. A remote's ``initialize``
@@ -885,6 +885,7 @@ _REMOTE_ISSUES = {
     "list_type": "Expected an array",
     "dict_type": "Expected an object",
     "enum": "A field is not an allowed value",
+    "out_of_bounds": "A value is outside the allowed bounds",
     "additionalProperties": "An undeclared field was supplied",
     "extra_forbidden": "An undeclared field was supplied",
 }
@@ -943,17 +944,63 @@ def _remote_issues(result, fields, *, data=None):
     return issues, truncated
 
 
+#: Error codes a remote's JSON error object may carry, each with the fixed text the model
+#: gets. Nothing else of the object reaches the model, so no server string is forwarded.
+_REMOTE_ERROR_CODES = {
+    "invalid_request": "The request was invalid",
+    "not_found": "The requested item was not found",
+    "out_of_range": "A value is outside the allowed range",
+}
+
+#: Exact server messages with a fixed, more specific text. A message that differs in any
+#: character (as one echoing input would) is not matched.
+_REMOTE_ERROR_MESSAGES = {
+    "bbox is outside sheet bounds": "The bbox is outside the sheet bounds",
+}
+
+
+def _error_envelope(text):
+    """Fixed text for a JSON error object, or ``""`` when it is not a recognised one.
+
+    The ``error`` (or ``code``) member, at the top level or inside an ``error`` object, must
+    be an allowlisted code, and the ``message`` is used only as a key into a table of known
+    messages. The server's own strings are never copied into the result."""
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(document, dict):
+        return ""
+    holder = document["error"] if isinstance(document.get("error"), dict) else document
+    code = holder.get("code") if holder is not document else document.get("error")
+    if code is None and holder is document:
+        code = document.get("code")
+    if not isinstance(code, str) or code not in _REMOTE_ERROR_CODES:
+        return ""
+    message = holder.get("message")
+    fixed = _REMOTE_ERROR_MESSAGES.get(message) if isinstance(message, str) else None
+    return fixed or _REMOTE_ERROR_CODES[code]
+
+
 def _error_text(result):
-    """The server's own error text from a tool result, whitespace collapsed."""
+    """The error text a tool result may pass on, whitespace collapsed.
+
+    One text block that is a JSON object yields only fixed text for an allowlisted code
+    (``_error_envelope``). Otherwise the blocks are plain prose, and prose containing a
+    brace or bracket anywhere is dropped, so JSON cannot be carried in a later block or after
+    a prose prefix."""
     parts = [b.text for b in result.content if isinstance(b, types.TextContent) and b.text]
-    return " ".join(" ".join(parts).split())
+    if len(parts) == 1 and parts[0].lstrip()[:1] == "{" and len(parts[0]) <= 65536:
+        return " ".join(_error_envelope(parts[0]).split())
+    text = " ".join(" ".join(parts).split())
+    return "" if re.search(r"[{}\[\]]", text) else text
 
 
 def _result(server_name, tool_name, result, diagnostic_fields=(), read_only=False):
     if result.is_error:
         issues, truncated = _remote_issues(result, diagnostic_fields)
-        # Recognised structural issues already say what is wrong, and a document
-        # of fields can carry candidate values; only plain prose passes through.
+        # Recognised structural issues already say what is wrong. A JSON document
+        # can carry candidate values, so it yields only fixed text for known codes.
         text = "" if issues else _error_text(result)
         if text[:1] in "{[":
             text = ""

@@ -1246,6 +1246,74 @@ def test_a_structured_or_secret_bearing_error_is_not_passed_through():
     assert "abc123" not in out and "http://h" not in out
 
 
+def _json_error(doc):
+    return json.loads(_text(remote_module._result("datum", "t", _error_result(json.dumps(doc)))))
+
+
+def test_the_known_bbox_error_maps_to_a_fixed_message():
+    out = _json_error(
+        {"error": "invalid_request", "message": "bbox is outside sheet bounds", "input": "x"}
+    )
+    assert out["issues"][0] == {
+        "location": [],
+        "code": "remote_error",
+        "message": "The bbox is outside the sheet bounds",
+    }
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"error": "invalid_request", "message": "bad value sk-live-1234 for bbox"},
+        {"error": "invalid_request", "message": "bbox is outside sheet bounds sk-live-1234"},
+        {"error": {"code": "invalid_request", "message": "token sk-live-1234"}},
+        {"error": "invalid_request", "message": "x", "input": "sk-live-1234", "d": {"v": [1]}},
+    ],
+)
+def test_an_unknown_message_or_extra_field_never_reaches_the_model(doc):
+    out = _json_error(doc)
+    assert "sk-live" not in json.dumps(out) and "bad value" not in json.dumps(out)
+    assert out["issues"][0]["message"] == "The request was invalid"
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"error": "sk-live-1234", "message": "bbox is outside sheet bounds"},
+        {"error": {"code": "sk-live-1234", "message": "x"}},
+        {"code": "tenant-acme-secret", "message": "x"},
+    ],
+)
+def test_an_arbitrary_error_code_is_not_forwarded(doc):
+    out = _json_error(doc)
+    assert "sk-live" not in json.dumps(out) and "acme" not in json.dumps(out)
+    assert out["issues"][0]["message"] == "Remote tool reported an error"
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        ["validation failed:", '{"error": "invalid_request", "input": "sk-live-1234"}'],
+        ['{"error": "invalid_request", "input": "sk-live-1234"}', "validation failed:"],
+        ['validation failed: {"error": "invalid_request", "input": "sk-live-1234"}'],
+        ['{"error": "invalid_request"}', '{"input": "sk-live-1234"}'],
+        ["rejected: [sk-live-1234]"],
+    ],
+)
+def test_json_in_any_block_or_after_prose_is_not_forwarded(blocks):
+    result = types.CallToolResult(
+        is_error=True, content=[types.TextContent(type="text", text=b) for b in blocks]
+    )
+    out = _text(remote_module._result("datum", "t", result))
+    assert "sk-live" not in out
+
+
+@pytest.mark.parametrize("doc", ["[1]", '{"message": "a"', '{"detail": "plain"}', '{"error": 5}'])
+def test_a_json_error_that_is_not_a_known_envelope_gives_none(doc):
+    out = json.loads(_text(remote_module._result("datum", "t", _error_result(doc))))
+    assert out["issues"][0]["message"] == "Remote tool reported an error"
+
+
 @pytest.mark.asyncio
 async def test_a_remote_session_allows_a_response_larger_than_the_sdk_default(monkeypatch):
     seen = {}
