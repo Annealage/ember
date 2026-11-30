@@ -66,10 +66,12 @@ because a remote's own advice on using its tools is what they are for.
 **Projecting a result before delivery.** A bus may carry an async
 ``remote_result_projector(server_name, tool_name, args, raw)`` that replaces the
 content a model receives from a successful read-grade call. ``raw`` is a copy of
-``{"content", "structured_content", "is_error"}`` where ``content`` is what
-would have been delivered and ``structured_content`` is the server's own
-structured result, which ``_result`` otherwise reads only when there is no
-content. It returns replacement text/image blocks, or ``None`` to deliver the
+``{"content", "structured_content", "original_content_types", "is_error"}`` where
+``content`` is what would have been delivered and ``structured_content`` is the
+server's own structured result, which ``_result`` otherwise reads only when there
+is no content. ``original_content_types`` lists the MCP ``type`` of each block the
+server sent, read before conversion and without any values, so a projector can tell
+server text from an omission notice ``_result`` added for an unsupported block. It returns replacement text/image blocks, or ``None`` to deliver the
 usual content. The projection runs before ``remote_result_observer``, so the
 observer receives, and a receipt describes, exactly what the model gets. Writes,
 view-grade calls and failed results never reach it. An exception, an invalid
@@ -860,6 +862,7 @@ async def _delivered(server, name, result, diagnostic_fields, projector, read_on
     raw = {
         "content": copy.deepcopy(delivered["content"]),
         "structured_content": copy.deepcopy(result.structured_content),
+        "original_content_types": [getattr(block, "type", None) for block in result.content],
         "is_error": False,
     }
     try:

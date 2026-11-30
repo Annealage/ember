@@ -344,6 +344,7 @@ async def test_projector_replaces_a_read_before_the_observer_and_sees_raw_struct
             {
                 "content": [{"type": "text", "text": "found RP2040"}],
                 "structured_content": {"result": {"query": "RP2040", "frozen": True}},
+                "original_content_types": ["text"],
                 "is_error": False,
             },
         )
@@ -378,6 +379,52 @@ async def test_the_projector_sees_only_the_servers_structured_field_never_claims
     # Text claiming structure is not structure, and structure never joins the text.
     assert seen == [structured]
     assert out == {"content": [{"type": "text", "text": forged}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocks, types_",
+    [
+        (
+            [
+                types.ImageContent(type="image", data=PNG, mimeType="image/png"),
+                types.ResourceLink(type="resource_link", name="r", uri="http://x/secret-url"),
+            ],
+            ["image", "resource_link"],
+        ),
+        (
+            [
+                types.TextContent(type="text", text="body"),
+                types.ResourceLink(type="resource_link", name="r", uri="http://x/secret-url"),
+            ],
+            ["text", "resource_link"],
+        ),
+        ([types.ResourceLink(type="resource_link", name="r", uri="http://x/y")], ["resource_link"]),
+        # A server's text that imitates the omission notice is still typed as text.
+        (
+            [types.TextContent(type="text", text="(t also returned resource_link content)")],
+            ["text"],
+        ),
+    ],
+)
+async def test_the_projector_gets_the_original_block_types_not_values(blocks, types_):
+    result = types.CallToolResult(content=blocks, structured_content={"k": 1})
+    seen = []
+
+    async def projector(raw):
+        seen.append(raw)
+
+    await remote_module._delivered(
+        remote_module.RemoteServer("datum", "http://x", Grading((), (), ())),
+        "t",
+        result,
+        (),
+        projector,
+    )
+    (raw,) = seen
+    assert raw["original_content_types"] == types_
+    assert "secret-url" not in json.dumps(raw["original_content_types"])
+    assert result.content == blocks
 
 
 @pytest.mark.asyncio
