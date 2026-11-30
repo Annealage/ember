@@ -71,12 +71,25 @@ content a model receives from a successful read-grade call. ``raw`` is a copy of
 server's own structured result, which ``_result`` otherwise reads only when there
 is no content. ``original_content_types`` lists the MCP ``type`` of each block the
 server sent, read before conversion and without any values, so a projector can tell
-server text from an omission notice ``_result`` added for an unsupported block. It returns replacement text/image blocks, or ``None`` to deliver the
-usual content. The projection runs before ``remote_result_observer``, so the
-observer receives, and a receipt describes, exactly what the model gets. Writes,
+server text from an omission notice ``_result`` added for an unsupported block.
+
+The projector returns replacement text/image blocks, or ``None`` to deliver the usual
+content, or a ``Projection(blocks, commit)``. ``commit`` is an async no-argument callable
+for a host that records something (a receipt) describing the delivered blocks. It is
+awaited only once the blocks have validated and ``remote_result_observer`` has accepted the
+result, after a yield that lets a cancellation already pending land first, and it is the
+last step that can fail before the result is returned. A ``commit`` failure fails the call as
+below. Delivery to the model is not proved: a cancellation can arrive while ``commit`` is
+running, and ``commit`` can write and then raise, so the host must treat a record as possibly
+made for a result that was not delivered (for example by keeping it unusable until the
+delivery is acknowledged).
+
+The projection runs before ``remote_result_observer``, so the observer receives the
+content the call is about to return, which is what the model gets if delivery completes.
+Writes,
 view-grade calls and failed results never reach it. An exception, an invalid
 return (anything but 1 to ``PROJECTION_MAX_BLOCKS`` text or image blocks within
-``PROJECTION_MAX_BYTES``) or a cancelled run delivers nothing: the call fails
+``PROJECTION_MAX_BYTES``), a failed ``commit`` or a cancelled run delivers nothing to the model: the call fails
 with a fixed message, stage ``projection``, and the projector's own error text
 never reaches the model. Without a projector delivery is unchanged.
 """
@@ -112,6 +125,10 @@ from .tools import (
     host_tool_name,
     namespaced,
 )
+
+#: What a ``remote_result_projector`` may return in place of bare blocks: the blocks to
+#: deliver and an async host callback awaited after they validate and the observer ran.
+Projection = namedtuple("Projection", "blocks commit")
 
 _INVOCATION_OBSERVER = contextvars.ContextVar("remote_invocation_observer", default=None)
 
@@ -613,10 +630,17 @@ def _proxied(server, tool, bus=None):
                     )
         projector = getattr(bus, "remote_result_projector", None)
         project = None
+        commits = []
         if name in server.grading.read and projector is not None:
 
-            def project(raw):
-                return projector(server.name, name, copy.deepcopy(args), raw)
+            async def project(raw):
+                returned = await projector(server.name, name, copy.deepcopy(args), raw)
+                if isinstance(returned, Projection):
+                    if not callable(returned.commit):
+                        raise ValueError("projection commit must be callable")
+                    commits.append(returned.commit)
+                    return returned.blocks
+                return returned
 
         result = await call(
             server,
@@ -642,6 +666,15 @@ def _proxied(server, tool, bus=None):
             except Exception:
                 _record_stage("observer", "failure")
                 return fail("remote result observation failed")
+        if commits and not result.get("is_error"):
+            try:
+                # The last step that can fail. A cancellation already pending lands first; one
+                # during commit, or a commit that writes then raises, can leave a record.
+                await asyncio.sleep(0)
+                await commits[0]()
+            except Exception:
+                _record_stage("projection", "failure")
+                return fail("remote result projection failed")
         return result
 
     return SdkMcpTool(name=name, description=description, input_schema=schema, handler=handler)
@@ -869,7 +902,8 @@ async def _delivered(server, name, result, diagnostic_fields, projector, read_on
         blocks = await projector(raw)
         if blocks is None:
             return delivered
-        return {"content": _projection_blocks(blocks)}
+        content = _projection_blocks(blocks)
+        return {"content": content}
     except Exception:
         _record_stage("projection", "failure")
         return fail("remote result projection failed")

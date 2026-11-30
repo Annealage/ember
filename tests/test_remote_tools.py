@@ -505,6 +505,115 @@ async def test_a_failed_or_invalid_projection_delivers_nothing(fake, bus, tmp_pa
     assert observed == []
 
 
+async def _lookup_with_projection(fake, bus, tmp_path, projector):
+    bus.remote_result_projector = projector
+    return (
+        await _tools(bus, tmp_path, _fake(fake))
+        .remote_tables()["fake"]["lookup"]
+        .handler({"query": "RP2040"})
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_projection_commit_runs_once_after_validation_and_the_observer(fake, bus, tmp_path):
+    order, observed = [], []
+    blocks = [{"type": "text", "text": "frozen"}]
+
+    async def commit():
+        order.append("commit")
+
+    async def projector(*values):
+        order.append("project")
+        return remote_module.Projection(blocks, commit)
+
+    async def observer(*values):
+        order.append("observe")
+        observed.append(values[-1])
+
+    bus.remote_result_observer = observer
+    result = await _lookup_with_projection(fake, bus, tmp_path, projector)
+    assert result == {"content": blocks}
+    assert order == ["project", "observe", "commit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        [{"type": "text", "text": "x"}] * 65,
+        [{"type": "text", "text": "x" * (4 * 1024 * 1024 + 1)}],
+        [{"type": "resource", "text": "x"}],
+        [],
+    ],
+)
+async def test_an_invalid_projection_never_runs_its_commit(fake, bus, tmp_path, blocks):
+    committed = []
+
+    async def commit():
+        committed.append(1)
+
+    async def projector(*values):
+        return remote_module.Projection(blocks, commit)
+
+    result = await _lookup_with_projection(fake, bus, tmp_path, projector)
+    assert result["is_error"] and _text(result) == "remote result projection failed"
+    assert committed == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_commit_delivers_nothing_and_hides_its_error(fake, bus, tmp_path):
+    observed = []
+
+    async def commit():
+        raise RuntimeError("commit-secret")
+
+    async def projector(*values):
+        return remote_module.Projection([{"type": "text", "text": "frozen"}], commit)
+
+    async def observer(*values):
+        observed.append(values)
+
+    bus.remote_result_observer = observer
+    result = await _lookup_with_projection(fake, bus, tmp_path, projector)
+    assert result["is_error"] and _text(result) == "remote result projection failed"
+    assert "commit-secret" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_observation_runs_no_commit(fake, bus, tmp_path):
+    committed = []
+
+    async def commit():
+        committed.append(1)
+
+    async def projector(*values):
+        return remote_module.Projection([{"type": "text", "text": "frozen"}], commit)
+
+    async def observer(*values):
+        raise RuntimeError("observer-secret")
+
+    bus.remote_result_observer = observer
+    result = await _lookup_with_projection(fake, bus, tmp_path, projector)
+    assert result["is_error"] and _text(result) == "remote result observation failed"
+    assert committed == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_pending_before_the_commit_mints_nothing(fake, bus, tmp_path):
+    committed = []
+
+    async def commit():
+        committed.append(1)
+
+    async def projector(*values):
+        asyncio.current_task().cancel()
+        return remote_module.Projection([{"type": "text", "text": "frozen"}], commit)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _lookup_with_projection(fake, bus, tmp_path, projector)
+    assert committed == []
+
+
 @pytest.mark.asyncio
 async def test_a_cancelled_projection_propagates_and_delivers_nothing(fake, bus, tmp_path):
     entered, observed = asyncio.Event(), []
