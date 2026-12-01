@@ -52,6 +52,7 @@ import bisect
 import collections
 import dataclasses
 import json
+import math
 import os
 import sys
 import time
@@ -59,6 +60,127 @@ from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
 from .. import files, product, sessions
+from . import base
+
+# This is a distinct, versioned hosted contract, not a classification of
+# arbitrary wire dictionaries. The producer accepts only these exact classes;
+# the receiving service must independently validate the same schema.
+HOSTED_FEED_VERSION = 1
+HOSTED_FEED_MAX_BYTES = 262144
+HOSTED_FEED_MAX_STRING = 131072
+HOSTED_FEED_MAX_NODES = 4096
+HOSTED_FEED_MAX_DEPTH = 16
+_HOSTED_FEED_FIELDS = {
+    base.UserTurn: (
+        {"turn": int, "blocks": list, "at": int},
+        {
+            "client_id": str,
+            "viewer": str,
+            "by": str,
+            "principal_id": str,
+            "display": str,
+            "automation_source": str,
+            "review_notification_ids": list,
+            "redelivery_of": int,
+        },
+    ),
+    base.TextDelta: ({"turn": int, "text": str, "at": int}, {"viewer": str}),
+    base.ToolUse: (
+        {"turn": int, "tool_use_id": str, "name": str, "input": dict, "at": int},
+        {"viewer": str},
+    ),
+    base.ToolResult: (
+        {"tool_use_id": str, "is_error": bool, "text": str, "at": int},
+        {"viewer": str},
+    ),
+    base.TurnEnd: (
+        {"turn": int, "stop_reason": str, "at": int},
+        {
+            "cost_usd": (int, float),
+            "tokens": dict,
+            "usage_epoch": int,
+            "usage_source": str,
+            "viewer": str,
+        },
+    ),
+}
+
+
+def _validate_feed_json(value):
+    """Reject non-JSON, oversized, cyclic and unbounded nested values."""
+    pending = [(value, 0)]
+    nodes = 0
+    while pending:
+        item, depth = pending.pop()
+        nodes += 1
+        if nodes > HOSTED_FEED_MAX_NODES or depth > HOSTED_FEED_MAX_DEPTH:
+            raise ValueError("hosted feed event exceeds structural limits")
+        if item is None or type(item) is bool:
+            continue
+        if type(item) is int:
+            if not -(1 << 63) <= item < (1 << 63):
+                raise ValueError("hosted feed integer out of range")
+        elif type(item) is float:
+            if not math.isfinite(item):
+                raise ValueError("hosted feed number is not finite")
+        elif type(item) is str:
+            if len(item) > HOSTED_FEED_MAX_STRING or any(
+                "\ud800" <= char <= "\udfff" for char in item
+            ):
+                raise ValueError("invalid hosted feed string")
+        elif type(item) is list:
+            if len(item) > HOSTED_FEED_MAX_NODES - nodes - len(pending):
+                raise ValueError("hosted feed event exceeds structural limits")
+            pending.extend((child, depth + 1) for child in item)
+        elif type(item) is dict:
+            if len(item) * 2 > HOSTED_FEED_MAX_NODES - nodes - len(pending):
+                raise ValueError("hosted feed event exceeds structural limits")
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError("hosted feed object key is not a string")
+                pending.append((key, depth + 1))
+                pending.append((child, depth + 1))
+        else:
+            raise ValueError("hosted feed value is not JSON")
+
+
+def hosted_feed_event(event):
+    """Convert an explicitly supported producer event to a bounded v1 envelope.
+
+    Unknown and private event classes return None, never a classification
+    based on a caller-provided kind. Malformed supported events raise
+    ValueError. The returned JSON snapshot does not share mutable values with
+    the original event. This conversion alone does not persist a feed.
+    """
+    if type(event) not in base.HOSTED_FEED_EVENTS:
+        return None
+    schema = _HOSTED_FEED_FIELDS.get(type(event))
+    if schema is None:
+        return None
+    wire = event.to_wire()
+    required, optional = schema
+    if type(wire) is not dict or wire.get("kind") != type(event).kind:
+        raise ValueError("invalid hosted feed event kind")
+    if not required.keys() <= wire.keys() or wire.keys() - (
+        required.keys() | optional.keys() | {"kind"}
+    ):
+        raise ValueError("invalid hosted feed event fields")
+    for name, expected in (required | optional).items():
+        if name in wire and type(wire[name]) not in (
+            expected if isinstance(expected, tuple) else (expected,)
+        ):
+            raise ValueError("invalid hosted feed field: " + name)
+    if "review_notification_ids" in wire and any(
+        type(item) is not str for item in wire["review_notification_ids"]
+    ):
+        raise ValueError("invalid hosted feed review notification ids")
+    envelope = {"version": HOSTED_FEED_VERSION, "event": wire}
+    _validate_feed_json(envelope)
+    encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > HOSTED_FEED_MAX_BYTES:
+        raise ValueError("hosted feed event exceeds byte limit")
+    return json.loads(encoded)
+
 
 # Bounded history kept in memory for a reconnect to replay without a disk
 # read. 500 events comfortably outlasts a normal reconnect gap (dropped
@@ -184,6 +306,9 @@ class EventLog:
         #: summary (``AgentHolder``) watches them. One that raises is
         #: reported and never stops the append.
         self.observers: list = []
+        #: Optional hosted-feed consumers receive (seq, envelope) only for
+        #: validated producer classes. This hook is not a durable sink.
+        self.hosted_feed_observers: list = []
         self._request_usage: dict = {}
         #: The ``client_id`` of every ``user_turn`` in this session's log, for
         #: ``has_user_turn``; kept by ``_index_history``.
@@ -312,6 +437,59 @@ class EventLog:
         and a ``session_reset`` empties it with the history it indexed."""
         return client_id in self._user_turn_ids
 
+    def rehydrate_hosted(self, records) -> None:
+        """Restore counters from a complete, authenticated central feed snapshot.
+
+        ``records`` contains (native sequence, event wire) pairs in increasing
+        order. The hosted caller must page the central feed to completion before
+        calling this and use central replay, not this log, for hosted history.
+        Local records are only checked for sequence conflicts; they are never
+        used as evidence that a turn or client id was committed.
+        """
+        confirmed = {}
+        ids = set()
+        last_turn = 0
+        previous = 0
+        for seq, wire in records:
+            if type(seq) is not int or seq <= previous or type(wire) is not dict:
+                raise ValueError("invalid hosted feed recovery sequence")
+            _validate_feed_json(wire)
+            kind = wire.get("kind")
+            if type(kind) is not str or kind not in {cls.kind for cls in base.HOSTED_FEED_EVENTS}:
+                raise ValueError("invalid hosted feed recovery event")
+            confirmed[seq] = wire
+            previous = seq
+            if kind in _TURN_KINDS:
+                turn = wire.get("turn")
+                if type(turn) is not int or turn < 0:
+                    raise ValueError("invalid hosted feed recovery turn")
+                last_turn = max(last_turn, turn)
+            if kind == "user_turn" and type(wire.get("client_id")) is str:
+                ids.add(wire["client_id"])
+
+        def check(seq, wire):
+            if seq in confirmed and wire != confirmed[seq]:
+                raise ValueError("hosted feed conflicts with local event sequence")
+
+        for seq, wire in self._ring:
+            check(seq, wire)
+        if self._path is not None and self._path.exists():
+            try:
+                with self._path.open("rb") as stream:
+                    for line in stream:
+                        record = json.loads(line)
+                        if type(record) is not dict:
+                            raise ValueError("invalid local event record")
+                        seq = record.get("seq")
+                        if type(seq) is not int or type(record.get("event")) is not dict:
+                            raise ValueError("invalid local event record")
+                        check(seq, record["event"])
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise ValueError("cannot check local hosted event sequences") from exc
+        self._seq = max(self._seq, previous)
+        self.last_turn = last_turn
+        self._user_turn_ids = ids
+
     def append(self, event) -> int:
         """Assign the next seq to ``event`` and record it. Returns that seq.
 
@@ -350,6 +528,20 @@ class EventLog:
                 observe(wire)
             except Exception as exc:
                 sys.stderr.write("warning: an event log observer failed: %r\n" % (exc,))
+        if self.hosted_feed_observers:
+            try:
+                envelope = hosted_feed_event(event)
+            except ValueError as exc:
+                sys.stderr.write("warning: invalid hosted feed event: %s\n" % (exc,))
+            else:
+                if envelope is not None:
+                    for observe in self.hosted_feed_observers:
+                        try:
+                            observe(seq, envelope)
+                        except Exception as exc:
+                            sys.stderr.write(
+                                "warning: a hosted feed observer failed: %r\n" % (exc,)
+                            )
         return seq
 
     def _index_history(self, seq: int, event: dict, offset: int) -> None:

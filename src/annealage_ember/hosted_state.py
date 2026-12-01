@@ -43,11 +43,14 @@ invoice; the proxy remains the authoritative meter.
 import asyncio
 import collections
 import hashlib
+import json
 import math
 import re
 import sys
 import threading
 import unicodedata
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, List, Optional
 
@@ -447,6 +450,178 @@ class UsageRecorder:
         """Wait (bounded by ``SINK_TIMEOUT``) for the deliveries ``report``
         started, for a caller that is about to leave the event loop."""
         await self._sink.drain()
+
+
+class HostedFeed:
+    """Task-authenticated access to the central project's durable event feed."""
+
+    def __init__(self, url, token, session_id):
+        if not all(isinstance(value, str) and value for value in (url, token, session_id)):
+            raise ValueError("hosted feed requires a URL, task credential and session")
+        self._url = url.rstrip("/")
+        self._token = token
+        self.session_id = session_id
+        self._branch = None
+        self._tail = None
+        self._failure = None
+        self._confirmed_seq = 0
+        self.on_failure = None
+        self.lock = asyncio.Lock()
+
+    def _post(self, path, payload):
+        request = urllib.request.Request(
+            self._url + path,
+            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            headers={"Authorization": "Bearer " + self._token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=SINK_TIMEOUT) as response:
+            return json.load(response)
+
+    async def append(self, native_sequence, envelope):
+        payload = {"native_sequence": native_sequence, "envelope": envelope}
+        for attempt in range(3):
+            try:
+                result = await asyncio.to_thread(self._post, "/project-state/feed", payload)
+                break
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt == 2:
+                    raise
+        if (
+            not isinstance(result, dict)
+            or not result.get("event_id")
+            or type(result.get("sequence")) is not int
+        ):
+            raise ValueError("invalid hosted feed acknowledgement")
+        return result
+
+    async def replay(self, after=0):
+        result = await asyncio.to_thread(
+            self._post, "/project-state/feed-replay", {"after": after, "limit": 1000}
+        )
+        if (
+            not isinstance(result, dict)
+            or type(result.get("cursor")) is not int
+            or not isinstance(result.get("events"), list)
+        ):
+            raise ValueError("invalid hosted feed replay response")
+        for record in result["events"]:
+            if (
+                not isinstance(record, dict)
+                or not isinstance(record.get("payload"), dict)
+                or record["payload"].get("session_id") != self.session_id
+                or (self._branch is not None and record.get("branch") != self._branch)
+                or record.get("kind") not in ("ember.event", "ember.interrupted")
+            ):
+                raise ValueError("hosted feed replay binding mismatch")
+        return result
+
+    def recover(self, event_log, branch):
+        """Restore native cursors from the complete, task-scoped central feed."""
+        if not isinstance(branch, str) or not branch:
+            raise ValueError("hosted feed requires the server-bound branch")
+        cursor = 0
+        records = []
+        while True:
+            page = self._post("/project-state/feed-replay", {"after": cursor, "limit": 1000})
+            if (
+                not isinstance(page, dict)
+                or type(page.get("cursor")) is not int
+                or not isinstance(page.get("events"), list)
+            ):
+                raise ValueError("invalid hosted feed replay response")
+            for record in page["events"]:
+                payload = record["payload"]
+                if record["branch"] != branch or payload["session_id"] != self.session_id:
+                    raise ValueError("hosted feed replay binding mismatch")
+                if record["kind"] == "ember.event":
+                    records.append((payload["native_sequence"], payload["event"]["event"]))
+                elif record["kind"] != "ember.interrupted":
+                    raise ValueError("unexpected hosted feed record")
+            next_cursor = page["cursor"]
+            if next_cursor < cursor:
+                raise ValueError("hosted feed replay cursor moved backwards")
+            if next_cursor == cursor:
+                break
+            cursor = next_cursor
+        event_log.rehydrate_hosted(records)
+        self._branch = branch
+        self._confirmed_seq = max((seq for seq, _ in records), default=0)
+
+    async def settled(self):
+        """Drain queued writes and return the last centrally acknowledged native cursor."""
+        if self._tail is not None:
+            await self._tail
+        if self._failure is not None:
+            raise RuntimeError("hosted feed delivery failed") from self._failure
+        return self._confirmed_seq
+
+    def publish(self, registry, event_log, event):
+        from . import protocol
+        from .session import base
+        from .session.events import hosted_feed_event
+
+        private = (
+            base.ThinkingDelta,
+            base.PermissionRequest,
+            base.PermissionResolved,
+            base.Usage,
+            base.RequestUsage,
+            base.InputState,
+            base.Compaction,
+            base.PauseChanged,
+            base.ViewerPrimary,
+            base.AgentStatus,
+            base.AgentClosed,
+            base.AgentModelChanged,
+            base.AgentModelsAvailable,
+            base.AgentRuntimeResolved,
+            base.SessionReset,
+            base.AgentError,
+            base.AgentRetrying,
+            base.ReviewChanged,
+            base.Attention,
+            base.UploadActionEnded,
+        )
+        if type(event) not in base.HOSTED_FEED_EVENTS + private:
+            raise ValueError("event has no hosted privacy classification")
+        envelope = hosted_feed_event(event)
+        seq = event_log.append(event)
+        previous = self._tail
+
+        async def deliver():
+            if previous is not None:
+                await previous
+            if self._failure is not None:
+                return
+            async with self.lock:
+                try:
+                    frame = protocol.build_event(seq, event.to_wire())
+                    if envelope is not None:
+                        await self.append(seq, envelope)
+                        self._confirmed_seq = seq
+                        frame["durable"] = True
+                        frame["provisional"] = event.kind in (
+                            "text_delta",
+                            "tool_use",
+                            "tool_result",
+                        )
+                    await registry.broadcast(frame)
+                except Exception as exc:
+                    self._failure = exc
+                    _warn("hosted feed unavailable; events are not confirmed: %s" % exc)
+                    try:
+                        await registry.broadcast(
+                            protocol.build_refused(
+                                "Hosted feed unavailable; conversation changes have not been confirmed."
+                            )
+                        )
+                    finally:
+                        if self.on_failure is not None:
+                            self.on_failure()
+
+        self._tail = asyncio.ensure_future(deliver())
+        return seq
 
 
 __all__ = [

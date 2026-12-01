@@ -334,6 +334,10 @@ class ViewerRegistry:
     async def _broadcast_primary(self) -> None:
         primary_tab_id = self._primary.tab_id if self._primary is not None else None
         event = ViewerPrimary(primary=primary_tab_id)
+        feed = getattr(self, "hosted_feed", None)
+        if feed is not None:
+            feed.publish(self, self._event_log, event)
+            return
         frame = build_event(self._next_seq(event), event.to_wire())
         # Scheduled, then awaited, rather than awaited directly: a session's
         # events are appended and their broadcasts scheduled (the app's

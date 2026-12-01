@@ -395,6 +395,8 @@ export function initWs({
   let initialHistoryExpected = false;
   let historyFloor = 0;
   const delivered = new Map();
+  let hostedFeed = false;
+  const interruptionIds = new Set();
   let gateClosed = false; // whether the last gate answer was false, so gate_closed is reported once per episode
   let connectEpoch = 0; // bumped by reconnectNow: a gate answer or probe already in flight from before it is ignored
   let lastRx = Date.now(); // when this socket last delivered anything
@@ -703,6 +705,15 @@ export function initWs({
       handleHello(frame);
     } else if (frame.type === "event") {
       handleEvent(frame);
+    } else if (frame.type === "hosted_interrupted") {
+      if (hostedFeed && frame.durable === true && typeof frame.event_id === "string"
+          && frame.event_id && !interruptionIds.has(frame.event_id)) {
+        interruptionIds.add(frame.event_id);
+        onAgentEvent(
+          { kind: "turn_interrupted", turn: frame.turn, reason: frame.reason },
+          { hostedFeed: true, durable: true, provisional: false, replayed: !!frame.replayed },
+        );
+      }
     } else if (frame.type === "history_page") {
       handleHistoryPage(frame);
     } else if (frame.type === "history_error") {
@@ -790,11 +801,13 @@ export function initWs({
     if (session !== seqSession || frame.seq < lastSeq) {
       lastSeq = 0;
       delivered.clear();
+      interruptionIds.clear();
       historyFloor = 0;
     }
     initialHistoryExpected = lastSeq === 0;
     historyBefore = null;
     seqSession = session;
+    hostedFeed = frame.hosted_feed === true;
     // Everything up to here is replay of what already happened; only a later
     // seq is live (chat.js raises no notification for a replayed attention).
     liveAfter = frame.seq;
@@ -816,7 +829,7 @@ export function initWs({
     // have connected long after it was set, and `pause_changed` only reaches a
     // client that was attached when it happened.
     onPaused(!!(frame.session && frame.session.paused));
-    onHello(frame.session, { compaction: frame.compaction, seq: frame.seq });
+    onHello(frame.session, { compaction: frame.compaction, seq: frame.seq, hostedFeed });
   }
 
   function handleHistoryPage(frame) {
@@ -888,7 +901,10 @@ export function initWs({
     } else if (productHandlers.has(kind)) {
       if (!replayed) productHandlers.get(kind)(event);
     } else {
-      onAgentEvent(event, { replayed, seq: frame.seq });
+      onAgentEvent(event, {
+        replayed, seq: frame.seq, hostedFeed,
+        durable: frame.durable === true, provisional: frame.provisional === true,
+      });
     }
   }
 

@@ -777,6 +777,10 @@ export function initChat({
 
   // turn number -> {row, textEl, toolsEl, metaEl, userEl, tools: Map<tool_use_id, {card, resultEl}>}
   const turnEls = new Map();
+  // Hosted feed state comes only from centrally acknowledged event frames.
+  // Keep it separate from the local transcript model, which has no durability.
+  const feedStates = new Map();
+  const feedToolTurns = new Map();
   // request_id -> element
   const pendingEls = new Map();
   // "att:<id>" for each entry in state.chat.attachments, whatever state it is
@@ -1179,6 +1183,10 @@ export function initChat({
     errorsEl.className = "turnerrors";
     assistantEl.appendChild(segmentsEl);
     assistantEl.appendChild(errorsEl);
+    const feedStatus = document.createElement("div");
+    feedStatus.className = "feedstatus";
+    feedStatus.hidden = true;
+    assistantEl.appendChild(feedStatus);
 
     row.appendChild(userEl);
     row.appendChild(assistantEl);
@@ -1188,11 +1196,21 @@ export function initChat({
 
     return {
       row, userEl, userAuthor, userText, userAttachmentsEl, userContextsEl, segmentsEl, userTime,
-      automatic, automaticText, automaticAttachments, automaticContexts, errorsEl, segments: [],
+      automatic, automaticText, automaticAttachments, automaticContexts, errorsEl, feedStatus, segments: [],
     };
   }
 
   function updateTurnRow(rec, t) {
+    const feedState = feedStates.get(t.turn);
+    rec.feedStatus.hidden = !feedState;
+    if (feedState) {
+      rec.row.dataset.feedState = feedState;
+      rec.feedStatus.textContent = feedState === "provisional" ? "Provisional"
+        : feedState === "interrupted" ? "Interrupted" : "Saved";
+    } else {
+      delete rec.row.dataset.feedState;
+    }
+
 
     if (t.user) {
       rec.userEl.hidden = false;
@@ -2210,6 +2228,8 @@ export function initChat({
       compactionSeq = null;
       hasCompaction = false;
       renderCompaction(compactionEl, null);
+      feedStates.clear();
+      feedToolTurns.clear();
       store.resetChatTurns();
       // Another conversation's cards: nobody is waiting on them any more.
       store.clearChatPending();
@@ -2308,6 +2328,35 @@ export function initChat({
       }
       return;
     }
+    // A saved boundary confirms the whole turn, not merely the last delta.
+    // Replayed frames follow the same path and retain their sequence dedupe
+    // in ws.js. A missing boundary is never inferred to mean saved.
+    if (meta.hostedFeed && meta.durable) {
+      if (event.kind === "tool_use" && event.tool_use_id && event.turn != null) {
+        feedToolTurns.set(event.tool_use_id, event.turn);
+      }
+      const turn = event.turn ?? (event.kind === "tool_result"
+        ? feedToolTurns.get(event.tool_use_id) : null);
+      let state = null;
+      if (turn != null && event.kind === "turn_interrupted" && !meta.provisional) {
+        state = "interrupted";
+      } else if (turn != null && event.kind === "turn_end" && !meta.provisional) {
+        state = ["interrupted", "aborted"].includes(event.stop_reason) ? "interrupted" : "saved";
+      } else if (turn != null && meta.provisional
+          && !["saved", "interrupted"].includes(feedStates.get(turn))) {
+        state = "provisional";
+      }
+      if (state) {
+        feedStates.set(turn, state);
+        const rec = turnEls.get(turn);
+        if (rec) {
+          rec.row.dataset.feedState = state;
+          rec.feedStatus.hidden = false;
+          rec.feedStatus.textContent = state === "provisional" ? "Provisional"
+            : state === "interrupted" ? "Interrupted" : "Saved";
+        }
+      }
+    }
     const olderHistory = !!meta.history && !meta.initial;
     const replayed = !!meta.replayed;
     const trackedTurn = meta.history ? historyActivityTurn : activityTurn;
@@ -2373,6 +2422,12 @@ export function initChat({
         break;
       case "tool_result":
         store.setChatToolResult(event.tool_use_id, !!event.is_error, event.text, event.at ?? null);
+        break;
+      case "turn_interrupted":
+        // A task-loss record closes the active UI turn without inventing a turn_end.
+        if (meta.hostedFeed && meta.durable && !meta.provisional && event.turn != null) {
+          store.completeChatHistory(new Set([event.turn]));
+        }
         break;
       case "turn_end":
         store.endChatTurn(
@@ -2468,6 +2523,8 @@ export function initChat({
         }
         if (meta.history) break;
         resetHistory();
+        feedStates.clear();
+        feedToolTurns.clear();
         stickToBottom = true;
         store.clearChatPending();
         store.resetChatTurns();

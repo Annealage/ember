@@ -797,6 +797,16 @@ GENERIC_EVENTS = (
     UploadActionEnded,
 )
 
+# Deliberately separate from GENERIC_EVENTS: adding a local event must not
+# silently make it eligible for the project-readable hosted feed.
+HOSTED_FEED_EVENTS = (
+    UserTurn,
+    TextDelta,
+    ToolUse,
+    ToolResult,
+    TurnEnd,
+)
+
 #: The installed product's event classes; see ``register_product_events``.
 PRODUCT_EVENTS: Tuple[type, ...] = ()
 

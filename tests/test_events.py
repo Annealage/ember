@@ -13,7 +13,16 @@ import json
 import pytest
 
 from annealage_ember.session import events as events_module
-from annealage_ember.session.base import RequestUsage, TextDelta, ToolUse, TurnEnd, UserTurn
+from annealage_ember.session.base import (
+    PermissionRequest,
+    RequestUsage,
+    TextDelta,
+    ThinkingDelta,
+    ToolResult,
+    ToolUse,
+    TurnEnd,
+    UserTurn,
+)
 from annealage_ember.session.events import RING_SIZE, EventLog
 
 EVT_AT = 1700000000000
@@ -435,3 +444,140 @@ def test_thinking_coalesces_apart_from_text_and_keeps_truncation(tmp_path):
         ("text_delta", "answer", None),
         ("thinking_delta", "c", None),
     ]
+
+
+def test_hosted_feed_converts_real_chat_events_without_changing_wire_payloads():
+    events = [
+        UserTurn(turn=1, blocks=[{"type": "text", "text": "question"}], at=EVT_AT),
+        TextDelta(turn=1, text="answer", at=EVT_AT),
+        ToolUse(turn=1, tool_use_id="t1", name="read", input={"path": "file"}, at=EVT_AT),
+        ToolResult(tool_use_id="t1", is_error=False, text="contents", at=EVT_AT),
+        TurnEnd(turn=1, stop_reason="end", cost_usd=None, at=EVT_AT),
+    ]
+    for event in events:
+        assert events_module.hosted_feed_event(event) == {
+            "version": 1,
+            "event": event.to_wire(),
+        }
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        ThinkingDelta(turn=1, text="private reasoning", at=EVT_AT),
+        PermissionRequest(request_id="p1", tool="shell", input={"command": "secret"}, at=EVT_AT),
+        RequestUsage(
+            event_id="e1",
+            session_id="s1",
+            conversation_id="c1",
+            usage_epoch=0,
+            turn_index=1,
+            request_n=1,
+            backend="omp",
+            model=None,
+            provider=None,
+            provider_request_id=None,
+            cost_usd=None,
+            cost_source=None,
+            tokens_input=10,
+            tokens_output=20,
+            tokens_cache_read=None,
+            tokens_cache_write=None,
+            tokens_reasoning=None,
+            ts="2026-01-01T00:00:00Z",
+        ),
+    ],
+)
+def test_hosted_feed_does_not_promote_private_events(event):
+    assert events_module.hosted_feed_event(event) is None
+
+
+def test_hosted_feed_observer_receives_only_typed_public_events_with_log_sequence():
+    log = EventLog()
+    seen = []
+
+    class Forged:
+        def to_wire(self):
+            return {"kind": "text_delta", "turn": 2, "text": "untrusted"}
+
+    log.hosted_feed_observers.append(lambda seq, envelope: seen.append((seq, envelope)))
+    question = UserTurn(turn=1, blocks=[{"type": "text", "text": "question"}], at=EVT_AT)
+    answer = TextDelta(turn=1, text="answer", at=EVT_AT)
+    log.append(question)
+    log.append(ThinkingDelta(turn=1, text="private", at=EVT_AT))
+    log.append(answer)
+    log.append(Forged())
+
+    assert seen == [
+        (1, {"version": 1, "event": question.to_wire()}),
+        (3, {"version": 1, "event": answer.to_wire()}),
+    ]
+    assert [seq for seq, _ in log.replay(0).events] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        TextDelta(turn=True, text="answer", at=EVT_AT),
+        TextDelta(turn=2**63, text="answer", at=EVT_AT),
+        TextDelta(turn=1, text="x" * 131073, at=EVT_AT),
+        TextDelta(turn=1, text="\ud800", at=EVT_AT),
+        TextDelta(turn=1, text="🟠" * 70000, at=EVT_AT),
+        TextDelta(turn=1, text=123, at=EVT_AT),
+    ],
+)
+def test_hosted_feed_rejects_malformed_or_overlong_chat(event):
+    with pytest.raises(ValueError):
+        events_module.hosted_feed_event(event)
+
+
+@pytest.mark.parametrize(
+    "input_data",
+    [
+        {"value": float("nan")},
+        {"value": object()},
+        {"value": [0] * 4097},
+        {"value": [[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]},
+    ],
+)
+def test_hosted_feed_rejects_unbounded_or_non_json_tool_input(input_data):
+    event = ToolUse(turn=1, tool_use_id="t1", name="read", input=input_data, at=EVT_AT)
+    with pytest.raises(ValueError):
+        events_module.hosted_feed_event(event)
+
+
+def test_hosted_feed_refuses_foreign_or_forged_event_types():
+    class ForgedText(TextDelta):
+        pass
+
+    class ForeignEvent:
+        def to_wire(self):
+            return {"kind": "text_delta", "turn": 1, "text": "forged"}
+
+    for event in (ForeignEvent(), ForgedText(turn=1, text="forged", at=EVT_AT), {}):
+        assert events_module.hosted_feed_event(event) is None
+
+
+def test_replay_preserves_existing_mixed_event_records_after_restart(tmp_path):
+    """The durable log remains the unfiltered conversation, including older records."""
+    path = tmp_path / "events.jsonl"
+    legacy = {"kind": "text_delta", "turn": 1, "text": "old"}
+    path.write_text(json.dumps({"seq": 1, "event": legacy}) + "\n")
+    log = EventLog(str(path))
+    events = [
+        UserTurn(turn=2, blocks=[{"type": "text", "text": "question"}], at=EVT_AT),
+        ToolUse(turn=2, tool_use_id="t1", name="read", input={"path": "private"}, at=EVT_AT),
+        TextDelta(turn=2, text="answer", at=EVT_AT),
+        TurnEnd(turn=2, stop_reason="end", cost_usd=None, at=EVT_AT),
+    ]
+    for event in events:
+        log.append(event)
+    log.close()
+
+    restarted = EventLog(str(path))
+    replay = restarted.replay(0)
+    assert replay.truncated is False
+    assert replay.events == [(1, legacy)] + [
+        (seq, event.to_wire()) for seq, event in enumerate(events, start=2)
+    ]
+    restarted.close()

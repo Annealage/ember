@@ -358,7 +358,12 @@ from .base import (
     turn_not_sent,
 )
 from .omp_cwd import omp_cwd as _omp_cwd
-from .omp_session_file import SessionFileError, relocate_session_file, rollback
+from .omp_session_file import (
+    SessionFileError,
+    capture_native_snapshot,
+    relocate_session_file,
+    rollback,
+)
 from .rpc_client import LeanRpcClient as RpcClient
 from .rpc_client import SendRefused
 
@@ -609,6 +614,11 @@ class OmpSession:
         self._session_dir = Path(os.path.abspath(session_dir)) if session_dir is not None else None
         self._resume = resume or None
         self._strict_resume = strict_resume
+        #: Hosted restore sets this before start, from its authenticated artifact binding.
+        self.expected_native_session_id: Optional[str] = None
+        #: Hosted handover enables this to require a final post-exit native snapshot.
+        self.checkpoint_capture_native = False
+        self.checkpoint_snapshot = None
         self.last_request_timeout = None
         #: ``() -> check``, where ``check() -> reason | None`` is asked at the moment
         #: a prompt would be sent to the provider, in the thread that sends it (hosted
@@ -1546,6 +1556,15 @@ class OmpSession:
                 or not await self._run_blocking(os.path.samefile, state.session_file, self._resume)
             ):
                 raise RuntimeError("OMP did not retain the requested conversation file")
+            if self.expected_native_session_id is not None:
+                if not self._strict_resume or not self._resume:
+                    raise RuntimeError("a bound native identity requires strict resume")
+                snapshot = await self._run_blocking(capture_native_snapshot, state.session_file)
+                if (
+                    state.session_id != self.expected_native_session_id
+                    or snapshot.session_id != self.expected_native_session_id
+                ):
+                    raise RuntimeError("OMP resumed a different native conversation")
             self._remember_sdk_session(state.session_id)
             model = getattr(state, "model", None)
             actual_provider = _nonempty_string(getattr(model, "provider", None))
@@ -1581,8 +1600,10 @@ class OmpSession:
                 self._record_resolved_runtime(runtime)
             self._remember_session_file(state.session_file)
         except Exception as exc:
-            if self._strict_resume or (
-                resumed and (selected_model is not None or self._thinking is not None)
+            if (
+                self._strict_resume
+                or self.expected_native_session_id is not None
+                or (resumed and (selected_model is not None or self._thinking is not None))
             ):
                 self._fail(exc)
                 return
@@ -1846,6 +1867,11 @@ class OmpSession:
         A timeout or unverified exit is not a checkpoint and leaves the caller
         responsible for fencing the worker. No forced termination counts as a
         successfully flushed conversation.
+
+        Hosted mode trusts the fenced worker executing this method; this is
+        not an attestation against malicious code in that worker. Its caller
+        must settle the durable feed and bind the snapshot to the server's
+        source, cursor and outstanding actions before claiming resumability.
         """
         if not self.checkpoint_ready(terminal=terminal):
             return False
@@ -1853,6 +1879,24 @@ class OmpSession:
         stop = getattr(client, "checkpoint_stop", None)
         if stop is None:
             return False
+        native_path = None
+        native_id = None
+        self.checkpoint_snapshot = None
+        if self.checkpoint_capture_native:
+            try:
+                state = await asyncio.wait_for(self._run_blocking(client.get_state), timeout)
+                native_path = getattr(state, "session_file", None)
+                native_id = getattr(state, "session_id", None)
+                if (
+                    not native_path
+                    or not native_id
+                    or getattr(state, "is_streaming", False)
+                    or getattr(state, "is_compacting", False)
+                    or not self.checkpoint_ready(terminal=terminal)
+                ):
+                    return False
+            except (Exception, asyncio.CancelledError):
+                return False
         self._closing = True
         self._cancel_idle_compaction()
         if self._watch_task is not None:
@@ -1865,20 +1909,38 @@ class OmpSession:
             return False
         # Reader threads have finished; process their already-scheduled callbacks.
         await asyncio.sleep(0)
-        if getattr(client, "_pending_host_tool_calls", {}) or getattr(
-            client, "_pending_host_uri_requests", {}
+        if (
+            getattr(client, "_pending_host_tool_calls", {})
+            or getattr(client, "_pending_host_uri_requests", {})
+            or self._running
+            or self._input_queue
+            or self._pending_tool_names
+            or self._profile_pending is not None
+            or self._automation_attempt_id is not None
+            or any(
+                task is not None and not task.done()
+                for task in (self._compact_task, self._profile_task, self._turn_settle_task)
+            )
+            or (self._broker is not None and self._broker.pending_requests())
         ):
             return False
-        if self.session_file:
-            try:
+        snapshot = None
+        try:
+            if self.checkpoint_capture_native:
+                snapshot = await asyncio.wait_for(
+                    asyncio.to_thread(capture_native_snapshot, native_path, durable=True), timeout
+                )
+                if snapshot.session_id != native_id:
+                    return False
+            elif self.session_file:
 
                 def sync_conversation():
                     with open(self.session_file, "rb") as conversation:
                         os.fsync(conversation.fileno())
 
                 await asyncio.wait_for(asyncio.to_thread(sync_conversation), timeout)
-            except (Exception, asyncio.CancelledError):
-                return False
+        except (Exception, asyncio.CancelledError):
+            return False
         if self._broker is not None:
             self._broker.shutdown()
         self._client = None
@@ -1890,6 +1952,7 @@ class OmpSession:
         self._abort_executor.shutdown(wait=False)
         self._discard_agent_dir()
         self._set_status(AGENT_UNAVAILABLE)
+        self.checkpoint_snapshot = snapshot
         return True
 
     async def close(self) -> None:
@@ -2777,6 +2840,46 @@ class OmpSession:
         ``CodexSession._run_blocking``."""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, functools.partial(func, *args, **kwargs))
+
+    async def capture_native_snapshot(self):
+        """Capture the file actually selected by omp, only at a settled boundary.
+
+        The host must atomically bind the returned bytes to its own revision,
+        feed cursor and outstanding actions before using them for a resume.
+        """
+
+        def settled():
+            return self.checkpoint_ready() and not self._pending_tool_names
+
+        if not settled():
+            raise RuntimeError("OMP is not at a settled snapshot boundary")
+        turn = self._turn
+        state = await self._run_blocking(self._client.get_state)
+        path = getattr(state, "session_file", None)
+        native_id = getattr(state, "session_id", None)
+        if (
+            not path
+            or not native_id
+            or getattr(state, "is_streaming", False)
+            or getattr(state, "is_compacting", False)
+            or not settled()
+            or self._turn != turn
+        ):
+            raise RuntimeError("OMP state cannot be reconciled for a snapshot")
+        snapshot = await self._run_blocking(capture_native_snapshot, path)
+        if snapshot.session_id != native_id:
+            raise RuntimeError("OMP selected a conversation with a different native identity")
+        confirm = await self._run_blocking(self._client.get_state)
+        if (
+            not settled()
+            or self._turn != turn
+            or getattr(confirm, "session_file", None) != path
+            or getattr(confirm, "session_id", None) != native_id
+            or getattr(confirm, "is_streaming", False)
+            or getattr(confirm, "is_compacting", False)
+        ):
+            raise RuntimeError("OMP state changed while capturing its snapshot")
+        return snapshot
 
     def _remember_sdk_session(self, session_id: Optional[str]) -> None:
         if session_id and session_id != self.sdk_session_id:

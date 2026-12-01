@@ -7,7 +7,7 @@
 /* chat.js shows and hides these with the hidden attribute. */
 .chatusage[hidden], .chatcompaction[hidden], .porigin[hidden], .chatbanner[hidden], .chatbannerdetail[hidden],
 .chathistory[hidden], .attachstrip[hidden], .attachremove[hidden], .modal[hidden],
-.feedtime[hidden] { display: none; }
+.feedtime[hidden], .feedstatus[hidden] { display: none; }
 
 #chat .chatcompaction {
   min-width: 0;

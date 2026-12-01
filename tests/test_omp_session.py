@@ -4320,3 +4320,258 @@ def test_terminal_checkpoint_without_native_file_requires_never_used_session():
     session._next_input_turn = 0
     session._resume = "/previous/conversation"
     assert not OmpSession.checkpoint_ready(session, terminal=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "cancelled", "refused", "wrong_file"])
+async def test_strict_resume_never_starts_a_new_conversation_on_failure(tmp_path, failure):
+    requested = tmp_path / "requested.jsonl"
+    if failure != "missing":
+        write_conversation(requested, "previous conversation\n")
+    other = write_conversation(tmp_path / "other.jsonl", "unrelated conversation\n")
+    clients = []
+
+    class ResumeClient(FakeRpcClient):
+        def switch_session(self, session_path, **kwargs):
+            self.switch_calls.append(session_path)
+            if failure == "refused":
+                raise RpcCommandError("cannot open conversation")
+            if failure == "cancelled":
+                return SimpleNamespace(cancelled=True)
+            self.session_file = str(other)
+            return SimpleNamespace(cancelled=False)
+
+    def factory(**kwargs):
+        client = ResumeClient(**kwargs)
+        clients.append(client)
+        return client
+
+    recorder = EventRecorder()
+    session = OmpSession(
+        recorder,
+        cwd=str(tmp_path),
+        session_id="strict",
+        resume=str(requested),
+        strict_resume=True,
+        client_factory=factory,
+    )
+    try:
+        await session.start()
+        assert session.agent_status() == AGENT_UNAVAILABLE
+        assert any(isinstance(event, AgentError) for event in recorder.all)
+        assert not any(isinstance(event, SessionReset) for event in recorder.all)
+        await session.submit_turn(_text("must not reach a fresh conversation"))
+        assert clients[0].prompt_calls == []
+        assert clients[0].switch_calls == ([] if failure == "missing" else [str(requested)])
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_strict_resume_after_tool_result_uses_restored_native_conversation(tmp_path):
+    from annealage_ember.session.omp_session_file import restore_native_snapshot
+
+    native = tmp_path / "omp" / "conversation.jsonl"
+    write_conversation(native)
+    clients = []
+
+    class Transport(FakeRpcClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.session_file = str(native)
+            self.session_id = "01a1bcff-23d0-721e-a922-e8707eae2c5e"
+            self.opened_body = None
+
+        def switch_session(self, session_path, **kwargs):
+            self.opened_body = conversation_body(session_path)
+            return super().switch_session(session_path, **kwargs)
+
+    def factory(**kwargs):
+        client = Transport(**kwargs)
+        clients.append(client)
+        return client
+
+    def make_session(recorder, **kwargs):
+        return OmpSession(
+            recorder,
+            cwd=str(tmp_path),
+            session_id="native",
+            session_dir=tmp_path / "omp",
+            client_factory=factory,
+            tool_table=_tool_table(),
+            **kwargs,
+        )
+
+    first_events = EventRecorder()
+    first = make_session(first_events)
+    try:
+        await first.start()
+        await first.submit_turn(_text("look it up"))
+        clients[0].push_tool_execution_start("call-1", "get_view", {"q": "bearing"})
+        result = await _run_tool(clients[0], "get_view", "call-1", {"q": "bearing"})
+        clients[0].push_tool_execution_end("call-1", "get_view", result)
+        event = await _next_of(first_events, ToolResult)
+        assert event.text == "read-ok:bearing"
+        # The fake is only the RPC transport: model the native file omp wrote
+        # after delivering the actual result, without parsing it in Ember.
+        record = {
+            "type": "message",
+            "id": "result-1",
+            "parentId": None,
+            "message": {"role": "toolResult", "toolCallId": "call-1", "content": result["content"]},
+        }
+        with native.open("ab") as handle:
+            handle.write((json.dumps(record) + "\n").encode())
+        clients[0].push_agent_end()
+        await _next_of(first_events, TurnEnd)
+        await _until(first.checkpoint_ready)
+        snapshot = await first.capture_native_snapshot()
+    finally:
+        await first.close()
+
+    restored = tmp_path / "restored" / "conversation.jsonl"
+    restore_native_snapshot(restored, snapshot.data, snapshot.sha256)
+    events = EventRecorder()
+    resumed = make_session(events, resume=str(restored), strict_resume=True)
+    try:
+        await resumed.start()
+        assert resumed.agent_status() == AGENT_READY
+        assert clients[1].switch_calls == [str(restored)]
+        assert json.loads(clients[1].opened_body)["message"]["content"] == result["content"]
+        assert not any(isinstance(event, SessionReset) for event in events.all)
+        await resumed.submit_turn(_text("continue"))
+        assert [call.message for call in clients[1].prompt_calls] == ["continue"]
+    finally:
+        await resumed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["selected", "wrong_identity", "changed_path", "streaming"])
+async def test_native_capture_uses_and_rechecks_omps_reported_state(tmp_path, case):
+    selected = write_conversation(tmp_path / "selected.jsonl", '{"type":"selected"}\n')
+    stale = write_conversation(tmp_path / "stale.jsonl", '{"type":"stale"}\n')
+    session, fake, _, _ = await _started_session()
+    try:
+        if session._models_task is not None:
+            await session._models_task
+        session.session_file = str(stale)
+        fake.session_file = str(selected)
+        fake.session_id = "01a1bcff-23d0-721e-a922-e8707eae2c5e"
+        if case == "wrong_identity":
+            fake.session_id = "another-conversation"
+        if case == "streaming":
+            original_state = fake.get_state
+
+            def streaming_state():
+                state = original_state()
+                state.is_streaming = True
+                return state
+
+            fake.get_state = streaming_state
+        elif case == "changed_path":
+            original_state = fake.get_state
+            calls = 0
+
+            def changing_state():
+                nonlocal calls
+                calls += 1
+                state = original_state()
+                if calls > 1:
+                    state.session_file = str(stale)
+                return state
+
+            fake.get_state = changing_state
+        if case == "selected":
+            snapshot = await session.capture_native_snapshot()
+            assert snapshot.data == selected.read_bytes()
+            assert snapshot.data != stale.read_bytes()
+        else:
+            with pytest.raises(RuntimeError):
+                await session.capture_native_snapshot()
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", ["reported_identity", "file_identity"])
+async def test_strict_resume_rejects_a_different_native_identity(tmp_path, mismatch):
+    conversation = write_conversation(tmp_path / "saved.jsonl")
+    clients = []
+
+    class IdentityClient(FakeRpcClient):
+        def switch_session(self, path, **kwargs):
+            result = super().switch_session(path, **kwargs)
+            self.session_id = "different-id"
+            return result
+
+    def factory(**kwargs):
+        client = IdentityClient(**kwargs)
+        clients.append(client)
+        return client
+
+    recorder = EventRecorder()
+    session = OmpSession(
+        recorder,
+        cwd=str(tmp_path),
+        session_id="strict",
+        resume=str(conversation),
+        strict_resume=True,
+        client_factory=factory,
+    )
+    session.expected_native_session_id = (
+        "different-id" if mismatch == "file_identity" else "01a1bcff-23d0-721e-a922-e8707eae2c5e"
+    )
+    try:
+        await session.start()
+        assert session.agent_status() == AGENT_UNAVAILABLE
+        assert any(isinstance(event, AgentError) for event in recorder.all)
+        assert not any(isinstance(event, SessionReset) for event in recorder.all)
+        await session.submit_turn(_text("must not continue"))
+        assert clients[0].prompt_calls == []
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["clean", "dirty", "stop_failed", "late_tool", "identity"])
+async def test_native_checkpoint_publishes_only_after_clean_stop_and_drain(tmp_path, case):
+    native = write_conversation(tmp_path / "native.jsonl")
+    stale = write_conversation(tmp_path / "stale.jsonl", '{"type":"stale"}\n')
+    session, fake, _, _ = await _started_session()
+    try:
+        if session._models_task is not None:
+            await session._models_task
+        session.session_file = str(stale)
+        session.checkpoint_capture_native = True
+        fake.session_file = str(native)
+        fake.session_id = (
+            "wrong-id" if case == "identity" else "01a1bcff-23d0-721e-a922-e8707eae2c5e"
+        )
+        stopped = []
+
+        def checkpoint_stop(timeout):
+            stopped.append(timeout)
+            if case == "stop_failed":
+                return False
+            with native.open("ab") as handle:
+                handle.write(b'{"type":"flushed-on-stop"}\n')
+            if case == "late_tool":
+                fake._pending_host_tool_calls = {"late": object()}
+            return True
+
+        fake.checkpoint_stop = checkpoint_stop
+        if case == "dirty":
+            fake._pending_host_tool_calls = {"pending": object()}
+        result = await session.checkpoint_close()
+        assert result is (case == "clean")
+        if case == "clean":
+            assert stopped
+            assert session.checkpoint_snapshot.data == native.read_bytes()
+            assert session.checkpoint_snapshot.data.endswith(b'{"type":"flushed-on-stop"}\n')
+            assert session.checkpoint_snapshot.data != stale.read_bytes()
+        else:
+            assert session.checkpoint_snapshot is None
+            assert bool(stopped) is (case != "dirty")
+    finally:
+        if session._client is not None:
+            await session.close()

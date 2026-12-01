@@ -6,6 +6,8 @@ OS file lock so concurrent workers and restarts share one replay decision.
 """
 
 import contextlib
+import contextvars
+import copy
 import fcntl
 import hashlib
 import json
@@ -14,6 +16,7 @@ import re
 import secrets
 import stat
 import threading
+import urllib.request
 from pathlib import Path
 
 MAX_RECORDS = 2000
@@ -70,6 +73,118 @@ def safe_context(raw, default_project):
         "authority_epoch": epoch if epoch_valid else UNKNOWN,
         "context_verified": verified,
     }
+
+
+_DOCUMENT_SCOPE = contextvars.ContextVar("shared_document_scope", default=None)
+_DOCUMENT_IMMEDIATE = contextvars.ContextVar("shared_document_immediate", default=False)
+
+
+@contextlib.contextmanager
+def shared_document_scope(checkpoint=None):
+    """Buffer result documents until the surrounding project result commits."""
+    if _DOCUMENT_SCOPE.get() is not None:
+        yield
+        return
+    token = _DOCUMENT_SCOPE.set(
+        {
+            "lock": threading.RLock(),
+            "updates": {},
+            "checkpoint": checkpoint,
+        }
+    )
+    try:
+        yield
+    finally:
+        _DOCUMENT_SCOPE.reset(token)
+
+
+@contextlib.contextmanager
+def immediate_document_writes():
+    """Persist an intent or dispatch fence before the external effect."""
+    token = _DOCUMENT_IMMEDIATE.set(True)
+    try:
+        yield
+    finally:
+        _DOCUMENT_IMMEDIATE.reset(token)
+
+
+def shared_document_updates():
+    scope = _DOCUMENT_SCOPE.get()
+    if scope is None:
+        return {}
+    with scope["lock"]:
+        return copy.deepcopy(scope["updates"])
+
+
+class SharedDocument:
+    """Fenced, compare-and-swap document owned by the hosted project journal."""
+
+    def __init__(self, name, environment=None):
+        self.name = name
+        self.environment = os.environ if environment is None else environment
+
+    def _request(self, payload):
+        front = self.environment["ANNEALAGE_FRONT_URL"].rstrip("/")
+        token = self.environment["ANNEALAGE_PROJECT_TASK_TOKEN"]
+        if not front or not token:
+            raise ValueError("shared project ledger requires a task credential")
+        request = urllib.request.Request(
+            front + "/project-state/remote-ledger",
+            data=json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(),
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.load(response)
+        if not isinstance(result, dict) or type(result.get("version")) is not int:
+            raise OSError("invalid shared ledger response")
+        return result
+
+    def read(self):
+        scope = _DOCUMENT_SCOPE.get()
+        if scope is not None:
+            with scope["lock"]:
+                pending = scope["updates"].get(self.name)
+                if pending is not None:
+                    return pending["expected_version"] + 1, copy.deepcopy(pending["document"])
+        result = self._request({"name": self.name, "version": None})
+        return result["version"], result.get("document")
+
+    def write(self, version, document):
+        scope = _DOCUMENT_SCOPE.get()
+        if scope is not None:
+            with scope["lock"]:
+                pending = scope["updates"].get(self.name)
+                if _DOCUMENT_IMMEDIATE.get():
+                    if scope["updates"]:
+                        checkpoint = scope["checkpoint"]
+                        if checkpoint is None:
+                            raise OSError("cannot dispatch while a ledger result is unpublished")
+                        updates = copy.deepcopy(scope["updates"])
+                        checkpoint(
+                            updates,
+                            {
+                                "type": "remote_ledger_checkpoint",
+                                "ledger_updates": updates,
+                            },
+                        )
+                        scope["updates"].clear()
+                else:
+                    if pending is None:
+                        base = version
+                    elif version == pending["expected_version"] + 1:
+                        base = pending["expected_version"]
+                    else:
+                        raise OSError("shared ledger changed within the operation")
+                    scope["updates"][self.name] = {
+                        "expected_version": base,
+                        "document": copy.deepcopy(document),
+                    }
+                    return base + 1
+        result = self._request({"name": self.name, "version": version, "document": document})
+        if result["version"] != version + 1:
+            raise OSError("invalid shared ledger acknowledgement")
+        return result["version"]
 
 
 class RemoteActionStore:
@@ -157,6 +272,9 @@ class RemoteActionStore:
         finally:
             if fd >= 0:
                 os.close(fd)
+        self._set_data(data)
+
+    def _set_data(self, data):
         if (
             not isinstance(data, dict)
             or data.get("version") != 1
@@ -416,6 +534,58 @@ class RemoteActionStore:
             )
             self._save()
             return dict(row)
+
+
+class SharedRemoteActionStore(RemoteActionStore):
+    """The same ledger protocol, committed to the fenced project journal."""
+
+    def __init__(self, *, project_id, session=None, writer_id=None, environment=None):
+        self.project = project_hash(project_id)
+        self.session = str(session) if session is not None else None
+        self._recover_local_pids = False
+        self._writer_id = writer_id
+        self._thread_lock = threading.RLock()
+        self._owner = secrets.token_hex(16)
+        self._records = []
+        self._document = SharedDocument("remote-actions", environment)
+        self._version = 0
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with self._thread_lock:
+            yield
+
+    def begin(self, *args, **kwargs):
+        with immediate_document_writes():
+            return super().begin(*args, **kwargs)
+
+    def dispatching(self, invocation):
+        with immediate_document_writes():
+            return super().dispatching(invocation)
+
+    def outcome(self, invocation, outcome):
+        if outcome != "reported_result":
+            with immediate_document_writes():
+                return super().outcome(invocation, outcome)
+        return super().outcome(invocation, outcome)
+
+    def recover_stopped_predecessors(self):
+        with immediate_document_writes():
+            return super().recover_stopped_predecessors()
+
+    def _refresh(self):
+        self._version, data = self._document.read()
+        if data is None:
+            self._records = []
+        else:
+            self._set_data(data)
+
+    def _save(self):
+        self._prune()
+        data = {"version": 1, "records": self._records}
+        if len(json.dumps(data, separators=(",", ":")).encode()) > MAX_FILE_BYTES:
+            raise OSError("remote action ledger exceeds its size limit")
+        self._version = self._document.write(self._version, data)
 
 
 def _pid_alive(pid):

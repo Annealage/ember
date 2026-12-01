@@ -28,6 +28,7 @@ import asyncio
 import base64
 import hashlib
 import inspect
+import os
 import re
 import sys
 import threading
@@ -51,7 +52,7 @@ from . import (
 )
 from . import settings as settings_module
 from .agent_lock import AgentAlreadyOpen, AgentLock, AgentRecoveryError
-from .hosted_state import SessionEvents, StateRecorder, UsageRecorder
+from .hosted_state import HostedFeed, SessionEvents, StateRecorder, UsageRecorder
 from .http import turn_inbox
 from .http.routes_chat import register_chat_routes, register_upload_action_route
 from .http.routes_login import LoginNonces, register_login_routes, register_whoami_route
@@ -62,7 +63,7 @@ from .http.routes_review import register_review_routes
 from .http.routes_session import register_session_routes
 from .http.routes_settings import register_settings_routes
 from .http.static import register_agent_static_routes
-from .http.ws import host_is_allowed, ping_forever, refusal, register_ws
+from .http.ws import host_is_allowed, ping_forever, refusal, register_ws, submit_internal_turn
 from .identity import HOSTED_OPERATIONS, BrowserAuth, HostedVerifier, check_bind
 from .review.watcher import ReviewWatcher
 from .session import secret_paths
@@ -644,6 +645,16 @@ def create_app(
     event_log = EventLog(
         str(sessions.events_path(state_project_dir, session_id)) if session_id is not None else None
     )
+    feed_token = os.environ.get("ANNEALAGE_PROJECT_TASK_TOKEN") if hosted_mode else None
+    feed = None
+    # Headless shared tasks carry a session-scoped credential but have no
+    # conversation of their own; only an actual agent session owns the feed.
+    if feed_token and session_id is not None:
+        bound_session = os.environ.get("ANNEALAGE_PROJECT_SESSION_ID")
+        if session_id != bound_session:
+            raise ValueError("hosted feed session does not match the server-bound session")
+        feed = HostedFeed(os.environ.get("ANNEALAGE_FRONT_URL"), feed_token, bound_session)
+        feed.recover(event_log, os.environ.get("ANNEALAGE_PROJECT_BRANCH"))
     # A resumed session's history already holds turns 1..N. The next turn is
     # N+1 on every backend (launch.build_session passes bus.turn on), so the
     # page never merges a new turn into an old one of the same number. A turn
@@ -662,13 +673,14 @@ def create_app(
     # runs under a delegation that expires with its session.
     undelivered = {} if hosted_mode else dict(event_log.undelivered_turns)
     redeliveries = []
-    for turn in event_log.unfinished_turns:
+    for turn in () if hosted_mode else event_log.unfinished_turns:
         if turn in undelivered:
             event_log.append(TurnEnd(turn=turn, stop_reason="redelivered", cost_usd=None))
             redeliveries.append((turn, undelivered[turn]))
         else:
             event_log.append(TurnEnd(turn=turn, stop_reason="interrupted", cost_usd=None))
     registry = ViewerRegistry(event_log=event_log, on_presence=_presence)
+    registry.hosted_feed = feed
     # The tool layer's view of the browser, and the holder of the human's pause
     # switch. Built here rather than by the session factory because both halves
     # of it are properties of this app: the registry it calls through, and the
@@ -905,11 +917,31 @@ def create_app(
             else True
         ),
     )
+    if feed is not None:
+
+        def _feed_failure():
+            hosted_authority.revoke(bus, holder.session)
+            raise SystemExit("hosted durable feed failed; terminating the task")
+
+        feed.on_failure = _feed_failure
     holder.redeliveries = redeliveries
     app.agent_holder = holder
     # How a turn accepted while the agent starts is kept for it (ws.py).
     bus.agent_holder = holder
     holder.session_events = session_events
+    if hosted_mode and hosted_worker_claims is not None:
+
+        async def _submit_internal_turn(frame, human):
+            return await submit_internal_turn(
+                frame,
+                human,
+                holder=holder,
+                registry=registry,
+                event_log=event_log,
+                records=recorder,
+            )
+
+        app.agent_submit_internal_turn = _submit_internal_turn
     app.agent_start = holder.start
     app.agent_stop = holder.stop
     app.agent_on_stop = holder.on_stop
@@ -1312,9 +1344,12 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
             # list stays: the same session, on the same backend, can switch
             # to the same models whichever conversation it is in.
             session_info["usage"] = None
-        seq = event_log.append(event)
-        frame = protocol.build_event(seq, event.to_wire())
-        asyncio.ensure_future(registry.broadcast(frame))
+        if getattr(registry, "hosted_feed", None) is not None:
+            registry.hosted_feed.publish(registry, event_log, event)
+        else:
+            seq = event_log.append(event)
+            frame = protocol.build_event(seq, event.to_wire())
+            asyncio.ensure_future(registry.broadcast(frame))
 
     return publish
 
@@ -2211,6 +2246,9 @@ class AgentHolder:
                     if self.session_events is not None and self.session is not None:
                         await self.session_events.emit_async("end", {"reason": "shutdown"})
                 self._turns.clear()
+            feed = getattr(self._registry, "hosted_feed", None)
+            if feed is not None:
+                await feed.settled()
             # Viewers are told before the listener closes, so a browser
             # reconnects or falls back at once instead of waiting out its
             # liveness timeout, and so the bounded drain of the server is not

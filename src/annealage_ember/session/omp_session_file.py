@@ -57,6 +57,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -99,6 +100,139 @@ class Migration:
     new_cwd: str
     migrated_size: int
     migrated_mtime_ns: int
+
+
+@dataclass(frozen=True)
+class NativeSnapshot:
+    """One complete opaque native file and its observed local generation."""
+
+    data: bytes
+    sha256: str
+    device: int
+    inode: int
+    session_id: str
+
+    def follows(self, previous: "NativeSnapshot") -> bool:
+        """Whether this observation is an append to the same local file generation."""
+        return (self.device, self.inode) == (
+            previous.device,
+            previous.inode,
+        ) and self.data.startswith(previous.data)
+
+
+def _validate_native_bytes(data: bytes) -> dict:
+    """Check the version and JSONL framing without interpreting conversation records."""
+    stream = io.BytesIO(data)
+    header = _header(stream)[2]
+    _validate(header)
+    stream.seek(0)
+    for line in stream:
+        if not line.endswith(b"\n"):
+            raise SessionFileError("the native conversation has an incomplete final record")
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError) as exc:
+            raise SessionFileError("the native conversation contains invalid JSON") from exc
+        if not isinstance(record, dict):
+            raise SessionFileError("the native conversation contains a non-object record")
+    return header
+
+
+def validate_native_snapshot(data: bytes, sha256: str) -> str:
+    """Verify an opaque snapshot and return its native conversation identity."""
+    if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != sha256:
+        raise SessionFileError("the native snapshot digest does not match")
+    return _validate_native_bytes(data)["id"]
+
+
+def capture_native_snapshot(path: os.PathLike, *, durable: bool = False) -> NativeSnapshot:
+    """Capture the complete native file under omp's publish lock, never a JSONL delta."""
+    path = os.path.abspath(os.fspath(path))
+    with _locked(path):
+        before = _check_file(path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise SessionFileError("the conversation was replaced while opening it")
+            if durable:
+                os.fsync(handle.fileno())
+            header = _header(handle)[2]
+            _validate(header)
+            handle.seek(0)
+            data = handle.read()
+            _validate_native_bytes(data)
+            after = os.fstat(handle.fileno())
+        current = _check_file(path)
+
+        def signature(s: os.stat_result) -> tuple[int, ...]:
+            return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+        if signature(before) != signature(after) or signature(after) != signature(current):
+            raise SessionFileError("the conversation changed while being captured")
+        if len(data) != before.st_size:
+            raise SessionFileError("the conversation capture is incomplete")
+        return NativeSnapshot(
+            data, hashlib.sha256(data).hexdigest(), before.st_dev, before.st_ino, header["id"]
+        )
+
+
+def restore_native_snapshot(path: os.PathLike, data: bytes, sha256: str) -> None:
+    """Restore verified bytes atomically; never overwrite a different local conversation."""
+    validate_native_snapshot(data, sha256)
+    path = os.path.abspath(os.fspath(path))
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    with _locked(path):
+        if os.path.lexists(path):
+            before = _check_file(path)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as existing:
+                opened = os.fstat(existing.fileno())
+                if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                    raise SessionFileError("the destination was replaced while opening it")
+                if existing.read() != data:
+                    raise SessionFileError("the destination contains a different conversation")
+                os.fsync(existing.fileno())
+            after = _check_file(path)
+            if (
+                after.st_dev,
+                after.st_ino,
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ) != (
+                before.st_dev,
+                before.st_ino,
+                before.st_size,
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+            ):
+                raise SessionFileError("the destination changed while being verified")
+            _fsync_dir(directory)
+            return
+        fd, temp = tempfile.mkstemp(prefix=".native-restore-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            with open(temp, "rb") as check:
+                _validate(_header(check)[2])
+                check.seek(0)
+                if check.read() != data:
+                    raise SessionFileError("the restored conversation did not read back")
+            # Link rather than replace: a concurrent creator must never be overwritten.
+            os.link(temp, path)
+            os.unlink(temp)
+            _fsync_dir(directory)
+            with open(path, "rb") as check:
+                if check.read() != data:
+                    raise SessionFileError("the durable conversation did not read back")
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp)
 
 
 def _fsync_dir(directory: str) -> None:

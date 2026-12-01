@@ -2,6 +2,7 @@
 losing or overwriting any of it. The real-omp resume of a migrated file is in
 ``test_omp_xd_guard.py``."""
 
+import hashlib
 import json
 import os
 import threading
@@ -446,3 +447,93 @@ def test_the_gate_excludes_and_is_excluded_by_the_native_lock_of_the_omp_on_the_
     finally:
         holder.kill()
         holder.wait()
+
+
+def test_native_snapshot_captures_all_bytes_and_restores_them_without_reencoding(tmp_path):
+    source = tmp_path / "source.jsonl"
+    original = _write(source) + b'{"type":"future-opaque","data":"\\u00e9"}\n'
+    source.write_bytes(original)
+    snapshot = module.capture_native_snapshot(source)
+    assert snapshot.data == original
+    assert snapshot.sha256 == hashlib.sha256(original).hexdigest()
+    restored = tmp_path / "nested" / "restored.jsonl"
+    module.restore_native_snapshot(restored, snapshot.data, snapshot.sha256)
+    assert restored.read_bytes() == original
+    module.restore_native_snapshot(restored, snapshot.data, snapshot.sha256)
+    assert restored.read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["append", "rewrite", "replace"])
+def test_native_snapshot_follows_only_an_append_to_the_same_generation(tmp_path, change):
+    path = tmp_path / "native.jsonl"
+    original = _write(path)
+    before = module.capture_native_snapshot(path)
+    if change == "append":
+        with path.open("ab") as handle:
+            handle.write(b'{"type":"opaque"}\n')
+    elif change == "rewrite":
+        path.write_bytes(original.replace(b"llo", b"LLO"))
+    else:
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(original + b'{"type":"opaque"}\n')
+        os.replace(replacement, path)
+    after = module.capture_native_snapshot(path)
+    assert after.follows(before) is (change == "append")
+
+
+def test_native_capture_refuses_a_file_changed_during_the_read(tmp_path, monkeypatch):
+    path = tmp_path / "native.jsonl"
+    _write(path)
+    validate = module._validate_native_bytes
+
+    def change_after_read(data):
+        result = validate(data)
+        with path.open("ab") as handle:
+            handle.write(b'{"type":"concurrent"}\n')
+        return result
+
+    monkeypatch.setattr(module, "_validate_native_bytes", change_after_read)
+    with pytest.raises(SessionFileError):
+        module.capture_native_snapshot(path)
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing", "unsupported_version", "symlink", "truncated", "invalid_json"]
+)
+def test_native_capture_refuses_missing_or_untrusted_file(tmp_path, damage):
+    path = tmp_path / "native.jsonl"
+    if damage == "unsupported_version":
+        _write(path, header={**HEADER, "version": 4})
+    elif damage == "symlink":
+        target = tmp_path / "actual.jsonl"
+        _write(target)
+        path.symlink_to(target)
+    elif damage in {"truncated", "invalid_json"}:
+        _write(path)
+        with path.open("ab") as handle:
+            handle.write(b'{"type":' if damage == "truncated" else b"not-json\n")
+    with pytest.raises(SessionFileError):
+        module.capture_native_snapshot(path)
+
+
+@pytest.mark.parametrize("damage", ["bytes", "digest", "version", "existing"])
+def test_native_restore_refuses_tampering_and_never_overwrites(tmp_path, damage):
+    source = tmp_path / "source.jsonl"
+    data = _write(source)
+    digest = hashlib.sha256(data).hexdigest()
+    destination = tmp_path / "restored.jsonl"
+    if damage == "bytes":
+        data += b"tampered"
+    elif damage == "digest":
+        digest = "0" * 64
+    elif damage == "version":
+        data = data.replace(b'"version": 3', b'"version": 4')
+        digest = hashlib.sha256(data).hexdigest()
+    else:
+        destination.write_bytes(b"another conversation")
+    with pytest.raises(SessionFileError):
+        module.restore_native_snapshot(destination, data, digest)
+    if damage == "existing":
+        assert destination.read_bytes() == b"another conversation"
+    else:
+        assert not destination.exists()

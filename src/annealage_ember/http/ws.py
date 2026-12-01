@@ -230,20 +230,30 @@ def register_ws(
             # Capture this alongside the greeting's sequence, before the
             # send can yield to an append. Catchup delivers later changes.
             greeting["compaction"] = event_log.last_compaction
+            feed = getattr(registry, "hosted_feed", None)
+            if feed is not None:
+                greeting["hosted_feed"] = True
             await ws.send(json.dumps(greeting))
             # The hello's token is checked only when the token opened the
             # socket: a page signed in by its tailnet login may hold none.
-            hello = await _greet(
-                ws,
-                event_log,
-                token if human.login is None else None,
-                session_info["id"],
-                hello_seq=greeting["seq"],
-            )
-            if hello is None:
-                return Response.already_handled
-            viewer = hello.get("viewer") or {}
-            conn = await registry.add(ws, tab_id=viewer.get("tab_id"), human=human)
+            feed_locked = False
+            try:
+                hello = await _greet(
+                    ws,
+                    event_log,
+                    token if human.login is None else None,
+                    session_info["id"],
+                    hello_seq=greeting["seq"],
+                    hosted_feed=feed,
+                )
+                feed_locked = feed is not None and hello is not None
+                if hello is None:
+                    return Response.already_handled
+                viewer = hello.get("viewer") or {}
+                conn = await registry.add(ws, tab_id=viewer.get("tab_id"), human=human)
+            finally:
+                if feed_locked:
+                    feed.lock.release()
             await _serve_connection(
                 ws,
                 conn,
@@ -346,7 +356,7 @@ def _origin_is_allowed(req, allowed_origins):
     return origin in allowed_origins
 
 
-async def _greet(ws, event_log, token, session_id=None, hello_seq=None):
+async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_feed=None):
     """Read the client's ``hello`` and answer it, before any writer exists.
 
     Returns the hello frame, or ``None`` if the connection was closed here, in
@@ -399,6 +409,53 @@ async def _greet(ws, event_log, token, session_id=None, hello_seq=None):
         position = frame.get("last_seq")
         if frame.get("session_id") != session_id:
             position = None
+        frame_hello = frame
+        if hosted_feed is not None:
+            await hosted_feed.lock.acquire()
+            position = position if type(position) is int and position >= 0 else 0
+            cursor = 0
+            try:
+                while True:
+                    page = await hosted_feed.replay(cursor)
+                    for record in page["events"]:
+                        if record["kind"] == "ember.interrupted":
+                            payload = record["payload"]
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "hosted_interrupted",
+                                        "event_id": record["event_id"],
+                                        "turn": payload["turn"],
+                                        "reason": payload["reason"],
+                                        "durable": True,
+                                    }
+                                )
+                            )
+                            continue
+                        payload = record["payload"]
+                        seq = payload["native_sequence"]
+                        if seq > position:
+                            frame = protocol.build_event(seq, payload["event"]["event"])
+                            frame["durable"] = True
+                            frame["provisional"] = payload["provisional"]
+                            await ws.send(json.dumps(frame))
+                    next_cursor = page["cursor"]
+                    if next_cursor <= cursor:
+                        return frame_hello
+                    cursor = next_cursor
+            except asyncio.CancelledError:
+                hosted_feed.lock.release()
+                raise
+            except Exception:
+                hosted_feed.lock.release()
+                await ws.send(
+                    json.dumps(
+                        protocol.build_refused(
+                            "Hosted feed replay is unavailable; conversation history was not loaded."
+                        )
+                    )
+                )
+                return None
         recent = frame.get("history_turns")
         reconnect = (
             frame.get("session_id") == session_id
@@ -640,6 +697,17 @@ async def _dispatch(
         )
         return
     if kind == "history":
+        if getattr(registry, "hosted_feed", None) is not None:
+            await ws.send(
+                json.dumps(
+                    protocol.build_history_error(
+                        history_session_id,
+                        frame["before"],
+                        "Hosted history is replayed from the durable feed.",
+                    )
+                )
+            )
+            return
         requested = frame["before"]
         if frame["session_id"] != history_session_id:
             await ws.send(
@@ -811,7 +879,74 @@ async def _dispatch(
     await ws.send(json.dumps(protocol.build_refused("unhandled frame type: %s" % kind)))
 
 
-async def _submit_turn(ws, conn, registry, event_log, frame, session, bus, records=None):
+async def submit_internal_turn(frame, human, *, holder, registry, event_log, records=None):
+    """Submit a server-authenticated task under the installed worker grant.
+
+    This entry point is not exposed on the WebSocket. The caller must obtain
+    the task and principal from the authenticated hosted control plane.
+    """
+    from types import SimpleNamespace
+
+    from ..identity import Human
+
+    bus = holder.bus
+    worker = getattr(bus, "hosted_worker", None)
+    if (
+        not getattr(bus, "hosted_mode", False)
+        or worker is None
+        or not isinstance(human, Human)
+        or human.hosted_claims is not None
+        or (human.principal_id, human.workspace_id, human.project_id) != worker[:3]
+    ):
+        raise ValueError("task principal does not match the installed worker grant")
+    if getattr(registry, "hosted_feed", None) is None:
+        raise ValueError("internal task turns require a hosted durable feed")
+    try:
+        ok, validated = protocol.validate_inbound(frame)
+    except protocol.ProtocolVersionMismatch as exc:
+        raise ValueError("protocol version mismatch") from exc
+    if not ok:
+        raise ValueError(validated)
+    if validated["type"] != "turn":
+        raise ValueError("internal task must be a turn frame")
+
+    class Refusal:
+        async def send(self, raw):
+            raise ValueError(json.loads(raw)["reason"])
+
+    if not hosted_authority.enter_frame(bus):
+        raise ValueError("worker checkpoint is in progress")
+    fence = hosted_authority.FENCE.set((bus, bus.hosted_cancel_generation))
+    generation = hosted_authority.GENERATION.set(None)
+    try:
+        await holder.ensure(retry=True)
+        start = holder._start_task
+        if start is not None:
+            await asyncio.shield(start)
+        session = holder.session
+        if session is None:
+            raise ValueError("the agent could not be started")
+        conn = SimpleNamespace(human=human, tab_id=None)
+        await _submit_turn(
+            Refusal(),
+            conn,
+            registry,
+            event_log,
+            validated,
+            session,
+            bus,
+            records,
+            internal=True,
+        )
+    finally:
+        hosted_authority.FENCE.reset(fence)
+        hosted_authority.GENERATION.reset(generation)
+        hosted_authority.leave_frame(bus)
+
+
+async def _submit_turn(
+    ws, conn, registry, event_log, frame, session, bus, records=None, *, internal=False
+):
     # Resolved before the lock: a product's resolver may take seconds (Loom
     # reads the sketch and crops a render), and other tabs' turns queue on
     # the lock. A context that will not resolve refuses the message, with the
@@ -819,7 +954,9 @@ async def _submit_turn(ws, conn, registry, event_log, frame, session, bus, recor
     agent_blocks = None
     if _is_duplicate_turn(event_log, frame):
         _note_turn(frame.get("client_id"), "duplicate")
-        return
+        if internal:
+            raise ValueError("this turn was already submitted")
+        return None
     if turn_context.has_context(frame["blocks"]):
         try:
             agent_blocks = await turn_context.agent_blocks(
@@ -828,17 +965,27 @@ async def _submit_turn(ws, conn, registry, event_log, frame, session, bus, recor
         except turn_context.ContextRefused as exc:
             await ws.send(json.dumps(protocol.build_refused(str(exc), frame.get("client_id"))))
             _note_turn(frame.get("client_id"), "refused:context")
-            return
+            return None
     if bus is None:
-        await _submit_turn_locked(
-            ws, conn, registry, event_log, frame, session, bus, records, agent_blocks=agent_blocks
+        return await _submit_turn_locked(
+            ws,
+            conn,
+            registry,
+            event_log,
+            frame,
+            session,
+            bus,
+            records,
+            agent_blocks=agent_blocks,
+            internal=internal,
         )
-        return
     client_id = frame.get("client_id")
     inbox = turn_inbox.for_bus(bus)
     if inbox.has(client_id):
         _note_turn(client_id, "duplicate")
-        return
+        if internal:
+            raise ValueError("this turn is already pending")
+        return None
 
     async def attempt(from_held):
         held_session = session
@@ -865,18 +1012,25 @@ async def _submit_turn(ws, conn, registry, event_log, frame, session, bus, recor
                 held_session,
                 bus,
                 records,
-                hold_ok=True,
+                hold_ok=not internal,
                 from_held=from_held,
                 agent_blocks=agent_blocks,
+                internal=internal,
             )
 
-    if await attempt(False) is HOLD:
+    result = await attempt(False)
+    if internal:
+        if not result:
+            raise ValueError("the turn was not submitted")
+        return None
+    if result is HOLD:
         _note_turn(client_id, "held")
         inbox.add(
             lambda: attempt(True),
             client_id,
             lambda reason: _refuse(ws, client_id, reason),
         )
+    return None
 
 
 _INTERRUPTED = "stopped before it was sent; send it again"
@@ -941,6 +1095,7 @@ async def _submit_turn_locked(
     from_held=False,
     on_admitted=None,
     agent_blocks=None,
+    internal=False,
 ):
     """Hand one ``turn`` frame to the session, logging what the human sent.
 
@@ -985,12 +1140,16 @@ async def _submit_turn_locked(
     client_id = frame.get("client_id")
     if _is_duplicate_turn(event_log, frame):
         _note_turn(client_id, "duplicate")
-        return
+        return None
     holder = getattr(bus, "agent_holder", None)
+    if internal and holder is not None and holder.has_deferred():
+        await _refuse(ws, client_id, "another turn is waiting for the agent")
+        return None
     hosted_principal = None
     hosted_generation = None
     defer = (
-        holder is not None
+        not internal
+        and holder is not None
         and bus is not None
         and (session.agent_status() == AGENT_CONNECTING or holder.has_deferred())
     )
@@ -1009,29 +1168,31 @@ async def _submit_turn_locked(
         # agent is busy with work that cannot take it (an automatic
         # continuation, a full input queue, a turn still stopping) or earlier
         # messages are waiting, it is held and sent in order.
-        if isinstance(blocked_reason, Busy) or (
-            not from_held and turn_inbox.pending(bus)
-        ):
+        if isinstance(blocked_reason, Busy) or (not from_held and turn_inbox.pending(bus)):
             return HOLD
     if blocked_reason is not None:
         _note_turn(client_id, "refused:%s" % blocked_reason)
         await ws.send(json.dumps(protocol.build_refused(str(blocked_reason), client_id)))
-        return
+        return None
     if bus is not None and getattr(bus, "hosted_mode", False):
         if hosted_authority.fenced_out():
             # This frame waited for the lock while an interrupt cancelled it.
             _note_turn(client_id, "refused:fenced")
-            return
+            return None
         # Before anything is logged or handed on: whose authority the turn runs
         # under is decided here, and a refusal changes nothing.
         steering = hosted_authority.is_steer(bus)
-        refusal = hosted_authority.admit(bus, holder, conn.human.hosted_claims)
+        refusal = (
+            hosted_authority.admit_internal(bus, holder)
+            if internal
+            else hosted_authority.admit(bus, holder, conn.human.hosted_claims)
+        )
         if refusal is not None:
             if hold_ok and isinstance(refusal, Busy):
                 return HOLD
             _note_turn(client_id, "refused:%s" % refusal)
             await ws.send(json.dumps(protocol.build_refused(refusal, client_id)))
-            return
+            return None
         hosted_principal = bus.hosted_turn_principal
         hosted_generation = bus.hosted_turn_generation
     try:
@@ -1066,6 +1227,20 @@ async def _submit_turn_locked(
                 review_notification_ids=frame.get("review_notification_ids"),
             ),
         )
+        feed = getattr(registry, "hosted_feed", None)
+        if feed is not None:
+            await feed._tail
+            if feed._failure is not None:
+                if hosted_generation is not None and not steering:
+                    hosted_authority.abandon_admission(bus, hosted_generation)
+                await ws.send(
+                    json.dumps(
+                        protocol.build_refused(
+                            "Hosted feed unavailable; the turn was not sent.", client_id
+                        )
+                    )
+                )
+                return None
         _note_turn_logged(client_id, turn)
         bus.mark_turn_submitted(turn)
         if records is not None:
@@ -1104,6 +1279,8 @@ async def _submit_turn_locked(
                 )
             )
         )
+    else:
+        return True
 
 
 def _login(conn):
@@ -1165,8 +1342,12 @@ def _is_duplicate_turn(event_log, frame):
 
 def _publish(event_log, registry, event):
     """Append ``event`` to the log and schedule its broadcast to every viewer."""
-    seq = event_log.append(event)
-    asyncio.ensure_future(registry.broadcast(protocol.build_event(seq, event.to_wire())))
+    feed = getattr(registry, "hosted_feed", None)
+    if feed is not None:
+        feed.publish(registry, event_log, event)
+    else:
+        seq = event_log.append(event)
+        asyncio.ensure_future(registry.broadcast(protocol.build_event(seq, event.to_wire())))
 
 
 def build_registry(**kwargs):

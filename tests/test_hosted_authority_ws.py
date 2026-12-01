@@ -785,3 +785,173 @@ async def test_worker_authority_survives_turn_and_disconnect_for_internal_work(
         assert [blocks[0]["text"] for blocks, _ in session.submitted_turns] == ["first", "internal"]
     finally:
         await app.agent_stop()
+
+
+def _worker_human(**changes):
+    """The principal bound to the supervisor's launch grant, not a browser delegation."""
+    from annealage_ember.identity import Human
+
+    fields = {
+        "principal_id": PRINCIPAL,
+        "workspace_id": "wsp_test",
+        "project_id": "prj_test",
+    }
+    fields.update(changes)
+    return Human(**fields)
+
+
+def _internal_frame(text="task prompt"):
+    return {"v": protocol.PROTOCOL_VERSION, **_turn(text)}
+
+
+def _task_feed(app):
+    from annealage_ember.hosted_state import HostedFeed
+
+    feed = HostedFeed("http://front", "task-credential", "hosted-session")
+    app.agent_registry.hosted_feed = feed
+    return feed
+
+
+async def test_internal_turn_uses_worker_authority_and_waits_for_durable_prompt(
+    served_dir, tmp_path_factory, monkeypatch
+):
+    hosted = _build(served_dir, tmp_path_factory)
+    app = hosted.app
+    await app.agent_start()
+    feed = _task_feed(app)
+    entered = asyncio.Event()
+    acknowledged = asyncio.Event()
+    envelopes = []
+
+    async def append(seq, envelope):
+        envelopes.append(envelope)
+        entered.set()
+        await acknowledged.wait()
+        return {"event_id": "event-1", "sequence": seq}
+
+    monkeypatch.setattr(feed, "append", append)
+    try:
+        human = _worker_human()
+        # The server-authenticated worker grant has no browser expiry; the
+        # submission must neither require nor manufacture a delegation.
+        assert human.hosted_claims is None
+        pending = asyncio.create_task(app.agent_submit_internal_turn(_internal_frame(), human))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not pending.done()
+        assert hosted.sessions[0].submitted_turns == []
+        assert len(envelopes) == 1
+        acknowledged.set()
+        await asyncio.wait_for(pending, 5)
+        assert hosted.sessions[0].submitted_turns[0][0][0]["text"] == "task prompt"
+        assert human.hosted_claims is None
+        assert app.agent_bus.hosted_turn_principal == PRINCIPAL
+        assert _logged(app, "user_turn")[0]["principal_id"] == PRINCIPAL
+    finally:
+        acknowledged.set()
+        await app.agent_stop()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"principal_id": OTHER},
+        {"workspace_id": "wsp_other"},
+        {"project_id": "prj_other"},
+    ],
+)
+async def test_internal_turn_refuses_a_principal_outside_the_worker_binding(
+    served_dir, tmp_path_factory, changes
+):
+    hosted = _build(served_dir, tmp_path_factory)
+    app = hosted.app
+    await app.agent_start()
+    _task_feed(app)
+    try:
+        with pytest.raises(ValueError):
+            await app.agent_submit_internal_turn(_internal_frame(), _worker_human(**changes))
+        assert hosted.sessions[0].submitted_turns == []
+        assert not _logged(app, "user_turn")
+        assert not app.agent_bus.hosted_turn_live
+    finally:
+        await app.agent_stop()
+
+
+async def test_internal_turn_refuses_revoked_worker(served_dir, tmp_path_factory):
+    from annealage_ember import hosted_authority
+
+    hosted = _build(served_dir, tmp_path_factory)
+    app = hosted.app
+    await app.agent_start()
+    _task_feed(app)
+    try:
+        hosted_authority.revoke(app.agent_bus, None)
+        with pytest.raises(ValueError):
+            await app.agent_submit_internal_turn(_internal_frame(), _worker_human())
+        assert hosted.sessions[0].submitted_turns == []
+        assert not _logged(app, "user_turn")
+    finally:
+        await app.agent_stop()
+
+
+async def test_internal_turn_refuses_invalid_frame_before_admission(served_dir, tmp_path_factory):
+    hosted = _build(served_dir, tmp_path_factory)
+    app = hosted.app
+    await app.agent_start()
+    _task_feed(app)
+    try:
+        with pytest.raises(ValueError):
+            await app.agent_submit_internal_turn(
+                {"v": protocol.PROTOCOL_VERSION, "type": "turn", "blocks": "not blocks"},
+                _worker_human(),
+            )
+        assert hosted.sessions[0].submitted_turns == []
+        assert not _logged(app, "user_turn")
+        assert not app.agent_bus.hosted_turn_live
+    finally:
+        await app.agent_stop()
+
+
+async def test_internal_turn_refuses_a_stale_cancel_fence(served_dir, tmp_path_factory):
+    from annealage_ember import hosted_authority
+
+    hosted = _build(served_dir, tmp_path_factory)
+    app = hosted.app
+    await app.agent_start()
+    _task_feed(app)
+    try:
+        bus = app.agent_bus
+        async with bus.turn_submission_lock:
+            pending = asyncio.create_task(
+                app.agent_submit_internal_turn(_internal_frame(), _worker_human())
+            )
+            while not bus.hosted_frames:  # noqa: ASYNC110 - no event exposes the frame
+                await asyncio.sleep(0)
+            hosted_authority.interrupt(bus, None)
+        with pytest.raises(ValueError):
+            await pending
+        assert hosted.sessions[0].submitted_turns == []
+        assert not _logged(app, "user_turn")
+    finally:
+        await app.agent_stop()
+
+
+async def test_internal_turn_is_not_sent_when_durable_prompt_fails(
+    served_dir, tmp_path_factory, monkeypatch
+):
+    hosted = _build(served_dir, tmp_path_factory)
+    app = hosted.app
+    await app.agent_start()
+    feed = _task_feed(app)
+
+    async def fail_append(seq, envelope):
+        raise ConnectionError("no durable acknowledgement")
+
+    monkeypatch.setattr(feed, "append", fail_append)
+    try:
+        with pytest.raises(ValueError):
+            await app.agent_submit_internal_turn(_internal_frame(), _worker_human())
+        assert hosted.sessions[0].submitted_turns == []
+        assert not app.agent_bus.hosted_turn_live
+    finally:
+        with pytest.raises(RuntimeError, match="hosted feed delivery failed"):
+            await app.agent_stop()

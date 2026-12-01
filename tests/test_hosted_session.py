@@ -124,6 +124,42 @@ def _build(served_dir, tmp_path_factory, *, verifier=None, sink=True, **kwargs):
     return _App(app, sink, built)
 
 
+@pytest.mark.parametrize("bound_session", [None, "20261201T120000Z-12345678"])
+async def test_headless_shared_task_never_opens_a_native_feed(
+    served_dir, tmp_path_factory, monkeypatch, bound_session
+):
+    monkeypatch.setenv("ANNEALAGE_PROJECT_TASK_TOKEN", "task-token")
+    monkeypatch.setenv("ANNEALAGE_FRONT_URL", "https://front.example")
+    if bound_session is None:
+        monkeypatch.delenv("ANNEALAGE_PROJECT_SESSION_ID", raising=False)
+    else:
+        monkeypatch.setenv("ANNEALAGE_PROJECT_SESSION_ID", bound_session)
+    state = tmp_path_factory.mktemp("headless-state")
+    service = tmp_path_factory.mktemp("headless-service")
+    app = create_toy_app(
+        served_dir,
+        hosted_mode=True,
+        hosted_verifier=_Verifier(),
+        hosted_state_dir=state,
+        settings=settings.resolve(service, flags={"backend": "omp"}),
+    )
+    assert app.agent_registry.hosted_feed is None
+
+
+@pytest.mark.parametrize("bound_session", [None, "different-session"])
+async def test_hosted_agent_feed_still_requires_its_bound_session(
+    served_dir, tmp_path_factory, monkeypatch, bound_session
+):
+    monkeypatch.setenv("ANNEALAGE_PROJECT_TASK_TOKEN", "task-token")
+    monkeypatch.setenv("ANNEALAGE_FRONT_URL", "https://front.example")
+    if bound_session is None:
+        monkeypatch.delenv("ANNEALAGE_PROJECT_SESSION_ID", raising=False)
+    else:
+        monkeypatch.setenv("ANNEALAGE_PROJECT_SESSION_ID", bound_session)
+    with pytest.raises(ValueError, match="session does not match"):
+        _build(served_dir, tmp_path_factory)
+
+
 @pytest.fixture
 def hosted(served_dir, tmp_path_factory):
     return _build(served_dir, tmp_path_factory)
@@ -332,3 +368,348 @@ async def test_terminal_close_does_not_require_a_resume_factory(hosted):
     hosted_authority.quiesce(hosted.app.agent_bus)
     assert await holder.checkpoint_close(terminal=True)
     assert holder.session is None
+
+
+async def test_standalone_publication_still_broadcasts_and_replays_locally(tmp_path):
+    from annealage_ember import protocol
+    from annealage_ember.app import _event_publisher
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog
+
+    class Registry:
+        def __init__(self):
+            self.frames = []
+
+        async def broadcast(self, frame):
+            self.frames.append(frame)
+
+    path = tmp_path / "events.jsonl"
+    log = EventLog(str(path))
+    registry = Registry()
+    event = TextDelta(turn=1, text="standalone answer")
+    _event_publisher(registry, log)(event)
+    await asyncio.sleep(0)
+
+    expected = event.to_wire()
+    assert registry.frames == [protocol.build_event(1, expected)]
+    assert EventLog(str(path)).replay(0).events == [(1, expected)]
+
+
+async def test_worker_loss_during_unacknowledged_output_never_confirms_it(monkeypatch):
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog
+
+    class Registry:
+        def __init__(self):
+            self.frames = []
+
+        async def broadcast(self, frame):
+            self.frames.append(frame)
+
+    entered = asyncio.Event()
+
+    async def blocked_append(_sequence, _envelope):
+        entered.set()
+        await asyncio.Event().wait()
+
+    feed = HostedFeed("http://unreachable.invalid", "task-token", "session")
+    monkeypatch.setattr(feed, "append", blocked_append)
+    registry = Registry()
+    feed.publish(registry, EventLog(), TextDelta(turn=1, text="unfinished answer"))
+    await asyncio.wait_for(entered.wait(), 1)
+    for frame in registry.frames:
+        if frame.get("type") == "event":
+            assert frame.get("provisional") is True
+            assert not frame.get("durable")
+
+    # Terminating the worker before the remote acknowledgement cannot turn its
+    # local event into a confirmed conversation record.
+    feed._tail.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await feed._tail
+    assert not any(frame.get("durable") for frame in registry.frames)
+
+
+async def test_lost_acknowledgements_retry_the_same_feed_identity(monkeypatch):
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import hosted_feed_event
+
+    feed = HostedFeed("http://unreachable.invalid", "task-token", "session")
+    event = TextDelta(turn=1, text="answer")
+    envelope = hosted_feed_event(event)
+    attempts = []
+
+    def lose_acknowledgement(path, payload):
+        attempts.append((path, json.loads(json.dumps(payload))))
+        raise TimeoutError("the response was lost")
+
+    monkeypatch.setattr(feed, "_post", lose_acknowledgement)
+    with pytest.raises(TimeoutError):
+        await feed.append(17, envelope)
+
+    assert attempts == [("/project-state/feed", {"native_sequence": 17, "envelope": envelope})] * 3
+
+
+@pytest.mark.parametrize("stale_cache", [False, True])
+async def test_unavailable_central_replay_never_falls_back_to_local_cache(
+    tmp_path, monkeypatch, stale_cache
+):
+    from annealage_ember import protocol
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.http.ws import _greet
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog
+
+    class Socket:
+        def __init__(self):
+            self.frames = []
+
+        async def receive(self):
+            return json.dumps(
+                {
+                    "v": protocol.PROTOCOL_VERSION,
+                    "type": "hello",
+                    "last_seq": 0,
+                    "session_id": "session",
+                    "viewer": {"tab_id": "tab-1"},
+                }
+            )
+
+        async def send(self, data):
+            self.frames.append(json.loads(data))
+
+    async def unavailable(_after):
+        raise ConnectionError("central service unavailable")
+
+    log = EventLog(str(tmp_path / "events.jsonl"))
+    if stale_cache:
+        log.append(TextDelta(turn=1, text="unconfirmed cached text"))
+    feed = HostedFeed("http://unreachable.invalid", "task-token", "session")
+    monkeypatch.setattr(feed, "replay", unavailable)
+    socket = Socket()
+
+    assert await _greet(socket, log, None, session_id="session", hosted_feed=feed) is None
+    assert [frame["type"] for frame in socket.frames] == ["refused"]
+    assert "unconfirmed cached text" not in json.dumps(socket.frames)
+
+
+@pytest.mark.parametrize("stale_cache", [False, True])
+async def test_rehydrate_hosted_recovers_confirmed_counters_idempotently(tmp_path, stale_cache):
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog
+
+    log = EventLog(str(tmp_path / "events.jsonl"))
+    if stale_cache:
+        log.append(UserTurn(turn=9, blocks=[], client_id="local-only"))
+    confirmed = UserTurn(turn=2, blocks=[], client_id="confirmed").to_wire()
+    records = [(2, confirmed), (4, TextDelta(turn=2, text="answer").to_wire())]
+
+    for _ in range(2):
+        log.rehydrate_hosted(records)
+        assert log.current_seq == 4
+        assert log.last_turn == 2
+        assert log.has_user_turn("confirmed")
+        assert not log.has_user_turn("local-only")
+
+    assert log.append(TextDelta(turn=2, text="next")) == 5
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+async def test_rehydrate_hosted_rejects_conflicting_cached_records(tmp_path, on_disk):
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog
+
+    path = str(tmp_path / "events.jsonl") if on_disk else None
+    log = EventLog(path)
+    log.append(TextDelta(turn=1, text="local"))
+    if on_disk:
+        log = EventLog(path)  # Reopen with an empty ring; conflict is on disk.
+    before = (log.current_seq, log.last_turn)
+    with pytest.raises(ValueError, match="conflicts"):
+        log.rehydrate_hosted([(1, TextDelta(turn=1, text="different").to_wire())])
+    assert (log.current_seq, log.last_turn) == before
+
+
+@pytest.mark.parametrize("bad_seq", [0, -1, True, 2])
+async def test_rehydrate_hosted_rejects_bad_sequences_before_mutating_state(bad_seq):
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog
+
+    log = EventLog()
+    wire = TextDelta(turn=1, text="answer").to_wire()
+    with pytest.raises(ValueError):
+        log.rehydrate_hosted([(2, wire), (bad_seq, wire)])
+    assert log.current_seq == 0
+    assert log.last_turn == 0
+
+
+async def test_rehydrate_hosted_preserves_higher_local_sequence_without_trusting_local_turn():
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog
+
+    log = EventLog()
+    for index in range(5):
+        log.append(TextDelta(turn=9, text=str(index)))
+    confirmed = UserTurn(turn=2, blocks=[], client_id="confirmed").to_wire()
+    log.rehydrate_hosted([(6, confirmed)])
+    log.append(UserTurn(turn=9, blocks=[], client_id="unconfirmed"))
+    log.rehydrate_hosted([(6, confirmed)])
+    assert log.current_seq == 7
+    assert log.last_turn == 2
+    assert log.has_user_turn("confirmed")
+    assert not log.has_user_turn("unconfirmed")
+
+
+async def test_rehydrate_hosted_rejects_invalid_event_without_mutation():
+    from annealage_ember.session.events import EventLog
+
+    log = EventLog()
+    confirmed = UserTurn(turn=1, blocks=[], client_id="confirmed").to_wire()
+    with pytest.raises(ValueError):
+        log.rehydrate_hosted([(1, confirmed), (2, {"kind": "permission_request"})])
+    assert log.current_seq == 0
+    assert not log.has_user_turn("confirmed")
+
+
+async def test_held_feed_uses_task_bound_transport_without_worker_scope(monkeypatch):
+    from io import BytesIO
+
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import hosted_feed_event
+
+    requests = []
+
+    def respond(request, timeout):
+        requests.append(
+            (request.full_url, request.get_header("Authorization"), json.loads(request.data))
+        )
+        return BytesIO(b'{"event_id":"held-event","sequence":4}')
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    feed = HostedFeed("http://127.0.0.1:18083", "held-task-token", "held-session")
+    envelope = hosted_feed_event(TextDelta(turn=1, text="held output"))
+    assert await feed.append(7, envelope) == {"event_id": "held-event", "sequence": 4}
+    assert requests == [
+        (
+            "http://127.0.0.1:18083/project-state/feed",
+            "Bearer held-task-token",
+            {"native_sequence": 7, "envelope": envelope},
+        )
+    ]
+
+
+@pytest.mark.parametrize("wrong", ["branch", "session"])
+async def test_held_feed_rejects_cross_scope_replay(monkeypatch, wrong):
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import EventLog, hosted_feed_event
+
+    feed = HostedFeed("http://front", "held-task-token", "held-session")
+    record = {
+        "kind": "ember.event",
+        "branch": "migration-recovery",
+        "payload": {
+            "session_id": "held-session",
+            "native_sequence": 3,
+            "event": hosted_feed_event(TextDelta(turn=1, text="held output")),
+        },
+    }
+    pages = [
+        {"events": [record], "cursor": 1},
+        {"events": [], "cursor": 1},
+    ]
+    monkeypatch.setattr(feed, "_post", lambda _path, _body: pages.pop(0))
+    feed.recover(EventLog(), "migration-recovery")
+    record["branch" if wrong == "branch" else "payload"] = (
+        "main" if wrong == "branch" else {**record["payload"], "session_id": "other"}
+    )
+    monkeypatch.setattr(feed, "_post", lambda _path, _body: {"events": [record], "cursor": 2})
+    with pytest.raises(ValueError, match="binding mismatch"):
+        await feed.replay()
+
+
+async def test_held_feed_recovery_rejects_ordinary_branch(monkeypatch):
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.session.events import EventLog
+
+    feed = HostedFeed("http://front", "held-task-token", "held-session")
+    monkeypatch.setattr(
+        feed,
+        "_post",
+        lambda _path, _body: {
+            "events": [
+                {
+                    "branch": "main",
+                    "kind": "ember.interrupted",
+                    "payload": {"session_id": "held-session"},
+                }
+            ],
+            "cursor": 1,
+        },
+    )
+    with pytest.raises(ValueError, match="binding mismatch"):
+        feed.recover(EventLog(), "migration-recovery")
+
+
+async def test_held_feed_replays_durable_interruption_independently_of_native_cursor(monkeypatch):
+    from annealage_ember import protocol
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.http.ws import _greet
+    from annealage_ember.session.events import EventLog
+
+    class Socket:
+        def __init__(self):
+            self.frames = []
+
+        async def receive(self):
+            return json.dumps(
+                {
+                    "v": protocol.PROTOCOL_VERSION,
+                    "type": "hello",
+                    "last_seq": 9,
+                    "session_id": "held-session",
+                    "viewer": {"tab_id": "tab"},
+                }
+            )
+
+        async def send(self, data):
+            self.frames.append(json.loads(data))
+
+    feed = HostedFeed("http://front", "held-task-token", "held-session")
+    pages = [
+        {
+            "events": [
+                {
+                    "kind": "ember.interrupted",
+                    "event_id": "held-interruption",
+                    "branch": "migration-recovery",
+                    "payload": {
+                        "session_id": "held-session",
+                        "native_sequence": 9,
+                        "turn": 1,
+                        "reason": "worker lost",
+                    },
+                }
+            ],
+            "cursor": 11,
+        },
+        {"events": [], "cursor": 11},
+    ]
+    monkeypatch.setattr(feed, "_post", lambda _path, _body: pages.pop(0))
+    feed._branch = "migration-recovery"
+    socket = Socket()
+    result = await _greet(socket, EventLog(), None, session_id="held-session", hosted_feed=feed)
+    assert result is not None
+    feed.lock.release()
+    assert socket.frames == [
+        {
+            "type": "hosted_interrupted",
+            "event_id": "held-interruption",
+            "turn": 1,
+            "reason": "worker lost",
+            "durable": True,
+        }
+    ]
