@@ -41,6 +41,7 @@ invoice; the proxy remains the authoritative meter.
 """
 
 import asyncio
+import base64
 import collections
 import hashlib
 import json
@@ -71,6 +72,15 @@ DISPLAY_LIMIT = 120
 SINK_TIMEOUT = 10.0
 #: How long a feed append keeps waiting out the front's 429 before the feed is declared failed.
 RATE_LIMIT_WAIT = 60.0
+#: How long the live relay gathers a streamed reply before passing it on; an open page sees it about this late.
+LIVE_INTERVAL = 0.15
+#: Most the relay holds while a batch is in flight; past it the oldest are dropped (the page is told of the gap).
+LIVE_MAX_EVENTS = 2000
+LIVE_MAX_BYTES = 768 * 1024
+#: How long ``HostedFeed.settled`` lets the relay pass on its last batch.
+LIVE_SETTLE_WAIT = 2.0
+#: Largest piece of the native session file one sync uploads; a bigger gain goes up in pieces.
+NATIVE_PART_BYTES = 8 * 1024 * 1024
 MAX_ATTEMPTS = 5
 MAX_PENDING = 1000
 
@@ -455,7 +465,24 @@ class UsageRecorder:
 
 
 class HostedFeed:
-    """Task-authenticated access to the central project's durable event feed."""
+    """Task-authenticated access to the central project's conversation of one agent session.
+
+    What a page shows of the conversation travels three ways, each with the loss it can afford:
+
+    * The **feed** journals prompts, tool intents and results and turn ends
+      (``base.HOSTED_DURABLE_EVENTS``), in order, each acknowledged before it is shown as
+      durable. Recovery, unknown tool outcomes and external actions are decided from it.
+    * The agent's own **native session file** (omp's JSONL) is the record of what it said;
+      streamed text is never journaled. Before a tool intent, tool result or turn end is
+      appended, what the file gained since the last sync is uploaded
+      (``/project-state/native-progress``), so the message a tool call or turn end closes is
+      durable no later than the feed row that closes it. A worker killed mid-turn loses only
+      the message it was streaming. A failed sync fails the feed, as a failed append does.
+    * The **live relay** (``/project-state/live``) passes everything a page shows, streamed
+      text included, to the pages open on the branch, in batches every ``LIVE_INTERVAL``
+      seconds. It is best effort and never stored: a lost batch makes a page wait for the
+      durable rows instead.
+    """
 
     def __init__(self, url, token, session_id):
         if not all(isinstance(value, str) and value for value in (url, token, session_id)):
@@ -468,6 +495,17 @@ class HostedFeed:
         self._failure = None
         self._confirmed_seq = 0
         self.on_failure = None
+        #: ``() -> path`` of the agent's native session file, or None while it has none.
+        self.native_path = None
+        # (device, inode, size, sha256) of the native file as the control plane holds it.
+        self._native = None
+        self._live = []
+        self._live_size = 0
+        # The newest native sequence that left ``_live``, sent or dropped: the relay's
+        # ``previous``, so a batch that never arrived shows as a gap.
+        self._live_through = 0
+        self._live_task = None
+        self._live_warned = False
         self.lock = asyncio.Lock()
 
     def _post(self, path, payload):
@@ -480,16 +518,14 @@ class HostedFeed:
         with urllib.request.urlopen(request, timeout=SINK_TIMEOUT) as response:
             return json.load(response)
 
-    async def append(self, native_sequence, envelope):
-        """Append one record. A 429 is the front pacing this task (a fast stream outruns its per-job
-        rate), not a failure: wait as asked and resend, up to ``RATE_LIMIT_WAIT`` seconds in all.
-        Other transport failures get two quick retries before the feed is declared failed."""
-        payload = {"native_sequence": native_sequence, "envelope": envelope}
+    async def _send(self, path, payload):
+        """POST with the feed's delivery policy. A 429 is the front pacing this task, not a
+        failure: wait as asked and resend, up to ``RATE_LIMIT_WAIT`` seconds in all. Other
+        transport failures get two quick retries before the caller declares the feed failed."""
         attempt, waited = 0, 0.0
         while True:
             try:
-                result = await asyncio.to_thread(self._post, "/project-state/feed", payload)
-                break
+                return await asyncio.to_thread(self._post, path, payload)
             except urllib.error.HTTPError as exc:
                 if exc.code != 429 or waited >= RATE_LIMIT_WAIT:
                     raise
@@ -503,6 +539,12 @@ class HostedFeed:
                 attempt += 1
                 if attempt == 3:
                     raise
+
+    async def append(self, native_sequence, envelope):
+        """Append one durable record (see ``_send`` for what is retried)."""
+        result = await self._send(
+            "/project-state/feed", {"native_sequence": native_sequence, "envelope": envelope}
+        )
         if (
             not isinstance(result, dict)
             or not result.get("event_id")
@@ -510,6 +552,83 @@ class HostedFeed:
         ):
             raise ValueError("invalid hosted feed acknowledgement")
         return result
+
+    async def sync_native(self):
+        """Upload what the native session file gained since the last sync; nothing when it has
+        not grown. The whole file goes up on a job's first sync, when omp rewrote earlier bytes
+        (its title line) or when the control plane holds a different length."""
+        from .session.omp_session_file import capture_native_snapshot
+
+        path = self.native_path() if self.native_path is not None else None
+        if not path:
+            return
+        try:
+            snapshot = await asyncio.to_thread(capture_native_snapshot, path)
+        except FileNotFoundError:
+            return
+        data = snapshot.data
+        offset = 0
+        held = self._native
+        if (
+            held is not None
+            and held[:2] == (snapshot.device, snapshot.inode)
+            and len(data) >= held[2]
+            and hashlib.sha256(data[: held[2]]).hexdigest() == held[3]
+        ):
+            offset = held[2]
+        if offset == len(data):
+            return
+        while offset < len(data):
+            end = min(len(data), offset + NATIVE_PART_BYTES)
+            payload = {
+                "offset": offset,
+                "data_base64": base64.b64encode(data[offset:end]).decode("ascii"),
+                "sha256": hashlib.sha256(data[:end]).hexdigest(),
+                "native_sequence": self._confirmed_seq,
+            }
+            try:
+                await self._send("/project-state/native-progress", payload)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 409 or offset == 0:
+                    raise
+                offset = 0  # the control plane holds another length: send the whole file
+                continue
+            offset = end
+        self._native = (snapshot.device, snapshot.inode, len(data), snapshot.sha256)
+
+    def _relay(self, seq, wire):
+        self._live.append((seq, wire))
+        self._live_size += len(json.dumps(wire, separators=(",", ":")))
+        while len(self._live) > 1 and (
+            len(self._live) > LIVE_MAX_EVENTS or self._live_size > LIVE_MAX_BYTES
+        ):
+            dropped, old = self._live.pop(0)
+            self._live_size -= len(json.dumps(old, separators=(",", ":")))
+            self._live_through = dropped
+        if self._live_task is None:
+            self._live_task = asyncio.ensure_future(self._relay_flush())
+
+    async def _relay_flush(self):
+        try:
+            while self._live:
+                await asyncio.sleep(LIVE_INTERVAL)
+                batch, self._live, self._live_size = self._live, [], 0
+                previous, self._live_through = self._live_through, batch[-1][0]
+                payload = {
+                    "previous": previous,
+                    "events": [{"native_sequence": seq, "event": wire} for seq, wire in batch],
+                }
+                try:
+                    await asyncio.to_thread(self._post, "/project-state/live", payload)
+                except Exception as exc:
+                    if not self._live_warned:
+                        self._live_warned = True
+                        _warn(
+                            "hosted live relay unavailable; open pages wait for saved messages: %s"
+                            % exc
+                        )
+        finally:
+            self._live_task = None
 
     async def replay(self, after=0):
         result = await asyncio.to_thread(
@@ -565,9 +684,15 @@ class HostedFeed:
         self._confirmed_seq = max((seq for seq, _ in records), default=0)
 
     async def settled(self):
-        """Drain queued writes and return the last centrally acknowledged native cursor."""
+        """Drain queued writes and return the last centrally acknowledged native cursor. The
+        relay gets a moment to pass on its last batch; it is not waited for beyond that."""
         if self._tail is not None:
             await self._tail
+        if self._live_task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._live_task), LIVE_SETTLE_WAIT)
+            except asyncio.TimeoutError:
+                pass
         if self._failure is not None:
             raise RuntimeError("hosted feed delivery failed") from self._failure
         return self._confirmed_seq
@@ -603,6 +728,11 @@ class HostedFeed:
             raise ValueError("event has no hosted privacy classification")
         envelope = hosted_feed_event(event)
         seq = event_log.append(event)
+        if envelope is not None:
+            self._relay(seq, envelope["event"])
+        durable = type(event) in base.HOSTED_DURABLE_EVENTS
+        # The message a tool call or a turn end closes is in the native file before its row.
+        sync = type(event) in (base.ToolUse, base.ToolResult, base.TurnEnd)
         previous = self._tail
 
         async def deliver():
@@ -613,15 +743,13 @@ class HostedFeed:
             async with self.lock:
                 try:
                     frame = protocol.build_event(seq, event.to_wire())
-                    if envelope is not None:
+                    if durable:
+                        if sync:
+                            await self.sync_native()
                         await self.append(seq, envelope)
                         self._confirmed_seq = seq
                         frame["durable"] = True
-                        frame["provisional"] = event.kind in (
-                            "text_delta",
-                            "tool_use",
-                            "tool_result",
-                        )
+                        frame["provisional"] = event.kind in ("tool_use", "tool_result")
                     await registry.broadcast(frame)
                 except Exception as exc:
                     self._failure = exc

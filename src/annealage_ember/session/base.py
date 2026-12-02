@@ -798,10 +798,22 @@ GENERIC_EVENTS = (
 )
 
 # Deliberately separate from GENERIC_EVENTS: adding a local event must not
-# silently make it eligible for the project-readable hosted feed.
+# silently make it eligible for the project-readable hosted feed. These are
+# what a project page sees of a hosted conversation, live (the relay).
 HOSTED_FEED_EVENTS = (
     UserTurn,
     TextDelta,
+    ToolUse,
+    ToolResult,
+    TurnEnd,
+)
+
+# What of it the central feed journals. Streamed text is not journaled: its
+# durable record is the agent's own session file, synced at each tool call and
+# turn end (``hosted_state.HostedFeed``). Prompts, tool intents and results and
+# turn ends stay, because recovery and unknown-outcome handling decide from them.
+HOSTED_DURABLE_EVENTS = (
+    UserTurn,
     ToolUse,
     ToolResult,
     TurnEnd,

@@ -414,35 +414,46 @@ async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_f
             await hosted_feed.lock.acquire()
             position = position if type(position) is int and position >= 0 else 0
             cursor = 0
+            frames = []
             try:
                 while True:
                     page = await hosted_feed.replay(cursor)
                     for record in page["events"]:
+                        payload = record["payload"]
                         if record["kind"] == "ember.interrupted":
-                            payload = record["payload"]
-                            await ws.send(
-                                json.dumps(
+                            frames.append(
+                                (
+                                    payload.get("native_sequence", 0),
                                     {
                                         "type": "hosted_interrupted",
                                         "event_id": record["event_id"],
                                         "turn": payload["turn"],
                                         "reason": payload["reason"],
                                         "durable": True,
-                                    }
+                                    },
                                 )
                             )
                             continue
-                        payload = record["payload"]
                         seq = payload["native_sequence"]
                         if seq > position:
                             frame = protocol.build_event(seq, payload["event"]["event"])
                             frame["durable"] = True
                             frame["provisional"] = payload["provisional"]
-                            await ws.send(json.dumps(frame))
+                            frames.append((seq, frame))
                     next_cursor = page["cursor"]
                     if next_cursor <= cursor:
-                        return frame_hello
+                        break
                     cursor = next_cursor
+                # Streamed text is not journaled (its record is the agent's session file):
+                # what this process streamed comes from its own log, in sequence order.
+                central = {seq for seq, _ in frames}
+                for seq, wire in event_log.replay(position).events:
+                    if wire.get("kind") == "text_delta" and seq not in central:
+                        frames.append((seq, protocol.build_event(seq, wire)))
+                frames.sort(key=lambda item: item[0])
+                for _, frame in frames:
+                    await ws.send(json.dumps(frame))
+                return frame_hello
             except asyncio.CancelledError:
                 hosted_feed.lock.release()
                 raise

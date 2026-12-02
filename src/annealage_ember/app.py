@@ -924,6 +924,8 @@ def create_app(
             raise SystemExit("hosted durable feed failed; terminating the task")
 
         feed.on_failure = _feed_failure
+        # The agent's own session file, synced to the control plane at each tool call and turn end.
+        feed.native_path = lambda: getattr(holder.session, "session_file", None)
     holder.redeliveries = redeliveries
     app.agent_holder = holder
     # How a turn accepted while the agent starts is kept for it (ws.py).

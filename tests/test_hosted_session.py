@@ -397,7 +397,7 @@ async def test_standalone_publication_still_broadcasts_and_replays_locally(tmp_p
 
 async def test_worker_loss_during_unacknowledged_output_never_confirms_it(monkeypatch):
     from annealage_ember.hosted_state import HostedFeed
-    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.base import ToolUse
     from annealage_ember.session.events import EventLog
 
     class Registry:
@@ -415,8 +415,9 @@ async def test_worker_loss_during_unacknowledged_output_never_confirms_it(monkey
 
     feed = HostedFeed("http://unreachable.invalid", "task-token", "session")
     monkeypatch.setattr(feed, "append", blocked_append)
+    monkeypatch.setattr(feed, "_post", lambda _path, _payload: {"accepted": 1})
     registry = Registry()
-    feed.publish(registry, EventLog(), TextDelta(turn=1, text="unfinished answer"))
+    feed.publish(registry, EventLog(), ToolUse(turn=1, tool_use_id="call-1", name="read", input={}))
     await asyncio.wait_for(entered.wait(), 1)
     for frame in registry.frames:
         if frame.get("type") == "event":
