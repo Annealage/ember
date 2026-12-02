@@ -313,3 +313,52 @@ def test_model_controls_separate_saved_runtime_and_resolve_inheritance(tmp_path)
     assert rows["fallbackLabel"] == "Permission mode"  # the key's name in words
     assert rows["fallbackNote"] == "Set for this project"
     assert rows["options"] == ["(not set)", "Ask as usual", "Accept edits", "Plan only"]
+
+
+LOG_HARNESS = r"""
+import { readFileSync } from "node:fs";
+
+const source = readFileSync(process.argv[2], "utf8").replace(/^import .*;$/gm, "")
+  + "\nexport { agentLogSection };";
+function el(tag) {
+  return {
+    tagName: tag.toUpperCase(), children: [], className: "",
+    get textContent() { return this.text ?? this.children.map(c => c.textContent).join(" "); },
+    set textContent(value) { this.text = String(value); this.children = []; },
+    appendChild(child) { this.children.push(child); return child; },
+  };
+}
+globalThis.document = { createElement: el };
+globalThis.withToken = (path) => path;
+globalThis.appUrl = (path) => path;
+const answers = [];
+globalThis.fetch = async () => ({ json: async () => answers.shift() });
+const { agentLogSection } = await import(
+  "data:text/javascript;base64," + Buffer.from(source).toString("base64")
+);
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const listed = async (answer) => {
+  answers.push(answer);
+  const section = agentLogSection();
+  await settle();
+  return section.children[1].textContent;
+};
+console.log(JSON.stringify({
+  reason: await listed({ ok: false, error: "A shared project's agent runs in a job of its own." }),
+  refused: await listed(null),
+  none: await listed({ ok: true, logs: [] }),
+}));
+"""
+
+
+def test_an_agent_log_listing_refused_with_a_reason_shows_it(tmp_path):
+    script = tmp_path / "log-harness.mjs"
+    script.write_text(LOG_HARNESS)
+    run = subprocess.run(
+        ["node", str(script), str(SETTINGS_JS)], capture_output=True, text=True, timeout=30
+    )
+    assert run.returncode == 0, run.stderr
+    output = json.loads(run.stdout)
+    assert output["reason"] == "A shared project's agent runs in a job of its own."
+    assert output["refused"] == "The agent's logs could not be listed."
+    assert output["none"] == "This run's agent has no logs of its own."

@@ -38,7 +38,8 @@
  * transcript, a Codex rollout, each backend's stderr) with where each one is,
  * and shows the end of one on request (`GET /agent/logs/<name>`), since that is
  * where the reason for a failure usually is. It is filled in once the window
- * is open, so a slow disk never holds up the settings.
+ * is open, so a slow disk never holds up the settings. A listing refused with
+ * an `error` (a hosted page with no agent process to ask) shows that reason.
  */
 
 import { store } from "./store.js";
@@ -607,7 +608,9 @@ function agentLogSection() {
   fetchAgentLogs(appUrl("agent/logs")).then((payload) => {
     const logs = payload && payload.ok === true ? payload.logs : null;
     if (!logs) {
-      list.textContent = "The agent's logs could not be listed.";
+      // A refusal that says why (a hosted product's page with no agent process to ask) says so.
+      list.textContent = (payload && typeof payload.error === "string" && payload.error)
+        || "The agent's logs could not be listed.";
     } else if (!logs.length) {
       list.textContent = "This run's agent has no logs of its own.";
     } else {
