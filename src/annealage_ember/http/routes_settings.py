@@ -8,7 +8,11 @@ Registers, against one served directory:
                       keys out, and the diagnostics block
     PUT  /settings   validate a batch of changes and write each to its own layer
 
-Both go through the app's ``identity.BrowserAuth`` (a permitted ``Origin``,
+and sets ``app.agent_settings_payload``, the coroutine building the ``GET`` body,
+for a product that publishes the window's contents rather than serving them from
+this process (hosted Loom's shared projects, whose page reads a projection).
+
+Both routes go through the app's ``identity.BrowserAuth`` (a permitted ``Origin``,
 then a tailnet login or the browser token), and refuse with the same
 opaque response ``/ws`` returns, so neither tells an unauthenticated caller
 which check it failed. ``PUT`` is privilege-relevant beyond the obvious: it can
@@ -282,6 +286,10 @@ def register_settings_routes(
                 pending[name] = {"value": source[name], "from": source.provenance(name)}
         body["pending"] = pending
         return body
+
+    # The same read for a product that publishes the window's contents itself, with no request to
+    # authenticate: a hosted product whose page reads its projections, not this process.
+    app.agent_settings_payload = _payload
 
     @app.get("/settings")
     async def get_settings(req):

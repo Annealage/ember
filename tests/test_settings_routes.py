@@ -450,6 +450,21 @@ async def test_hosted_settings_reads_hide_backend_and_credentials(served_dir):
     assert "private.example" not in json.dumps(payload)
 
 
+async def test_the_window_payload_is_readable_without_a_request(served_dir):
+    """A product that publishes the window's contents (hosted Loom's shared projects) reads the same body."""
+    state_dir = served_dir.parent / "worker-state"
+    service_dir = state_dir.parent / "service-settings"
+    app = create_toy_app(
+        served_dir,
+        hosted_mode=True,
+        hosted_verifier=_HostedVerifier(),
+        hosted_state_dir=state_dir,
+        settings=settings.resolve(service_dir),
+    )
+    served = body_of(await make_test_client(app).get("/settings", headers=_hosted_headers()))
+    assert await app.agent_settings_payload() == served
+
+
 @pytest.mark.parametrize(
     "changes",
     [
