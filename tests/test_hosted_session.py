@@ -713,3 +713,44 @@ async def test_held_feed_replays_durable_interruption_independently_of_native_cu
             "durable": True,
         }
     ]
+
+
+async def test_a_paced_feed_append_waits_out_429_and_a_long_one_fails(monkeypatch):
+    """A fast stream outruns the front's per-job rate; that is pacing, not a dead feed."""
+    import email.message
+    import urllib.error
+
+    from annealage_ember import hosted_state
+    from annealage_ember.hosted_state import HostedFeed
+    from annealage_ember.session.base import TextDelta
+    from annealage_ember.session.events import hosted_feed_event
+
+    sleeps = []
+
+    async def no_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(hosted_state.asyncio, "sleep", no_sleep)
+    headers = email.message.Message()
+    headers["Retry-After"] = "1"
+    feed = HostedFeed("http://front.invalid", "task-token", "session")
+    envelope = hosted_feed_event(TextDelta(turn=1, text="fast"))
+    calls = []
+
+    def paced(path, payload):
+        calls.append(path)
+        if len(calls) <= 3:
+            raise urllib.error.HTTPError(path, 429, "Too Many Requests", headers, None)
+        return {"event_id": "e1", "sequence": 9}
+
+    monkeypatch.setattr(feed, "_post", paced)
+    assert (await feed.append(1, envelope))["sequence"] == 9
+    assert len(calls) == 4 and sleeps == [1.0, 1.0, 1.0]
+
+    def always_limited(path, payload):
+        raise urllib.error.HTTPError(path, 429, "Too Many Requests", headers, None)
+
+    monkeypatch.setattr(feed, "_post", always_limited)
+    with pytest.raises(urllib.error.HTTPError):
+        await feed.append(2, envelope)
+    assert sum(sleeps) >= hosted_state.RATE_LIMIT_WAIT

@@ -69,6 +69,8 @@ PUBLIC_PRINCIPAL_ID = "usr_public"
 DISPLAY_LIMIT = 120
 #: How long an async caller waits for the sink before carrying on without it.
 SINK_TIMEOUT = 10.0
+#: How long a feed append keeps waiting out the front's 429 before the feed is declared failed.
+RATE_LIMIT_WAIT = 60.0
 MAX_ATTEMPTS = 5
 MAX_PENDING = 1000
 
@@ -479,13 +481,27 @@ class HostedFeed:
             return json.load(response)
 
     async def append(self, native_sequence, envelope):
+        """Append one record. A 429 is the front pacing this task (a fast stream outruns its per-job
+        rate), not a failure: wait as asked and resend, up to ``RATE_LIMIT_WAIT`` seconds in all.
+        Other transport failures get two quick retries before the feed is declared failed."""
         payload = {"native_sequence": native_sequence, "envelope": envelope}
-        for attempt in range(3):
+        attempt, waited = 0, 0.0
+        while True:
             try:
                 result = await asyncio.to_thread(self._post, "/project-state/feed", payload)
                 break
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or waited >= RATE_LIMIT_WAIT:
+                    raise
+                try:
+                    delay = min(max(float(exc.headers.get("Retry-After", "1")), 0.05), 5.0)
+                except (TypeError, ValueError):
+                    delay = 1.0
+                await asyncio.sleep(delay)
+                waited += delay
             except (urllib.error.URLError, TimeoutError, ConnectionError):
-                if attempt == 2:
+                attempt += 1
+                if attempt == 3:
                     raise
         if (
             not isinstance(result, dict)
