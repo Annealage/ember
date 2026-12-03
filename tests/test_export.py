@@ -166,6 +166,20 @@ def test_automatic_turn_transcript_is_not_attributed_to_a_human():
     assert "Continue scoped work." in text
 
 
+def test_a_platform_continuation_transcript_is_annealage_s_note_not_the_person_s():
+    event = UserTurn(
+        turn=2,
+        blocks=[
+            {"type": "text", "text": "Your previous turn (turn 1) stopped before it finished."}
+        ],
+        principal_id="usr_member",
+        automation_source="platform_continuation",
+    )
+    text = events.render_transcript([_rec(1, event)], fmt="markdown", include="text")
+    assert "> **Annealage continued a turn that was cut off:**" in text
+    assert "Human" not in text
+
+
 def test_render_transcript_markdown_full_includes_tool_input_and_result_and_cost():
     records = [
         _rec(1, ToolUse(turn=1, tool_use_id="t1", name="read_file", input={"path": "a.json"})),

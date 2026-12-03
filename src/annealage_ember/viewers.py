@@ -27,7 +27,7 @@ from typing import Any, Dict, Optional
 
 from . import product, protocol
 from .protocol import CLOSE_OVERFLOW, build_call, build_event, close_with_code
-from .session.base import Attention, ViewerPrimary
+from .session.base import AUTOMATION_SOURCES, Attention, ViewerPrimary
 
 # Per-connection outbound queue depth (plan section 3.3). Deep enough to
 # absorb a burst of tool-result and text-delta events between two 30 ms
@@ -899,11 +899,12 @@ class ViewerBus:
     ) -> list:
         """Count one human or explicitly automated turn, then run start callbacks.
 
-        ``automation_source`` is absent on human turns. The supported explicit
-        source is ``loom_root_continuation``; it is published before callbacks
-        run so turn-start observers can distinguish it from a human message.
+        ``automation_source`` is absent on human turns; an automatic turn
+        names one of ``session.base.AUTOMATION_SOURCES``. It is published
+        before callbacks run so turn-start observers can distinguish it from
+        a human message.
         """
-        if automation_source not in {None, "loom_root_continuation"}:
+        if automation_source is not None and automation_source not in AUTOMATION_SOURCES:
             raise ValueError("Unsupported automatic turn source")
         self._unsubmitted_turn = (self._turn, self.turn_human, self.turn_automation_source, ())
         self._turn += 1

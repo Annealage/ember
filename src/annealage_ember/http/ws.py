@@ -39,6 +39,7 @@ from ..refusal import Busy
 from ..session.base import (
     AGENT_CONNECTING,
     AGENT_READY,
+    AUTOMATION_SOURCES,
     PauseChanged,
     TurnEnd,
     UnknownRequest,
@@ -890,11 +891,17 @@ async def _dispatch(
     await ws.send(json.dumps(protocol.build_refused("unhandled frame type: %s" % kind)))
 
 
-async def submit_internal_turn(frame, human, *, holder, registry, event_log, records=None):
+async def submit_internal_turn(
+    frame, human, *, holder, registry, event_log, records=None, automation_source=None
+):
     """Submit a server-authenticated task under the installed worker grant.
 
     This entry point is not exposed on the WebSocket. The caller must obtain
     the task and principal from the authenticated hosted control plane.
+    ``automation_source`` (one of ``AUTOMATION_SOURCES``) marks a task the
+    platform started rather than a person's message, such as a turn carried
+    on after the platform cut it off: its ``user_turn`` carries the source and
+    no sender, and it still runs under ``human``'s authority.
     """
     from types import SimpleNamespace
 
@@ -920,6 +927,8 @@ async def submit_internal_turn(frame, human, *, holder, registry, event_log, rec
         raise ValueError(validated)
     if validated["type"] != "turn":
         raise ValueError("internal task must be a turn frame")
+    if automation_source is not None and automation_source not in AUTOMATION_SOURCES:
+        raise ValueError("unsupported automatic turn source")
 
     class Refusal:
         async def send(self, raw):
@@ -948,6 +957,7 @@ async def submit_internal_turn(frame, human, *, holder, registry, event_log, rec
             bus,
             records,
             internal=True,
+            automation_source=automation_source,
         )
     finally:
         hosted_authority.FENCE.reset(fence)
@@ -956,7 +966,17 @@ async def submit_internal_turn(frame, human, *, holder, registry, event_log, rec
 
 
 async def _submit_turn(
-    ws, conn, registry, event_log, frame, session, bus, records=None, *, internal=False
+    ws,
+    conn,
+    registry,
+    event_log,
+    frame,
+    session,
+    bus,
+    records=None,
+    *,
+    internal=False,
+    automation_source=None,
 ):
     # Resolved before the lock: a product's resolver may take seconds (Loom
     # reads the sketch and crops a render), and other tabs' turns queue on
@@ -989,6 +1009,7 @@ async def _submit_turn(
             records,
             agent_blocks=agent_blocks,
             internal=internal,
+            automation_source=automation_source,
         )
     client_id = frame.get("client_id")
     inbox = turn_inbox.for_bus(bus)
@@ -1027,6 +1048,7 @@ async def _submit_turn(
                 from_held=from_held,
                 agent_blocks=agent_blocks,
                 internal=internal,
+                automation_source=automation_source,
             )
 
     result = await attempt(False)
@@ -1107,6 +1129,7 @@ async def _submit_turn_locked(
     on_admitted=None,
     agent_blocks=None,
     internal=False,
+    automation_source=None,
 ):
     """Hand one ``turn`` frame to the session, logging what the human sent.
 
@@ -1145,6 +1168,11 @@ async def _submit_turn_locked(
     ``agent_blocks``, when given, is what the agent receives in place of the
     frame's blocks: the same message with its ``context`` blocks resolved
     (``turn_context.agent_blocks``). The log keeps the frame's own blocks.
+
+    ``automation_source`` (internal turns only) makes it an automatic turn:
+    the ``user_turn`` carries the source and no sender (``by``, ``display``),
+    and no person's message is recorded, though ``principal_id`` still names
+    whose authority it runs under.
     """
     blocks = frame["blocks"]
     sent_blocks = blocks if agent_blocks is None else agent_blocks
@@ -1221,9 +1249,12 @@ async def _submit_turn_locked(
     _note_turn(client_id, "admitted")
     turn = None
     if bus is not None:
-        blocks_to_send = bus.begin_turn(sent_blocks, by=conn.human)
+        blocks_to_send = bus.begin_turn(
+            sent_blocks, by=conn.human, automation_source=automation_source
+        )
         turn = bus.turn
         who = attribution(conn.human)
+        automatic = automation_source is not None
         _publish(
             event_log,
             registry,
@@ -1232,9 +1263,10 @@ async def _submit_turn_locked(
                 blocks=blocks,
                 client_id=client_id,
                 viewer=conn.tab_id,
-                by=_login(conn),
+                by=None if automatic else _login(conn),
                 principal_id=who[0] if who else None,
-                display=who[1] if who else None,
+                display=who[1] if who and not automatic else None,
+                automation_source=automation_source,
                 review_notification_ids=frame.get("review_notification_ids"),
             ),
         )
@@ -1254,7 +1286,7 @@ async def _submit_turn_locked(
                 return None
         _note_turn_logged(client_id, turn)
         bus.mark_turn_submitted(turn)
-        if records is not None:
+        if records is not None and not automatic:
             # Before the session sees the turn, so the durable copy of what
             # the human asked exists whatever the agent then does.
             await records.user_turn(

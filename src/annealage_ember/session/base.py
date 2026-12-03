@@ -712,6 +712,17 @@ class Attention(AgentEvent):
     viewer: Optional[str] = None
 
 
+#: The automatic turn sources a ``UserTurn`` may carry, each with how a
+#: transcript or the chat names it: ``loom_root_continuation``, Loom's
+#: supervisor carrying a workflow on; ``platform_continuation``, the hosted
+#: platform carrying on a turn it cut off (a restart, a lost worker), whose
+#: blocks are Annealage's note to the agent.
+AUTOMATION_SOURCES = {
+    "loom_root_continuation": "Automatic workflow continuation",
+    "platform_continuation": "Annealage continued a turn that was cut off",
+}
+
+
 @dataclasses.dataclass(frozen=True)
 class UserTurn(AgentEvent):
     """What the human sent as turn ``turn``: the turn frame's own ``blocks``,
@@ -737,8 +748,10 @@ class UserTurn(AgentEvent):
     authorisation.
 
     ``automation_source`` is the explicit, product-originated source for
-    automatic turns; it is absent on human turns and is never inferred from
-    ``by=None``.
+    automatic turns (one of ``AUTOMATION_SOURCES``); it is absent on human
+    turns and is never inferred from ``by=None``. An automatic turn has no
+    ``by`` or ``display``: nobody said it. In hosted mode ``principal_id``
+    still names the person whose authority it runs under.
 
     ``review_notification_ids`` identifies an explicit human request about saved
     comments. It is retained through replay; it is not an automatic turn source

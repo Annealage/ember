@@ -876,6 +876,48 @@ async def test_internal_turn_refuses_a_principal_outside_the_worker_binding(
         await app.agent_stop()
 
 
+async def test_a_platform_continuation_is_logged_as_an_automatic_turn_under_the_worker_s_authority(
+    served_dir, tmp_path_factory, monkeypatch
+):
+    hosted = _build(served_dir, tmp_path_factory)
+    app = hosted.app
+    await app.agent_start()
+    feed = _task_feed(app)
+    envelopes = []
+
+    async def append(seq, envelope):
+        envelopes.append(envelope)
+        return {"event_id": "event-%d" % seq, "sequence": seq}
+
+    monkeypatch.setattr(feed, "append", append)
+    try:
+        with pytest.raises(ValueError):
+            await app.agent_submit_internal_turn(
+                _internal_frame(), _worker_human(), automation_source="something_else"
+            )
+        assert not _logged(app, "user_turn")
+        await app.agent_submit_internal_turn(
+            _internal_frame("[System note from Annealage: your previous turn was cut off]"),
+            _worker_human(),
+            automation_source="platform_continuation",
+        )
+        (logged,) = _logged(app, "user_turn")
+        assert logged["automation_source"] == "platform_continuation"
+        assert logged["principal_id"] == PRINCIPAL
+        assert "by" not in logged and "display" not in logged
+        assert envelopes[-1]["event"]["automation_source"] == "platform_continuation"
+        assert app.agent_bus.turn_automation_source == "platform_continuation"
+        assert app.agent_bus.turn_human is None
+        assert app.agent_bus.hosted_turn_principal == PRINCIPAL
+        assert (
+            hosted.sessions[0]
+            .submitted_turns[0][0][-1]["text"]
+            .startswith("[System note from Annealage")
+        )
+    finally:
+        await app.agent_stop()
+
+
 async def test_internal_turn_refuses_revoked_worker(served_dir, tmp_path_factory):
     from annealage_ember import hosted_authority
 

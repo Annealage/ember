@@ -821,6 +821,29 @@ automaticRows[0].children[4].open = true;
 chat.handleEvent({ kind: "text_delta", turn: 9001, text: "Working." }, { replayed: false });
 out.automaticStaysOpen = automaticRows[0].children[4].open;
 
+// A turn the hosted platform carried on after cutting it off: Annealage's note,
+// folded, not the person's message, live and replayed alike; a person's own
+// message keeps its "msg user" row.
+for (const [turn, replayed] of [[9003, false], [9004, true]]) {
+  chat.handleEvent({
+    kind: "user_turn", turn, automation_source: "platform_continuation", principal_id: "usr_member",
+    blocks: [{ type: "text", text: "[System note from Annealage: your previous turn was cut off]" }],
+  }, { replayed });
+}
+chat.handleEvent({
+  kind: "user_turn", turn: 9005, principal_id: "usr_member", display: "Member",
+  blocks: [{ type: "text", text: "Carry on." }],
+}, { replayed: false });
+out.platformContinuations = [9003, 9004, 9005].map((turn) => {
+  const row = el("chatLog").children.find((r) => r.dataset.turn === String(turn)).children[0];
+  return {
+    kind: row.className, authorHidden: row.children[0].hidden, userTextHidden: row.children[1].hidden,
+    noteHidden: row.children[4].hidden, open: !!row.children[4].open,
+    label: row.children[4].children[0].textContent,
+    text: (row.children[4].hidden ? row.children[1] : row.children[4].children[1]).textContent,
+  };
+});
+
 // Every feed item shows the time of its event in the reader's own zone (the
 // test pins TZ to Australia/Perth, UTC+8): the hour alone for today's, the
 // date in front for an older one, the full date, seconds and zone on hover,
@@ -1021,6 +1044,26 @@ def test_automatic_continuation_is_a_closed_non_user_disclosure(observed):
     }
     assert observed["automaticContinuations"] == [expected, expected]
     assert observed["automaticStaysOpen"] is True
+
+
+def test_a_platform_continuation_is_annealage_s_folded_note_not_the_person_s_message(observed):
+    note = {
+        "kind": "msg assistant",
+        "authorHidden": True,
+        "userTextHidden": True,
+        "noteHidden": False,
+        "open": False,
+        "label": "Annealage continued a turn that was cut off",
+        "text": "[System note from Annealage: your previous turn was cut off]",
+    }
+    live, replayed, person = observed["platformContinuations"]
+    assert live == note and replayed == note
+    assert (person["kind"], person["userTextHidden"], person["noteHidden"], person["text"]) == (
+        "msg user",
+        False,
+        True,
+        "Carry on.",
+    )
 
 
 def test_native_touch_selection_marks_message_text_not_rows_or_controls(observed):

@@ -1137,6 +1137,14 @@ export function initChat({
     }
   }
 
+  // Automatic turns shown as the product's own note, folded, not as a person's
+  // message, with the label for each source (session/base.py AUTOMATION_SOURCES).
+  // Any other automatic turn shows as a message labelled "Automatic turn".
+  const AUTOMATIC_NOTES = Object.freeze({
+    loom_root_continuation: "Automatic workflow continuation",
+    platform_continuation: "Annealage continued a turn that was cut off",
+  });
+
   function buildTurnRow(turn) {
     const row = document.createElement("div");
     row.className = "turn";
@@ -1160,7 +1168,7 @@ export function initChat({
     automatic.className = "toolgroup";
     automatic.hidden = true;
     const automaticSummary = document.createElement("summary");
-    automaticSummary.textContent = "Automatic workflow continuation";
+    automaticSummary.textContent = "";
     const automaticText = document.createElement("div");
     automaticText.className = "thinkingtext";
     automaticText.dataset.nativeTouchSelection = "";
@@ -1196,7 +1204,7 @@ export function initChat({
 
     return {
       row, userEl, userAuthor, userText, userAttachmentsEl, userContextsEl, segmentsEl, userTime,
-      automatic, automaticText, automaticAttachments, automaticContexts, errorsEl, feedStatus, segments: [],
+      automatic, automaticSummary, automaticText, automaticAttachments, automaticContexts, errorsEl, feedStatus, segments: [],
     };
   }
 
@@ -1216,7 +1224,9 @@ export function initChat({
       rec.userEl.hidden = false;
       const automated = !!t.automationSource;
       const resent = t.redeliveryOf !== null && t.redeliveryOf !== undefined;
-      const continuation = t.automationSource === "loom_root_continuation";
+      const note = Object.hasOwn(AUTOMATIC_NOTES, t.automationSource) ? AUTOMATIC_NOTES[t.automationSource] : null;
+      const continuation = note !== null;
+      rec.automaticSummary.textContent = note || "";
       rec.userEl.className = continuation ? "msg assistant" : "msg user";
       rec.automatic.hidden = !continuation;
       rec.userText.hidden = continuation;

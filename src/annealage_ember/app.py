@@ -70,6 +70,7 @@ from .session import secret_paths
 from .session.base import (
     AGENT_READY,
     AGENT_UNAVAILABLE,
+    AUTOMATION_SOURCES,
     CLOSE_CANCEL,
     CLOSE_IDLE,
     CLOSE_REPLACED,
@@ -933,7 +934,7 @@ def create_app(
     holder.session_events = session_events
     if hosted_mode and hosted_worker_claims is not None:
 
-        async def _submit_internal_turn(frame, human):
+        async def _submit_internal_turn(frame, human, *, automation_source=None):
             return await submit_internal_turn(
                 frame,
                 human,
@@ -941,6 +942,7 @@ def create_app(
                 registry=registry,
                 event_log=event_log,
                 records=recorder,
+                automation_source=automation_source,
             )
 
         app.agent_submit_internal_turn = _submit_internal_turn
@@ -2009,7 +2011,7 @@ class AgentHolder:
                 sent = bus.begin_turn(
                     agent_blocks,
                     by=fields.get("by"),
-                    automation_source=source if source == "loom_root_continuation" else None,
+                    automation_source=source if source in AUTOMATION_SOURCES else None,
                 )
                 turn = bus.turn
                 self._publish(

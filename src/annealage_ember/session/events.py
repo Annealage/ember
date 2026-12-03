@@ -975,9 +975,7 @@ def _human_lines(blocks, automation_source=None) -> List[str]:
         elif block.get("type") == "context":
             body.append("[context: %s]" % block.get("label", ""))
     author = (
-        "Automatic workflow continuation"
-        if automation_source == "loom_root_continuation"
-        else "Automatic turn"
+        base.AUTOMATION_SOURCES.get(automation_source, "Automatic turn")
         if automation_source
         else "Human"
     )
