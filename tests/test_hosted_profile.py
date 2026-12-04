@@ -1,7 +1,13 @@
+import os
+import subprocess
+
 import pytest
+import yaml
 
 from annealage_ember.hosted_profile import (
     AUTH_FILE_ENV,
+    GATEWAY_TOKEN_FILE_ENV,
+    GATEWAY_URL_ENV,
     MODELS_FILE_ENV,
     USAGE_DIR_ENV,
     HostedProfileError,
@@ -145,4 +151,169 @@ def test_a_bad_models_file_is_refused(tmp_path, mounts, where):
     }[where]
     with pytest.raises(HostedProfileError):
         with hosted_profile({**env, MODELS_FILE_ENV: value}, mount=mount, parent=tmp_path):
+            pass
+
+
+@pytest.fixture
+def gateway(tmp_path, mounts, monkeypatch):
+    from annealage_ember.hosted_profile import AMBIENT_CREDENTIAL_ENV, GATEWAY_AMBIENT_ENV
+
+    for name in (*AMBIENT_CREDENTIAL_ENV, *GATEWAY_AMBIENT_ENV):
+        monkeypatch.delenv(name, raising=False)
+    mount, usage, _ = mounts
+    token = tmp_path / "gateway token's file"
+    token.write_text("scoped-token\n")
+    return (
+        mount,
+        usage,
+        token,
+        {
+            GATEWAY_URL_ENV: "http://provider-gateway:4000",
+            GATEWAY_TOKEN_FILE_ENV: str(token),
+            USAGE_DIR_ENV: str(usage),
+        },
+    )
+
+
+def test_gateway_merges_models_and_reads_token_at_command_execution(tmp_path, gateway):
+    mount, usage, token, env = gateway
+    models = mount / "models.yml"
+    models.write_text(
+        "defaultModel: titan/local\n"
+        "providers:\n"
+        "  titan:\n    baseUrl: http://titan:8080\n    auth: none\n"
+        "  anthropic:\n    apiKey: old-secret\n"
+    )
+    with hosted_profile(
+        {**env, MODELS_FILE_ENV: str(models)}, mount=mount, parent=tmp_path
+    ) as profile:
+        assert profile.session_dir == usage.resolve()
+        assert [p.name for p in profile.agent_dir.iterdir()] == ["models.yml"]
+        config = yaml.safe_load((profile.agent_dir / "models.yml").read_text())
+        assert config["defaultModel"] == "titan/local"
+        assert config["providers"]["titan"] == {"baseUrl": "http://titan:8080", "auth": "none"}
+        for name in ("anthropic", "openai-codex"):
+            provider = config["providers"][name]
+            assert provider["transport"] == "pi-native"
+            assert provider["baseUrl"] == env[GATEWAY_URL_ENV]
+            assert provider["apiKey"].startswith("!cat ")
+            token.write_text("rotated-token")
+            result = subprocess.run(
+                provider["apiKey"][1:], shell=True, check=True, capture_output=True, text=True
+            )
+            assert result.stdout == "rotated-token"
+        assert "old-secret" not in (profile.agent_dir / "models.yml").read_text()
+        assert "rotated-token" not in (profile.agent_dir / "models.yml").read_text()
+    assert not profile.agent_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "gateway:4000",
+        "ftp://gateway",
+        "http://",
+        "http://user:pass@gateway",
+        "http://gateway:99999",
+        "http://gateway/?x=1",
+        "http://gateway/#frag",
+        "http://bad host",
+    ],
+)
+def test_gateway_rejects_invalid_url(tmp_path, gateway, url):
+    mount, _, _, env = gateway
+    with pytest.raises(HostedProfileError, match=GATEWAY_URL_ENV):
+        with hosted_profile({**env, GATEWAY_URL_ENV: url}, mount=mount, parent=tmp_path):
+            pass
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["missing_url", "missing_token", "relative", "absent", "empty", "directory", "legacy"],
+)
+def test_gateway_fails_closed(tmp_path, gateway, failure):
+    mount, usage, token, env = gateway
+    if failure == "missing_url":
+        del env[GATEWAY_URL_ENV]
+    elif failure == "missing_token":
+        del env[GATEWAY_TOKEN_FILE_ENV]
+    elif failure == "relative":
+        env[GATEWAY_TOKEN_FILE_ENV] = "token"
+    elif failure == "absent":
+        env[GATEWAY_TOKEN_FILE_ENV] = str(tmp_path / "absent")
+    elif failure == "empty":
+        token.write_text(" \n")
+    elif failure == "directory":
+        env[GATEWAY_TOKEN_FILE_ENV] = str(tmp_path)
+    else:
+        env[AUTH_FILE_ENV] = str(mount / "agent.db")
+    with pytest.raises(HostedProfileError):
+        with hosted_profile(env, mount=mount, parent=tmp_path):
+            pass
+
+
+def test_gateway_rejects_unreadable_token(tmp_path, gateway, monkeypatch):
+    mount, _, token, env = gateway
+    original = type(token).read_bytes
+
+    def read_bytes(path):
+        if path == token:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(type(token), "read_bytes", read_bytes)
+    with pytest.raises(HostedProfileError, match=GATEWAY_TOKEN_FILE_ENV):
+        with hosted_profile(env, mount=mount, parent=tmp_path):
+            pass
+
+
+@pytest.mark.parametrize("content", ["providers: [", "providers: []", "- not-a-mapping"])
+def test_gateway_rejects_bad_models(tmp_path, gateway, content):
+    mount, _, _, env = gateway
+    models = mount / "models.yml"
+    models.write_text(content)
+    with pytest.raises(HostedProfileError, match=MODELS_FILE_ENV):
+        with hosted_profile({**env, MODELS_FILE_ENV: str(models)}, mount=mount, parent=tmp_path):
+            pass
+
+
+def test_gateway_refuses_subprocess_inherited_credentials(tmp_path, gateway, monkeypatch):
+    mount, _, _, env = gateway
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-secret")
+    # An explicit profile mapping does not replace the environment inherited by omp.
+    assert "OPENAI_API_KEY" not in env and os.environ["OPENAI_API_KEY"]
+    with pytest.raises(HostedProfileError, match="OPENAI_API_KEY"):
+        with hosted_profile(env, mount=mount, parent=tmp_path):
+            pass
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "OMP_AUTH_BROKER_URL",
+        "OMP_AUTH_BROKER_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_PROFILE",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "OPENAI_CODEX_OAUTH_TOKEN",
+        "GITLAB_TOKEN",
+        "CLOUDFLARE_API_TOKEN",
+    ],
+)
+@pytest.mark.parametrize("in_process", [True, False])
+def test_gateway_rejects_omp_provider_and_profile_sources(
+    tmp_path, gateway, monkeypatch, name, in_process
+):
+    mount, _, _, env = gateway
+    if in_process:
+        monkeypatch.setenv(name, "configured")
+    else:
+        env[name] = "configured"
+    with pytest.raises(HostedProfileError, match=name):
+        with hosted_profile(env, mount=mount, parent=tmp_path):
             pass
