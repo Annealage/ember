@@ -171,6 +171,32 @@ async def test_files_only_connections_do_not_count_as_permission_presence():
     assert presence[-1] == 0
 
 
+async def test_files_view_reconnect_and_touch_do_not_take_calls_from_full_viewer():
+    registry = ViewerRegistry()
+    full = await registry.add(_FakeWebSocket(), tab_id="full")
+    files = await registry.add(_FakeWebSocket(), tab_id="files", eligible=False)
+    try:
+        await registry.touch(files)
+        await registry.remove(files)
+        files = await registry.add(_FakeWebSocket(), tab_id="files", eligible=False)
+        await registry.touch(files)
+
+        call = asyncio.create_task(registry.call("toy.get_view", {}, timeout=5, url="http://x"))
+        await asyncio.sleep(0)
+        call_id = next(iter(registry._pending))
+        registry.resolve_call(files, {"type": "result", "id": call_id, "result": "files"})
+        assert not call.done()
+        registry.resolve_call(full, {"type": "result", "id": call_id, "result": "full"})
+        assert await call == "full"
+
+        await registry.remove(full)
+        await registry.touch(files)
+        with pytest.raises(NoViewerConnected):
+            await registry.call("toy.get_view", {}, timeout=1, url="http://x")
+    finally:
+        await registry.close_all()
+
+
 async def test_expired_hosted_grant_receives_no_registry_broadcasts():
     expired = False
     checked = asyncio.Event()
