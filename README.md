@@ -928,6 +928,8 @@ Hosted residents pass `hosted_viewer_route(app, request)` to classify each dispa
 
 For a hosted resident workspace, construct `FrontDoor(None, ..., hosted=True)` and mount each project app with its own hosted HTTP and WebSocket verifiers. `await front.serve(unix_socket=path)` serves the existing front door and its project apps on a Unix socket. Hosted mode omits the local front page, login, app list, static files and metrics; the product owns and authenticates its root routes. The socket path must not exist at bind time. The host owns stale-socket recovery, and Ember removes the socket on clean shutdown only while the path still names the socket it created.
 
+Hosted resident upload responses use project-relative asset URLs, and front-door redirects use relative locations. The browser resolves them under the external project prefix without relying on forwarded path headers.
+
 Files-view WebSockets receive a redacted hello and public change events, not conversation history. On each connection the page refetches its current state; the server catches up changes after the hello from its bounded event ring before registering the viewer. If that gap exceeds the ring, the server closes the socket so the page reconnects and refetches.
 
 ### Observability

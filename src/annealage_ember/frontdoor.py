@@ -241,7 +241,7 @@ class FrontDoor:
         async def to_directory(req):
             # The page's own URLs are relative to it, so it is only ever
             # served with the trailing slash.
-            location = prefix + "/"
+            location = app_id + "/" if self.hosted else prefix + "/"
             if req.query_string:
                 location += "?" + req.query_string
             return Response.redirect(location)
@@ -307,7 +307,11 @@ class FrontDoor:
         target = mount_prefix(moved_to) + "/"
 
         async def moved(req):
-            location = target
+            location = (
+                ("../" if req.path.endswith("/") else "") + moved_to + "/"
+                if self.hosted
+                else target
+            )
             if req.query_string:
                 location += "?" + req.query_string
             return Response.redirect(location)

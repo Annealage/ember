@@ -432,9 +432,9 @@ def create_app(
     at the root). It goes into every address this app gives out itself:
     ``bus.url`` (the no-viewer message and the broker's ``viewer_url``) and,
     through ``bus.url_prefix``, the Codex bridge's ``--path`` for ``/mcp``
-    and each ``/mcp/<remote>``. A URL a route builds for the page (``/upload``'s
-    ``url``) comes from the request instead (microdot's ``req.url_prefix``),
-    so an app at the root answers exactly as it did before prefixes existed.
+    and each ``/mcp/<remote>``. A local or job upload URL uses the request's
+    ``url_prefix``. Hosted resident uploads return a relative asset URL so
+    the browser keeps the front door's external project prefix.
     A mounted app refuses to save ``host`` and ``port`` from its settings
     window, since the front door owns the bind (``http/routes_settings.py``).
     ``hosted_state_dir`` and ``hosted_upload_dir`` are writable job cache
@@ -631,6 +631,7 @@ def create_app(
         documents=documents,
         asset_dir=state_project_dir if runtime == "job" else None,
         state_dir=state_project_dir,
+        relative_asset_urls=auth == "hosted" and runtime == "resident",
     )
     register_agent_static_routes(app)
     app.agent_login = login if login is not None else LoginNonces()

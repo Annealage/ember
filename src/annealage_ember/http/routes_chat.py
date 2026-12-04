@@ -293,7 +293,15 @@ async def _file_or_same_404(target, ctype, method, request_key, expect_identity=
 
 
 def register_chat_routes(
-    app, serve_dir, *, auth, upload_actions=(), documents=None, asset_dir=None, state_dir=None
+    app,
+    serve_dir,
+    *,
+    auth,
+    upload_actions=(),
+    documents=None,
+    asset_dir=None,
+    state_dir=None,
+    relative_asset_urls=False,
 ):
     """Register the agent upload, asset and transcript routes.
 
@@ -424,10 +432,11 @@ def register_chat_routes(
         return {
             "ok": True,
             "path": "images/%s" % target.name,
-            # Under the prefix this request came in on, so a page served
-            # under a front door fetches it from its own app; "" (the page
-            # at the root) gives exactly "/asset/<name>".
-            "url": "%s/asset/%s" % (req.url_prefix, target.name),
+            "url": (
+                "asset/%s" % target.name
+                if relative_asset_urls
+                else "%s/asset/%s" % (req.url_prefix, target.name)
+            ),
             "bytes": total,
             "media_type": media_type,
         }, 200

@@ -2,13 +2,15 @@
 
 import asyncio
 import contextlib
+import json
 import os
 import socket
 import time
 from types import SimpleNamespace
+from urllib.parse import urljoin
 
 import pytest
-from conftest import DEFAULT_PORT, TEST_HOST, create_toy_app
+from conftest import DEFAULT_PORT, TEST_HOST, create_toy_app, make_test_client
 
 from annealage_ember import settings
 from annealage_ember.frontdoor import FrontDoor, mount_prefix
@@ -28,7 +30,7 @@ class Verifier:
             sub="person",
             wsp="workspace",
             prj=self.project,
-            ops=("project.read",),
+            ops=("project.read", "project.write"),
             exp=time.time() + 60,
             view="full",
         )
@@ -128,6 +130,38 @@ async def test_hosted_projects_and_websocket_over_unix_socket(tmp_path):
     finally:
         await stop(task)
     assert not path.exists()
+
+
+async def test_hosted_urls_resolve_under_external_project_prefix(tmp_path):
+    front = front_door()
+    front.mount("a", project_app(front, tmp_path / "a", "a"))
+    client = make_test_client(front.app)
+    headers = {
+        "Authorization": "Bearer a-http",
+        "Origin": "http://127.0.0.1:%d" % DEFAULT_PORT,
+    }
+    response = await client.post(
+        "/p/a/upload", headers=headers, body=b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00pixels"
+    )
+    assert response.status_code == 200
+    asset = json.loads(response.body)["url"]
+    external = "https://host/w/workspace/p/a/"
+    assert urljoin(external, asset).startswith(external + "asset/")
+    assert (await client.get("/p/a/" + asset, headers=headers)).status_code == 200
+
+    bare = await client.get("/p/a?key=value", headers=headers)
+    assert (
+        urljoin(external[:-1] + "?key=value", bare.headers["Location"]) == external + "?key=value"
+    )
+    await front.unmount("a", moved_to="b")
+    for path, original in (
+        ("/p/a?key=value", external[:-1] + "?key=value"),
+        ("/p/a/?key=value", external + "?key=value"),
+    ):
+        response = await client.get(path, headers=headers)
+        assert urljoin(original, response.headers["Location"]) == (
+            "https://host/w/workspace/p/b/?key=value"
+        )
 
 
 async def test_unix_socket_refuses_existing_path_and_preserves_it(tmp_path):
