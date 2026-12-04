@@ -71,7 +71,8 @@ def hosted(served_dir, tmp_path_factory):
     store = toy_review_store(served_dir)
     app = create_toy_app(
         served_dir,
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
         hosted_verifier=_Verifier(),
         hosted_state_dir=tmp_path_factory.mktemp("worker-state"),
         settings=settings.resolve(tmp_path_factory.mktemp("service")),
@@ -169,7 +170,8 @@ async def test_a_hosted_human_without_a_valid_principal_is_not_recorded(
     client = make_test_client(
         create_toy_app(
             served_dir,
-            hosted_mode=True,
+            auth="hosted",
+            runtime="job",
             hosted_verifier=Verifier(),
             hosted_state_dir=tmp_path_factory.mktemp("worker-state"),
             settings=settings.resolve(tmp_path_factory.mktemp("service")),
@@ -189,7 +191,7 @@ async def test_a_hosted_human_without_a_valid_principal_is_not_recorded(
 async def test_a_standalone_login_is_never_a_principal(served_dir):
     """A tailnet login is legacy attribution: nothing is emitted for it, and a
     sink is refused outright outside hosted mode."""
-    with pytest.raises(ValueError, match="requires hosted mode"):
+    with pytest.raises(ValueError, match="requires job runtime"):
         create_toy_app(served_dir, token="t", state_sink=_Sink())
     assert hosted_state.attribution(Human(login="ada@example.com", name="Ada")) is None
     assert hosted_state.attribution(Human()) is None
@@ -404,7 +406,8 @@ async def test_request_usage_reaches_the_usage_sink_and_a_failure_is_retried_onc
 
     app = create_toy_app(
         served_dir,
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
         hosted_verifier=_Verifier(),
         hosted_state_dir=tmp_path_factory.mktemp("worker-state"),
         settings=settings.resolve(tmp_path_factory.mktemp("service")),

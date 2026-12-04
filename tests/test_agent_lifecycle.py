@@ -265,7 +265,8 @@ async def test_a_hosted_input_waiting_to_start_is_not_delivered_without_live_aut
         (session,) = built
         # Hosted mode, and the authority it was accepted under is gone by the
         # time the agent is up (expired, revoked, or another principal's now).
-        app.agent_bus.hosted_mode = True
+        app.agent_bus.runtime = "job"
+        app.agent_bus.auth = "hosted"
         app.agent_bus.hosted_turn_live = False
         _Session.gate.set()
         await _until(lambda: _logged(app, "turn_end"))

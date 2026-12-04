@@ -434,7 +434,7 @@ def register_chat_routes(
 
     @app.get("/asset/<path:rel>")
     async def asset(req, rel):
-        if auth.hosted_mode and auth.authenticate(req, "project.read") is None:
+        if auth.auth == "hosted" and auth.authenticate(req, "project.read") is None:
             return refusal()
         found = files.resolve_asset(asset_dir, unquote(rel))
         if found is None:
@@ -446,7 +446,7 @@ def register_chat_routes(
     @app.post("/session/<sid>/export")
     async def export_session(req, sid):
         if (
-            auth.authenticate(req, "project.admin" if auth.hosted_mode else "project.export")
+            auth.authenticate(req, "project.admin" if auth.auth == "hosted" else "project.export")
             is None
         ):
             return refusal()

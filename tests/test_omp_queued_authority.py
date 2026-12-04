@@ -14,7 +14,7 @@ from test_omp_session import _started_session, _text  # noqa: E402
 
 from annealage_ember import hosted_authority  # noqa: E402
 from annealage_ember.app import AgentHolder  # noqa: E402
-from annealage_ember.session.base import InputState  # noqa: E402
+from annealage_ember.session.base import InputState, TurnEnd  # noqa: E402
 from annealage_ember.session.rpc_client import SendRefused  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
@@ -32,7 +32,8 @@ def _bus():
         hosted_cancel_generation=0,
         hosted_quiescing=False,
         hosted_worker=("alice", "w", "p", "j", ("project.exec",)),
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
     )
 
 
@@ -172,7 +173,7 @@ async def test_deferred_start_preserves_grant_through_omp_profile_queue():
         )
         _admit(bus)
         holder._deferred.append(
-            (session, _text("deferred"), None, 1, "alice", bus.hosted_turn_generation)
+            (session, _text("deferred"), None, 1, "alice", bus.hosted_turn_generation, None, None)
         )
         drain = contextvars.Context().run(asyncio.create_task, AgentHolder._drain_deferred(holder))
         start.set_result(None)
@@ -185,3 +186,49 @@ async def test_deferred_start_preserves_grant_through_omp_profile_queue():
             release.set()
         await session.close()
         hosted_authority.GENERATION.reset(token)
+
+
+async def test_stopped_resident_prompt_never_reaches_rpc_after_slow_image_expansion(monkeypatch):
+    from annealage_ember.session import omp
+
+    session, fake, recorder, _ = await _started_session(base_url=None)
+    entered, release = threading.Event(), threading.Event()
+    stopped = False
+    refusals = []
+
+    async def on_send_refused(reason):
+        refusals.append(reason)
+
+    def slow_expand(blocks, cwd):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("image expansion barrier timed out")
+        return blocks
+
+    monkeypatch.setattr(omp.turn_images, "expand_turn_blocks", slow_expand)
+    pending = asyncio.create_task(
+        session.submit_turn(
+            _text("never"),
+            send_check=lambda: "turn stopped" if stopped else None,
+            on_send_refused=on_send_refused,
+        )
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        stopped = True
+        await session.interrupt()
+        release.set()
+        await asyncio.wait_for(pending, 2)
+        assert fake.prompt_calls == []
+        assert any(
+            event.state == "rejected" and "turn stopped" in event.detail
+            for event in recorder.all
+            if isinstance(event, InputState)
+        )
+        assert refusals == ["turn stopped"]
+        assert any(
+            isinstance(event, TurnEnd) and event.stop_reason == "rejected" for event in recorder.all
+        )
+    finally:
+        release.set()
+        await session.close()

@@ -187,7 +187,8 @@ def _delayed_start_app(served_dir, tmp_path_factory, verifier, gate, built):
         served_dir,
         session_id="hosted-session",
         build_session=build_session,
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
         hosted_verifier=verifier,
         hosted_worker_claims=SimpleNamespace(
             sub="usr_0b0c2f6e-6c1c-4f6a-9d2a-5d6f0e7a4a11",

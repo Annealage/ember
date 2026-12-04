@@ -105,7 +105,7 @@ class _RawSock:
         self.written.append(bytes(data))
 
 
-async def _converse(app, frames, *, headers, query=""):
+async def _converse(app, frames, *, headers, query="", capture=None):
     """Open ``/ws`` on ``app`` with ``headers``, send ``frames`` and hang up.
     Returns the route's response and the close code the server sent, if any."""
     client = make_test_client(app)
@@ -119,6 +119,8 @@ async def _converse(app, frames, *, headers, query=""):
         for frame in frames
     )
     sock = _RawSock(request + inbound)
+    if capture is not None:
+        capture.append(sock)
     req = await Request.create(app, sock, sock, ("127.0.0.1", 1234), scheme=None)
     res = await app.dispatch_request(req)
     closes = [f for f in sock.written if f[:1] == b"\x88"]
@@ -554,6 +556,7 @@ class _HostedClaims:
     prj = "prj_123"
     ops = ("project.read",)
     job = "job_123"
+    view = "full"
     rev = "rev-1"
     exp = 9999999999
 
@@ -577,7 +580,7 @@ async def test_hosted_auth_requires_operation_scoped_verified_bearer():
     from annealage_ember.identity import BrowserAuth
 
     verifier = _HostedVerifier()
-    auth = BrowserAuth(None, hosted_mode=True, hosted_verifier=verifier)
+    auth = BrowserAuth(None, auth="hosted", hosted_verifier=verifier)
     request = SimpleNamespace(headers={"Authorization": "Bearer signed-token"})
 
     assert auth.authenticate(request) is None
@@ -599,7 +602,7 @@ async def test_hosted_display_is_attribution_only_and_rejects_control_text():
 
     from annealage_ember.identity import BrowserAuth
 
-    auth = BrowserAuth(None, hosted_mode=True, hosted_verifier=_HostedVerifier())
+    auth = BrowserAuth(None, auth="hosted", hosted_verifier=_HostedVerifier())
     request = SimpleNamespace(
         headers={
             "Authorization": "Bearer signed-token",
@@ -627,7 +630,7 @@ async def test_hosted_auth_refuses_invalid_verifier_result_and_does_not_fallback
     auth = BrowserAuth(
         TOKEN,
         TailscaleIdentity([LOGIN]),
-        hosted_mode=True,
+        auth="hosted",
         hosted_verifier=_HostedVerifier(error=ValueError("invalid")),
     )
     assert auth.authenticate(request, "project.read") is None
@@ -638,7 +641,7 @@ async def test_hosted_mode_requires_a_verifier():
     from annealage_ember.identity import BrowserAuth
 
     with pytest.raises(ValueError, match="requires a delegation-token verifier"):
-        BrowserAuth(None, hosted_mode=True)
+        BrowserAuth(None, auth="hosted")
 
 
 async def test_hosted_connection_rechecks_scope_and_expiry():
@@ -647,7 +650,7 @@ async def test_hosted_connection_rechecks_scope_and_expiry():
     from annealage_ember.identity import BrowserAuth
 
     claims = _HostedClaims()
-    auth = BrowserAuth(None, hosted_mode=True, hosted_verifier=_HostedVerifier(claims))
+    auth = BrowserAuth(None, auth="hosted", hosted_verifier=_HostedVerifier(claims))
     request = SimpleNamespace(headers={"Authorization": "Bearer signed-token"})
     human = auth.authenticate(request, "project.read")
 
@@ -658,3 +661,161 @@ async def test_hosted_connection_rechecks_scope_and_expiry():
     claims.exp = 0
     assert not auth.permits(human, "project.read")
     assert auth.expired(human)
+
+
+async def test_hosted_request_and_websocket_grants_have_distinct_audiences():
+    from types import SimpleNamespace
+
+    from annealage_ember.identity import BrowserAuth
+
+    class AudienceVerifier(_HostedVerifier):
+        def __init__(self, accepted):
+            super().__init__()
+            self.accepted = accepted
+
+        def verify(self, token, requested_operation):
+            self.calls.append((token, requested_operation))
+            if token != self.accepted:
+                raise ValueError("wrong audience")
+            return self.claims
+
+    http, ws = AudienceVerifier("http-grant"), AudienceVerifier("ws-grant")
+    auth = BrowserAuth(None, auth="hosted", hosted_verifier=http, hosted_ws_verifier=ws)
+
+    def request(token):
+        return SimpleNamespace(headers={"Authorization": "Bearer " + token})
+
+    assert auth.authenticate(request("http-grant"), "project.read") is not None
+    assert auth.authenticate(request("ws-grant"), "project.read") is None
+    assert auth.authenticate(request("ws-grant"), "project.read", websocket=True) is not None
+    assert auth.authenticate(request("http-grant"), "project.read", websocket=True) is None
+    assert http.calls == [("http-grant", "project.read"), ("ws-grant", "project.read")]
+    assert ws.calls == [("ws-grant", "project.read"), ("http-grant", "project.read")]
+
+
+async def test_hosted_resident_http_and_ws_reject_each_others_grants(served_dir, tmp_path):
+    from annealage_ember import settings
+
+    class AudienceVerifier(_HostedVerifier):
+        def __init__(self, token):
+            super().__init__()
+            self.token = token
+
+        def verify(self, token, operation):
+            if token != self.token:
+                raise ValueError("wrong audience")
+            return super().verify(token, operation)
+
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        runtime="resident",
+        hosted_verifier=AudienceVerifier("http-grant"),
+        hosted_ws_verifier=AudienceVerifier("ws-grant"),
+        settings=settings.resolve(tmp_path),
+    )
+    client = make_test_client(app)
+
+    def headers(token):
+        return {"Authorization": "Bearer " + token, "Origin": ORIGIN}
+
+    assert (await client.get("/whoami", headers=headers("http-grant"))).status_code == 200
+    assert (await client.get("/whoami", headers=headers("ws-grant"))).status_code == 403
+    denied, _ = await _converse(app, [HELLO], headers=headers("http-grant"))
+    assert denied.status_code == 403
+    accepted, _ = await _converse(app, [HELLO], headers=headers("ws-grant"))
+    assert accepted is Response.already_handled
+
+
+async def test_hosted_ws_expiry_before_hello_does_not_replay(served_dir, tmp_path, monkeypatch):
+    from annealage_ember import settings
+
+    claims = _HostedClaims()
+    verifier = _HostedVerifier(claims)
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        runtime="resident",
+        hosted_verifier=verifier,
+        hosted_ws_verifier=verifier,
+        settings=settings.resolve(tmp_path),
+    )
+    app.agent_event_log.append(
+        UserTurn(turn=1, blocks=[{"type": "text", "text": "private-history-marker"}])
+    )
+    original = WebSocket.receive
+
+    async def expired_before_receive(ws):
+        claims.exp = 0
+        return await original(ws)
+
+    monkeypatch.setattr(WebSocket, "receive", expired_before_receive)
+    captured = []
+    result, close = await _converse(
+        app,
+        [HELLO],
+        headers={"Authorization": "Bearer signed-token", "Origin": ORIGIN},
+        capture=captured,
+    )
+    assert result is Response.already_handled
+    assert close == 4401
+    assert b"private-history-marker" not in b"".join(captured[0].written)
+
+
+async def test_files_view_ws_hides_conversation_but_replays_project_changes(served_dir, tmp_path):
+    from annealage_ember import settings
+
+    class ProjectChange:
+        def to_wire(self):
+            return {"kind": "build_changed", "marker": "visible-build-marker"}
+
+    claims = _HostedClaims()
+    claims.view = "files"
+    claims.ops = ("project.read", "project.exec")
+    verifier = _HostedVerifier(claims)
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        runtime="resident",
+        hosted_verifier=verifier,
+        hosted_ws_verifier=verifier,
+        settings=settings.resolve(tmp_path),
+    )
+    app.agent_event_log.append(
+        UserTurn(turn=1, blocks=[{"type": "text", "text": "private-conversation-marker"}])
+    )
+    app.agent_event_log.append(ProjectChange())
+    captured = []
+    result, _ = await _converse(
+        app,
+        [HELLO, _turn("not-allowed")],
+        headers={"Authorization": "Bearer signed-token", "Origin": ORIGIN},
+        capture=captured,
+    )
+    wire = b"".join(captured[0].written)
+    assert result is Response.already_handled
+    assert b"visible-build-marker" in wire
+    assert b"private-conversation-marker" not in wire
+    assert b'"model"' not in wire
+    assert not _logged(app, "user_turn")[-1]["blocks"][0]["text"] == "not-allowed"
+
+
+@pytest.mark.parametrize("view", [None, "unknown"])
+async def test_hosted_resident_refuses_missing_or_invalid_view(served_dir, tmp_path, view):
+    from annealage_ember import settings
+
+    claims = _HostedClaims()
+    claims.view = view
+    verifier = _HostedVerifier(claims)
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        runtime="resident",
+        hosted_verifier=verifier,
+        hosted_ws_verifier=verifier,
+        settings=settings.resolve(tmp_path),
+    )
+    headers = {"Authorization": "Bearer signed-token", "Origin": ORIGIN}
+    assert (await make_test_client(app).get("/whoami", headers=headers)).status_code == 403
+    response, _ = await _converse(app, [HELLO], headers=headers)
+    assert response.status_code == 403

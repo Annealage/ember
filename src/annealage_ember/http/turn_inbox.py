@@ -17,6 +17,7 @@ from collections import deque
 #: What an attempt returns for a message that still cannot go.
 HOLD = object()
 POLL_SECONDS = 0.5
+NOTIFY_TIMEOUT = 1.0
 
 
 class _Entry:
@@ -34,6 +35,7 @@ class TurnInbox:
     def __init__(self):
         self._entries = deque()
         self._task = None
+        self._active = None
 
     def __len__(self):
         return len(self._entries)
@@ -52,14 +54,33 @@ class TurnInbox:
     async def drop(self, reason):
         """Refuse every waiting message, for a reason that ends the wait."""
         entries, self._entries = list(self._entries), deque()
-        for entry in entries:
-            await _quietly(entry.reject, reason)
+        await asyncio.gather(*(_quietly(entry.reject, reason) for entry in entries))
 
     async def stop(self, reason):
         task, self._task = self._task, None
+        active, self._active = self._active, None
+        if active is not None:
+            entry, attempt = active
+            try:
+                self._entries.remove(entry)
+            except ValueError:
+                pass
+            asyncio.ensure_future(self._settle_stopped(entry, attempt, reason))
         if task is not None:
             task.cancel()
         await self.drop(reason)
+
+    async def _settle_stopped(self, entry, attempt, reason):
+        """An in-flight attempt may already have recorded an admitted turn."""
+        try:
+            result = await asyncio.shield(attempt)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            sys.stderr.write("warning: a stopped turn attempt failed: %r\n" % (exc,))
+            return
+        if result is HOLD:
+            await _quietly(entry.reject, reason)
 
     def _done(self, task):
         if self._task is task:
@@ -72,7 +93,12 @@ class TurnInbox:
             entry = self._entries[0]
             try:
                 attempt = entry.context.run(asyncio.ensure_future, entry.attempt())
-                result = await attempt
+                active = self._active = (entry, attempt)
+                try:
+                    result = await asyncio.shield(attempt)
+                finally:
+                    if self._active is active:
+                        self._active = None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -85,9 +111,33 @@ class TurnInbox:
                 self._entries.popleft()
 
 
+def chain_stop(bus, *operations):
+    """Track concurrent stops so later admissions wait for all of them."""
+    previous = getattr(bus, "_turn_stop_barrier", None)
+    tasks = [asyncio.ensure_future(operation) for operation in operations if operation is not None]
+    if previous is not None:
+        tasks.append(previous)
+
+    async def join():
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise RuntimeError("turn stop failed") from result
+
+    barrier = asyncio.ensure_future(join())
+    bus._turn_stop_barrier = barrier
+    return barrier
+
+
+async def wait_for_stop(bus):
+    barrier = getattr(bus, "_turn_stop_barrier", None)
+    if barrier is not None:
+        await asyncio.shield(barrier)
+
+
 async def _quietly(call, *args):
     try:
-        await call(*args)
+        await asyncio.wait_for(call(*args), timeout=NOTIFY_TIMEOUT)
     except Exception as exc:
         sys.stderr.write("warning: could not tell a page its message was dropped: %r\n" % (exc,))
 

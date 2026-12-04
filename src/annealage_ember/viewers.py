@@ -117,17 +117,21 @@ class _Connection:
         "ws",
         "tab_id",
         "human",
+        "eligible",
         "queue",
         "writer_task",
         "removed",
         "closed",
     )
 
-    def __init__(self, conn_id: int, ws, tab_id: Optional[str], human, queue_maxsize: int):
+    def __init__(
+        self, conn_id: int, ws, tab_id: Optional[str], human, queue_maxsize: int, eligible=True
+    ):
         self.id = conn_id
         self.ws = ws
         self.tab_id = tab_id
         self.human = human
+        self.eligible = eligible
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
         self.writer_task: Optional[asyncio.Task] = None
         self.removed = False
@@ -197,21 +201,31 @@ class ViewerRegistry:
 
     # -- connection lifecycle -------------------------------------------------
 
-    async def add(self, ws, tab_id: Optional[str] = None, human=None) -> _Connection:
+    async def add(
+        self, ws, tab_id: Optional[str] = None, human=None, *, eligible=True
+    ) -> _Connection:
         """Register a freshly upgraded connection and start its writer task.
 
-        Becomes primary immediately: connecting is, by definition, the
-        most recent interaction there has been with this new connection.
+        Eligible connections become primary immediately; passive subscribers
+        never receive viewer calls or participate in primary election.
         Returns the handle ``http/ws.py`` must pass to every other method
         for this socket, and must eventually pass to ``remove``.
         """
-        conn = _Connection(self._next_conn_id, ws, tab_id, human, self._queue_maxsize)
+        conn = _Connection(self._next_conn_id, ws, tab_id, human, self._queue_maxsize, eligible)
         self._next_conn_id += 1
         self._connections[conn.id] = conn
         conn.writer_task = asyncio.ensure_future(self._run_writer(conn))
         conn.writer_task.add_done_callback(lambda task, c=conn: self._on_writer_done(c, task))
-        await self._set_primary(conn)
-        self._notify_presence()
+        try:
+            if eligible:
+                await self._set_primary(conn)
+            self._notify_presence()
+        except BaseException:
+            changed = self._discard(conn)
+            conn.writer_task.cancel()
+            if changed:
+                await self._broadcast_primary()
+            raise
         return conn
 
     async def remove(self, conn: _Connection) -> None:
@@ -266,7 +280,7 @@ class ViewerRegistry:
         if self._on_presence is None:
             return
         try:
-            self._on_presence(len(self._connections))
+            self._on_presence(sum(conn.eligible for conn in self._connections.values()))
         except Exception as exc:
             sys.stderr.write("warning: viewer presence listener failed: %r\n" % (exc,))
 
@@ -301,7 +315,14 @@ class ViewerRegistry:
         if self._primary is conn:
             # Most-recently-touched survivor, since _connections is kept
             # in recency order by add()/touch() re-inserting at the end.
-            self._primary = next(reversed(self._connections.values()), None)
+            self._primary = next(
+                (
+                    candidate
+                    for candidate in reversed(self._connections.values())
+                    if candidate.eligible
+                ),
+                None,
+            )
             return True
         return False
 
@@ -316,7 +337,7 @@ class ViewerRegistry:
         can show different views, Mesh's different camera poses, so a
         broadcast read of the view would answer with a coin flip).
         """
-        if conn.removed:
+        if conn.removed or not conn.eligible:
             return
         await self._set_primary(conn)
 

@@ -25,6 +25,7 @@ from email.header import decode_header, make_header
 from pathlib import Path
 from typing import FrozenSet, Iterable, Optional, Protocol
 
+from .app_config import validate_auth
 from .http.ws import _origin_is_allowed, _token_is_allowed
 
 
@@ -234,37 +235,41 @@ class BrowserAuth:
         identity: Optional[TailscaleIdentity] = None,
         *,
         allowed_origins: Iterable[str] = (),
-        hosted_mode: bool = False,
+        auth: str = "local",
         hosted_verifier: Optional[HostedVerifier] = None,
+        hosted_ws_verifier: Optional[HostedVerifier] = None,
+        require_hosted_view: bool = False,
     ):
-        if hosted_mode and hosted_verifier is None:
+        validate_auth(auth)
+        if auth == "hosted" and hosted_verifier is None:
             raise ValueError("hosted mode requires a delegation-token verifier")
         self._token = token
         self.identity = identity
         self._allowed_origins = frozenset(allowed_origins)
-        self._hosted_mode = hosted_mode
+        self.auth = auth
         self._hosted_verifier = hosted_verifier
-
-    @property
-    def hosted_mode(self) -> bool:
-        """Whether this auth object accepts only hosted delegation tokens."""
-        return self._hosted_mode
+        self._hosted_ws_verifier = (
+            hosted_ws_verifier if hosted_ws_verifier is not None else hosted_verifier
+        )
+        self._require_hosted_view = require_hosted_view
 
     def expired(self, human: Human) -> bool:
         """Whether a hosted delegation attached to ``human`` has expired."""
         claims = human.hosted_claims
-        return bool(self._hosted_mode and (claims is None or time.time() >= claims.exp))
+        return bool(self.auth == "hosted" and (claims is None or time.time() >= claims.exp))
 
     def permits(self, human: Human, requested_operation: str) -> bool:
         """Check one further operation against a verified hosted grant."""
-        if not self._hosted_mode:
+        if self.auth != "hosted":
             return True
         claims = human.hosted_claims
         return bool(
             claims is not None and time.time() < claims.exp and requested_operation in claims.ops
         )
 
-    def authenticate(self, req, requested_operation: Optional[str] = None) -> Optional[Human]:
+    def authenticate(
+        self, req, requested_operation: Optional[str] = None, *, websocket: bool = False
+    ) -> Optional[Human]:
         """Return the authenticated author, or ``None`` to refuse the request.
 
         Hosted callers must name the operation being attempted. The injected
@@ -272,7 +277,7 @@ class BrowserAuth:
         """
         if not _origin_is_allowed(req, self._allowed_origins):
             return None
-        if self._hosted_mode:
+        if self.auth == "hosted":
             if requested_operation is None:
                 return None
             authorization = req.headers.get(DELEGATION_HEADER)
@@ -282,8 +287,11 @@ class BrowserAuth:
             if not token or token.strip() != token:
                 return None
             try:
-                claims = self._hosted_verifier.verify(token, requested_operation)
+                verifier = self._hosted_ws_verifier if websocket else self._hosted_verifier
+                claims = verifier.verify(token, requested_operation)
             except Exception:
+                return None
+            if self._require_hosted_view and getattr(claims, "view", None) not in ("full", "files"):
                 return None
             if requested_operation not in claims.ops:
                 return None

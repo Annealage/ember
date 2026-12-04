@@ -55,7 +55,8 @@ async def test_the_full_tool_table_is_unchanged_by_only(project):
 
 async def test_hosted_mode_drops_tools_with_no_declared_operation(project):
     bus = FakeBus()
-    bus.hosted_mode = True
+    bus.runtime = "job"
+    bus.auth = "hosted"
     bus.hosted_tool_ops = {
         namespaced("toy", "list_notes"): "project.read",
         namespaced("toy", "add_note"): "project.write",
@@ -70,7 +71,7 @@ async def test_hosted_mode_drops_tools_with_no_declared_operation(project):
 
 async def test_outside_hosted_mode_the_declared_operations_do_not_filter(project):
     bus = FakeBus()
-    bus.hosted_mode = False
+    bus.runtime = "resident"
     bus.hosted_tool_ops = {namespaced("toy", "list_notes"): "project.read"}
     assert list(build_toy_tools(bus, project).host_tool_table()) == ALL
 
@@ -126,7 +127,8 @@ async def test_every_tool_outside_the_scope_is_refused(project):
 async def test_the_scope_is_checked_before_the_hosted_gate_and_the_pause_gate(project):
     bus = FakeBus()
     bus.tool_scope = _in("list_notes")
-    bus.hosted_mode = True
+    bus.runtime = "job"
+    bus.auth = "hosted"
     bus.hosted_tool_ops = {}
     bus.paused = True
     handlers = {t.name: t.handler for t in build_toy_tools(bus, project).tools}

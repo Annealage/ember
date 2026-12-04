@@ -637,7 +637,7 @@ def mount(app, *, auth, metrics_token: Optional[str] = None) -> None:
                 return False
             return hmac.compare_digest(header[7:].encode(), metrics_token.encode())
         return (
-            auth.authenticate(req, "project.admin" if auth.hosted_mode else "project.read")
+            auth.authenticate(req, "project.admin" if auth.auth == "hosted" else "project.read")
             is not None
         )
 

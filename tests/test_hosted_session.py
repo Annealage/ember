@@ -42,6 +42,7 @@ class _Verifier:
             prj="prj_test",
             ops=self.ops,
             job="job_test",
+            view="full",
             rev="a" * 40,
             exp=int(time.time()) + 60,
         )
@@ -102,7 +103,8 @@ def _build(served_dir, tmp_path_factory, *, verifier=None, sink=True, **kwargs):
         served_dir,
         session_id="hosted-session",
         build_session=build_session,
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
         hosted_verifier=verifier or _Verifier(),
         hosted_worker_claims=kwargs.pop(
             "hosted_worker_claims",
@@ -138,7 +140,8 @@ async def test_headless_shared_task_never_opens_a_native_feed(
     service = tmp_path_factory.mktemp("headless-service")
     app = create_toy_app(
         served_dir,
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
         hosted_verifier=_Verifier(),
         hosted_state_dir=state,
         settings=settings.resolve(service, flags={"backend": "omp"}),
@@ -326,8 +329,96 @@ async def test_a_standalone_app_has_no_session_control_routes(served_dir):
         assert (await getattr(client, method)(path)).status_code == 404
 
 
-async def test_a_usage_sink_outside_hosted_mode_is_refused(served_dir):
-    with pytest.raises(ValueError, match="usage_sink.*requires hosted mode"):
+@pytest.mark.parametrize(
+    ("auth", "runtime"),
+    [("local", "resident"), ("hosted", "resident"), ("hosted", "job")],
+)
+async def test_auth_and_runtime_are_independent(served_dir, tmp_path_factory, auth, runtime):
+    service = tmp_path_factory.mktemp("mode-service")
+    state = tmp_path_factory.mktemp("mode-state")
+    verifier = _Verifier()
+    app = create_toy_app(
+        served_dir,
+        auth=auth,
+        runtime=runtime,
+        token="local-token",
+        hosted_verifier=verifier if auth == "hosted" else None,
+        hosted_ws_verifier=verifier if auth == "hosted" else None,
+        hosted_state_dir=state if runtime == "job" else None,
+        settings=settings.resolve(service),
+    )
+    assert app.agent_bus.auth == auth
+    assert app.agent_bus.runtime == runtime
+    assert app.agent_state_dir == (state if runtime == "job" else served_dir)
+    client = make_test_client(app)
+    local = await client.get("/whoami?t=local-token")
+    delegated = await client.get("/whoami", headers=_headers())
+    if auth == "hosted":
+        assert local.status_code == 403
+        assert delegated.status_code == 200
+    else:
+        assert local.status_code == 200
+        assert delegated.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("auth", "runtime"),
+    [("local", "job"), ("other", "resident"), ("local", "other")],
+)
+async def test_invalid_auth_runtime_combinations_are_refused(served_dir, auth, runtime):
+    with pytest.raises(ValueError):
+        create_toy_app(served_dir, auth=auth, runtime=runtime)
+
+
+async def test_hosted_resident_requires_separate_websocket_verifier(served_dir):
+    with pytest.raises(ValueError, match="websocket-token verifier"):
+        create_toy_app(served_dir, auth="hosted", hosted_verifier=_Verifier())
+
+
+@pytest.mark.parametrize("sink", ["state_sink", "usage_sink", "activity_sink"])
+async def test_hosted_resident_refuses_job_sinks(served_dir, tmp_path, sink):
+    verifier = _Verifier()
+    with pytest.raises(ValueError, match="requires job runtime"):
+        create_toy_app(
+            served_dir,
+            auth="hosted",
+            runtime="resident",
+            hosted_verifier=verifier,
+            hosted_ws_verifier=verifier,
+            settings=settings.resolve(tmp_path),
+            **{sink: lambda event: None},
+        )
+
+
+async def test_hosted_resident_session_control_uses_browser_grants(served_dir, tmp_path_factory):
+    sessions.create_session(served_dir, "resident-session")
+    verifier = _Verifier(ops=("project.read",))
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        runtime="resident",
+        hosted_verifier=verifier,
+        hosted_ws_verifier=verifier,
+        hosted_tool_ops={"mcp__toy__list_notes": "project.read"},
+        settings=settings.resolve(
+            tmp_path_factory.mktemp("resident-service"), flags={"backend": "omp"}
+        ),
+        session_id="resident-session",
+        build_session=lambda on_event, *, bus: FakeSession(on_event),
+    )
+    client = make_test_client(app)
+    assert (await client.get("/agent/session", headers=_headers())).status_code == 200
+    assert (await client.post("/agent/session", headers=_headers())).status_code == 403
+    assert (await client.get("/agent/session")).status_code == 403
+    verifier.ops = ("project.exec",)
+    assert (await client.post("/agent/session", headers=_headers())).status_code == 403
+    verifier.ops = ("project.write",)
+    assert (await client.post("/agent/session", headers=_headers())).status_code == 200
+    assert app.agent_state_dir == served_dir
+
+
+async def test_a_usage_sink_outside_job_runtime_is_refused(served_dir):
+    with pytest.raises(ValueError, match="usage_sink.*requires job runtime"):
         create_toy_app(served_dir, token="tok", usage_sink=lambda event: None)
 
 

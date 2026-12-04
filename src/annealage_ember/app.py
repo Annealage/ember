@@ -52,6 +52,7 @@ from . import (
 )
 from . import settings as settings_module
 from .agent_lock import AgentAlreadyOpen, AgentLock, AgentRecoveryError
+from .app_config import validate_config
 from .hosted_state import HostedFeed, SessionEvents, StateRecorder, UsageRecorder
 from .http import turn_inbox
 from .http.routes_chat import register_chat_routes, register_upload_action_route
@@ -277,8 +278,10 @@ def create_app(
     identity=None,
     start_closed=False,
     upload_actions=(),
-    hosted_mode=False,
+    auth="local",
+    runtime="resident",
     hosted_verifier: Optional[HostedVerifier] = None,
+    hosted_ws_verifier: Optional[HostedVerifier] = None,
     hosted_worker_claims=None,
     hosted_state_dir=None,
     hosted_upload_dir=None,
@@ -339,10 +342,12 @@ def create_app(
     serve``, beside the token (``None``: the token alone). An app with one
     must be bound to loopback, and is refused otherwise.
 
-    ``hosted_mode`` accepts only operation-scoped delegation tokens verified
-    by ``hosted_verifier``; the agent package does not depend on the hosted
-    control-plane package. Browser token and Tailscale authentication remain
-    available in standalone mode.
+    ``auth="hosted"`` accepts only operation-scoped delegation tokens verified
+    by ``hosted_verifier``. Hosted resident apps must also supply
+    ``hosted_ws_verifier`` for the distinct WebSocket token audience; jobs
+    use the request verifier for both unless an alternative is provided.
+    ``runtime`` selects a resident process or a job; local authentication is
+    supported only with the resident runtime.
 
     ``settings_model_controls`` declares grouped model/effort defaults and
     optional per-agent overrides for the settings window. These authenticated
@@ -415,13 +420,12 @@ def create_app(
     so an app at the root answers exactly as it did before prefixes existed.
     A mounted app refuses to save ``host`` and ``port`` from its settings
     window, since the front door owns the bind (``http/routes_settings.py``).
-    ``hosted_state_dir`` and ``hosted_upload_dir`` are writable cache paths
-    outside the published source snapshot. Hosted mode requires trusted
-    service ``settings`` and never resolves user/project settings from the
-    worker's ambient home. Session state and uploads go to those paths; the
-    served source remains the agent's working directory.
+    ``hosted_state_dir`` and ``hosted_upload_dir`` are writable job cache
+    paths outside the published source snapshot. Hosted auth requires trusted
+    service ``settings``. In job runtime session state and uploads go to those
+    paths; resident runtime keeps its state in the project directory.
 
-    ``state_sink(record: dict) -> None`` (hosted mode only) receives the
+    ``state_sink(record: dict) -> None`` (job runtime only) receives the
     durable record of each human-authored act (a comment, a status change, a
     user turn, a permission decision), shaped and described in
     ``hosted_state.py``. It must be thread-safe and idempotent by
@@ -430,14 +434,14 @@ def create_app(
     lifecycle (launch, cancel, end, error) goes to the same sink as
     ``session_event`` records.
 
-    ``activity_sink(event: dict) -> None`` (hosted mode only) observes turn
+    ``activity_sink(event: dict) -> None`` (job runtime only) observes turn
     start/end, model text/thinking and tool start/result events. It receives
     ``kind`` and ``turn``, plus ``tool_use_id`` for tool events, never content
     or arguments. Text/thinking is sampled at most once per second; transitions
     are not sampled. The synchronous callback must not block. Exceptions are
     logged. Silence does not prove that a turn or tool is idle.
 
-    ``usage_sink(event: dict) -> None`` (hosted mode only, omp) receives one
+    ``usage_sink(event: dict) -> None`` (job runtime only, omp) receives one
     event per provider request, with that request's token counts
     (``hosted_state.usage_event``); best-effort telemetry, since the
     inference proxy is the authoritative meter. Same thread-safety,
@@ -483,23 +487,26 @@ def create_app(
     workspace) calls this through ``asyncio.to_thread`` rather than on the
     loop every other app is served from.
     """
+    validate_config(auth, runtime)
+    if auth == "hosted" and runtime == "resident" and hosted_ws_verifier is None:
+        raise ValueError("hosted resident runtime requires a websocket-token verifier")
     if agent_token is not None and agent_token == token:
         raise ValueError(
             "the agent token must differ from the browser token: it is handed to "
             "processes beside the agent's shell, and the browser token approves "
             "permission requests"
         )
-    if state_sink is not None and not hosted_mode:
-        raise ValueError("state_sink records hosted principals, so it requires hosted mode")
-    if usage_sink is not None and not hosted_mode:
-        raise ValueError("usage_sink reports a hosted session's usage, so it requires hosted mode")
-    if activity_sink is not None and (not hosted_mode or not callable(activity_sink)):
-        raise ValueError("activity_sink must be callable and requires hosted mode")
-    if hosted_mode:
+    if state_sink is not None and runtime != "job":
+        raise ValueError("state_sink requires job runtime")
+    if usage_sink is not None and runtime != "job":
+        raise ValueError("usage_sink requires job runtime")
+    if activity_sink is not None and (runtime != "job" or not callable(activity_sink)):
+        raise ValueError("activity_sink must be callable and requires job runtime")
+    if auth == "hosted" and settings is None:
+        raise ValueError("hosted auth requires trusted service settings")
+    if runtime == "job":
         if hosted_state_dir is None:
-            raise ValueError("hosted mode requires an external hosted_state_dir")
-        if settings is None:
-            raise ValueError("hosted mode requires trusted service settings")
+            raise ValueError("job runtime requires an external hosted_state_dir")
         serve_root = Path(serve_dir).resolve()
         state_project_dir = Path(hosted_state_dir).resolve()
         if (
@@ -540,20 +547,22 @@ def create_app(
     check_bind(identity, bind)
     allowed_origins = net.allowed_origins(bind, port, extra_origins)
     allowed_hosts = net.allowed_hosts(bind, port, extra_hosts)
-    auth = BrowserAuth(
+    browser_auth = BrowserAuth(
         token,
         identity,
         allowed_origins=allowed_origins,
-        hosted_mode=hosted_mode,
+        auth=auth,
         hosted_verifier=hosted_verifier,
+        hosted_ws_verifier=hosted_ws_verifier,
+        require_hosted_view=auth == "hosted" and runtime == "resident",
     )
     agent_mode = session_id is not None or external_agents
-    if hosted_mode and agent_mode:
+    if auth == "hosted" and agent_mode:
         if external_agents:
             raise ValueError("hosted agent mode cannot expose tools to an external agent")
         if settings["backend"] != "omp":
             raise ValueError("hosted agent mode requires the omp backend")
-    if hosted_mode:
+    if auth == "hosted":
         for label, declaration in (
             ("hosted_tool_ops", hosted_tool_ops),
             ("hosted_frame_ops", hosted_frame_ops),
@@ -585,7 +594,7 @@ def create_app(
 
     app = Microdot()
     app.agent_url_prefix = url_prefix
-    app.agent_auth = auth
+    app.agent_auth = browser_auth
     install_host_check(app, allowed_hosts)
     app.agent_state_dir = state_project_dir
     app.agent_upload_dir = upload_dir
@@ -599,38 +608,37 @@ def create_app(
     register_chat_routes(
         app,
         serve_dir,
-        auth=auth,
+        auth=browser_auth,
         upload_actions=upload_actions,
         documents=documents,
-        asset_dir=state_project_dir if hosted_mode else None,
+        asset_dir=state_project_dir if runtime == "job" else None,
         state_dir=state_project_dir,
     )
     register_agent_static_routes(app)
     app.agent_login = login if login is not None else LoginNonces()
     register_login_routes(
         app,
-        token=None if hosted_mode else token,
+        token=None if auth == "hosted" else token,
         nonces=app.agent_login,
         allowed_origins=allowed_origins,
     )
-    register_whoami_route(app, auth=auth)
+    register_whoami_route(app, auth=browser_auth)
     register_settings_routes(
         app,
         serve_dir,
-        auth=auth,
+        auth=browser_auth,
         settings=settings,
         session_id=session_id,
         bind=bind.address,
         port=port,
         state_dir=state_project_dir,
-        hosted_mode=hosted_mode,
         mounted=bool(url_prefix),
         browser_runtime_controls=installed.browser_runtime_controls,
         model_controls=settings_model_controls,
         provider_login=provider_login is not None,
     )
     recorder = StateRecorder(state_sink)
-    register_review_routes(app, store=review_store, auth=auth, recorder=recorder)
+    register_review_routes(app, store=review_store, auth=browser_auth, recorder=recorder)
 
     # The registry reports presence before the holder exists to take it (the
     # holder is built from the registry); the name is bound by the time a
@@ -646,7 +654,7 @@ def create_app(
     event_log = EventLog(
         str(sessions.events_path(state_project_dir, session_id)) if session_id is not None else None
     )
-    feed_token = os.environ.get("ANNEALAGE_PROJECT_TASK_TOKEN") if hosted_mode else None
+    feed_token = os.environ.get("ANNEALAGE_PROJECT_TASK_TOKEN") if runtime == "job" else None
     feed = None
     # Headless shared tasks carry a session-scoped credential but have no
     # conversation of their own; only an actual agent session owns the feed.
@@ -670,11 +678,11 @@ def create_app(
     # agent (received or queued, never acknowledged) did not run: it is ended
     # as ``redelivered`` and handed to the holder to send again once the agent
     # is up. Everything else unfinished was running, so it is ended as
-    # interrupted and never replayed. Hosted apps replay nothing: a turn there
+    # interrupted and never replayed. Jobs replay nothing: a turn there
     # runs under a delegation that expires with its session.
-    undelivered = {} if hosted_mode else dict(event_log.undelivered_turns)
+    undelivered = {} if runtime == "job" else dict(event_log.undelivered_turns)
     redeliveries = []
-    for turn in () if hosted_mode else event_log.unfinished_turns:
+    for turn in () if runtime == "job" else event_log.unfinished_turns:
         if turn in undelivered:
             event_log.append(TurnEnd(turn=turn, stop_reason="redelivered", cost_usd=None))
             redeliveries.append((turn, undelivered[turn]))
@@ -750,7 +758,8 @@ def create_app(
     bus.builtin_tools = builtin_tools
     bus.auto_approve_included_tools = auto_approve_included_tools
     bus.upload_actions = upload_actions
-    bus.hosted_mode = hosted_mode
+    bus.auth = auth
+    bus.runtime = runtime
     bus.hosted_tool_ops = dict(hosted_tool_ops or {})
     # Which tools the session's agent may call (host names), or None for all of them:
     # set per omp session by launch.build_session from Product.session_tools, read by
@@ -770,8 +779,8 @@ def create_app(
     bus.hosted_stopping = 0
     bus.hosted_fenced = False
     if hosted_worker_claims is not None:
-        if not hosted_mode:
-            raise ValueError("worker authority requires hosted mode")
+        if runtime != "job":
+            raise ValueError("worker authority requires job runtime")
         hosted_authority.install(bus, hosted_worker_claims)
     # Hosted telemetry and lifecycle sinks (hosted_state.py). The omp session
     # reads ``request_usage`` through launch.py; the publisher and the
@@ -875,7 +884,7 @@ def create_app(
                 publish,
                 permissions_path=sessions.state_dir(state_project_dir) / "permissions.toml",
                 timeout=float(settings["approval_timeout"]),
-                hold_until_answered=hosted_mode,
+                hold_until_answered=auth == "hosted",
                 never_remembered=tools.never_remembered,
                 request_guard=tools.request_guard,
                 automatic_tools=(
@@ -883,7 +892,7 @@ def create_app(
                 ),
             )
             session = ExternalAgentSession(publish, bus.broker)
-        if hosted_mode and session is not None:
+        if runtime == "job" and session is not None:
             session.send_guard = lambda: hosted_authority.checker(bus)
             if bus.hosted_worker is not None:
                 session.compaction_guard = lambda: hosted_authority.maintenance_checker(bus)
@@ -914,7 +923,7 @@ def create_app(
         agent_lock=agent_lock,
         restore_model_on_resume=(
             settings_model_controls.get("restore_model_on_resume", True)
-            if settings_model_controls and not hosted_mode
+            if settings_model_controls and auth != "hosted"
             else True
         ),
     )
@@ -932,7 +941,7 @@ def create_app(
     # How a turn accepted while the agent starts is kept for it (ws.py).
     bus.agent_holder = holder
     holder.session_events = session_events
-    if hosted_mode and hosted_worker_claims is not None:
+    if runtime == "job" and hosted_worker_claims is not None:
 
         async def _submit_internal_turn(frame, human, *, automation_source=None):
             return await submit_internal_turn(
@@ -949,8 +958,8 @@ def create_app(
     app.agent_start = holder.start
     app.agent_stop = holder.stop
     app.agent_on_stop = holder.on_stop
-    if provider_login is not None and not hosted_mode:
-        register_provider_login_routes(app, login=provider_login, auth=auth)
+    if provider_login is not None and auth != "hosted":
+        register_provider_login_routes(app, login=provider_login, auth=browser_auth)
         holder.on_stop.append(provider_login.close)
     app.agent_status = holder.status
     app.agent_status_listeners = holder.status_listeners
@@ -983,7 +992,7 @@ def create_app(
         app.agent_review_notifications = ReviewNotifications(
             app,
             store=review_store,
-            auth=auth,
+            auth=browser_auth,
             recorder=recorder,
             scope=scope,
             path=sessions.state_dir(state_project_dir)
@@ -1017,16 +1026,19 @@ def create_app(
             current_broker=_current_broker,
             agent_token=agent_token,
             allowed_origins=allowed_origins,
-            hosted_mode=hosted_mode,
+            auth=browser_auth,
+            runtime=runtime,
             hosted_bus=bus,
             hosted_tool_ops=hosted_tool_ops or {},
         )
 
     # Listed from whatever session is live; a viewer-only run still answers,
     # with nothing to list.
-    register_log_routes(app, current_session=lambda: holder.session, auth=auth)
-    if hosted_mode and agent_mode:
-        register_session_routes(app, auth=auth, holder=holder, events=session_events)
+    register_log_routes(app, current_session=lambda: holder.session, auth=browser_auth)
+    if auth == "hosted" and agent_mode:
+        register_session_routes(
+            app, auth=browser_auth, holder=holder, events=session_events, runtime=runtime
+        )
 
     if upload_actions:
         publish_action = _event_publisher(registry, event_log)
@@ -1072,7 +1084,7 @@ def create_app(
 
         register_upload_action_route(
             app,
-            auth=auth,
+            auth=browser_auth,
             actions=upload_actions,
             documents=documents,
             begin=_begin_upload_action,
@@ -1080,8 +1092,8 @@ def create_app(
 
     register_ws(
         app,
-        auth=auth,
-        token=None if hosted_mode else token,
+        auth=browser_auth,
+        token=None if auth == "hosted" else token,
         allowed_hosts=allowed_hosts,
         registry=registry,
         event_log=event_log,
@@ -1094,7 +1106,7 @@ def create_app(
 
     install_response_handlers(app, csp_value, server_header)
     if metrics:
-        observability.mount(app, auth=auth, metrics_token=metrics_token)
+        observability.mount(app, auth=browser_auth, metrics_token=metrics_token)
     return app
 
 
@@ -1283,7 +1295,7 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
     journaled = [None]
 
     def publish(event):
-        if bus is not None and getattr(bus, "hosted_mode", False):
+        if bus is not None and getattr(bus, "runtime", "resident") == "job":
             # A turn ends without revoking the job's launch authority.
             ended = isinstance(event, SessionReset) or (
                 isinstance(event, TurnEnd)
@@ -1764,7 +1776,7 @@ class AgentHolder:
         async with self._lock:
             bus = self.bus
             if (
-                not getattr(bus, "hosted_mode", False)
+                getattr(bus, "runtime", "resident") != "job"
                 or not bus.hosted_quiescing
                 or self._fenced()
                 or bus.hosted_turn_live
@@ -1921,12 +1933,24 @@ class AgentHolder:
         """Whether any turn is running, queued, or waiting for the agent to start."""
         return bool(self._turns or self._deferred)
 
-    def defer_turn(self, session, blocks, viewer, turn, principal=None, generation=None):
+    def defer_turn(
+        self,
+        session,
+        blocks,
+        viewer,
+        turn,
+        principal=None,
+        generation=None,
+        send_check=None,
+        on_send_refused=None,
+    ):
         """Keep an input accepted while ``session`` is still starting, and
         deliver it once it is ready. It is never refused for being early: a
         resumed conversation can take a long time to come up. A start that
         fails ends it as rejected, with the reason."""
-        self._deferred.append((session, blocks, viewer, turn, principal, generation))
+        self._deferred.append(
+            (session, blocks, viewer, turn, principal, generation, send_check, on_send_refused)
+        )
         self._publish(
             InputState(
                 input_id="starting-%d" % turn,
@@ -1940,13 +1964,32 @@ class AgentHolder:
 
     async def _drain_deferred(self):
         while self._deferred:
-            session, blocks, viewer, turn, principal, generation = self._deferred[0]
+            session, blocks, viewer, turn, principal, generation, send_check, on_send_refused = (
+                self._deferred[0]
+            )
             start = self._start_task if session is self.session else None
             if start is not None and not start.done():
                 await asyncio.wait({start})
             # Still the session the input was accepted for? (A close in between
             # replaced it; the next one starts with this input unsent.)
             self._deferred.pop(0)
+            reason = send_check() if send_check is not None else None
+            if reason:
+                self._publish(
+                    InputState(
+                        input_id="starting-%d" % turn,
+                        turn=turn,
+                        state="rejected",
+                        detail=reason,
+                    )
+                )
+                self._publish(TurnEnd(turn=turn, stop_reason="rejected", cost_usd=None))
+                if on_send_refused is not None:
+                    try:
+                        await on_send_refused(reason)
+                    except Exception as exc:
+                        sys.stderr.write("warning: could not report input refusal: %r\n" % (exc,))
+                continue
             if session is not self.session or session.agent_status() != AGENT_READY:
                 self._publish(
                     InputState(
@@ -1958,7 +2001,7 @@ class AgentHolder:
                 )
                 self._publish(TurnEnd(turn=turn, stop_reason="rejected", cost_usd=None))
                 continue
-            if getattr(self.bus, "hosted_mode", False) and (
+            if getattr(self.bus, "runtime", "resident") == "job" and (
                 not hosted_authority.holds(self.bus, principal)
                 or generation != self.bus.hosted_turn_generation
             ):
@@ -1976,7 +2019,15 @@ class AgentHolder:
                 continue
             hosted_authority.GENERATION.set(generation)
             try:
-                await session.submit_turn(blocks, viewer=viewer)
+                if send_check is not None:
+                    await session.submit_turn(
+                        blocks,
+                        viewer=viewer,
+                        send_check=send_check,
+                        on_send_refused=on_send_refused,
+                    )
+                else:
+                    await session.submit_turn(blocks, viewer=viewer)
             except Exception as exc:
                 sys.stderr.write("warning: could not deliver a waiting input: %r\n" % (exc,))
                 self._publish(TurnEnd(turn=turn, stop_reason="rejected", cost_usd=None))
@@ -2068,13 +2119,17 @@ class AgentHolder:
         """End the session now and keep it ended: a turn still running is ended
         as interrupted, the backend is closed (its broker denies every open
         permission request), and neither a page connecting nor a tool call
-        reopens it; only ``launch`` does. Returns the turns it interrupted
-        (possibly none), or ``None`` when there was no live session to end."""
+        reopens it; only ``launch`` does. Job authority is invalidated before
+        waiting for the holder lock. Returns the turns it interrupted (possibly
+        none), or ``None`` when there was no live session to end."""
+        fenced_session = self.session
+        stop = None
+        if getattr(self.bus, "runtime", "resident") == "job":
+            stop = hosted_authority.interrupt(self.bus, fenced_session)
         async with self._lock:
             self._cancelled = True
             session = self.session
-            stop = None
-            if getattr(self.bus, "hosted_mode", False):
+            if getattr(self.bus, "runtime", "resident") == "job" and session is not fenced_session:
                 stop = hosted_authority.interrupt(self.bus, session)
             if self._stopped or self.closed or session is None:
                 return None
@@ -2225,7 +2280,7 @@ class AgentHolder:
 
     async def _stop(self):
         self._stopped = True
-        if getattr(self.bus, "hosted_mode", False):
+        if getattr(self.bus, "runtime", "resident") == "job":
             hosted_authority.revoke(self.bus, None)
         for task in self._tasks:
             task.cancel()

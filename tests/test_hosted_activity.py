@@ -90,6 +90,6 @@ async def test_a_failed_activity_sink_does_not_stop_the_turn(served_dir, tmp_pat
         await app.agent_stop()
 
 
-async def test_activity_sink_requires_hosted_mode(served_dir):
-    with pytest.raises(ValueError, match="activity_sink.*requires hosted mode"):
+async def test_activity_sink_requires_job_runtime(served_dir):
+    with pytest.raises(ValueError, match="activity_sink.*requires job runtime"):
         create_toy_app(served_dir, token="t", activity_sink=lambda event: None)

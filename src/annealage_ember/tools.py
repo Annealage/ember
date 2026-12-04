@@ -893,7 +893,7 @@ def _wrap(
         if scope is not None and not scope(scope_name):
             _record_stage("scope", "rejected")
             return fail(scope_refusal(scope_name))
-        if getattr(bus, "hosted_mode", False):
+        if getattr(bus, "runtime", "resident") == "job":
             operation = bus.hosted_tool_ops.get(hosted_key)
             bridge_generation = hosted_authority.BRIDGE_GENERATION.get()
             if (
@@ -1402,12 +1402,13 @@ class ToolServer:
         gets what it always did. A remote's allow-list is simply its tools'
         host names in ``only``.
 
-        In hosted mode (``bus.hosted_mode``) a tool the declared
-        ``bus.hosted_tool_ops`` has no operation for is dropped either way:
-        the worker refuses its call at execute time, so its schema would be
-        sent to the model for nothing."""
+        With hosted auth, undeclared tools are omitted from the agent's
+        table. Job runtime also checks the turn grant for each execution.
+        """
         allowed = None if only is None else frozenset(only)
-        hosted_ops = self._bus.hosted_tool_ops if getattr(self._bus, "hosted_mode", False) else None
+        hosted_ops = (
+            self._bus.hosted_tool_ops if getattr(self._bus, "auth", "local") == "hosted" else None
+        )
         table = {}
 
         def offer(host_name, key, spec):

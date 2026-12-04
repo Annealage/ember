@@ -6,14 +6,15 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from conftest import make_test_client
+from conftest import create_toy_app, make_test_client
 from microdot.microdot import Request
 from microdot.websocket import WebSocket
 from test_hosted_session import OTHER, PRINCIPAL, _build
 from test_identity import HELLO, UPGRADE, _RawSock, _turn
 
-from annealage_ember import protocol
+from annealage_ember import protocol, sessions, settings
 from annealage_ember.session.base import TurnEnd, UserTurn
+from annealage_ember.session.fake import FakeSession
 
 pytestmark = pytest.mark.asyncio
 
@@ -35,6 +36,7 @@ class _Verifier:
             prj="prj_test",
             ops=self.ops,
             job="job_test",
+            view="full",
             rev="a" * 40,
             exp=self.expiry if self.expiry is not None else time.time() + 60,
         )
@@ -997,3 +999,267 @@ async def test_internal_turn_is_not_sent_when_durable_prompt_fails(
     finally:
         with pytest.raises(RuntimeError, match="hosted feed delivery failed"):
             await app.agent_stop()
+
+
+async def test_admitted_job_submission_survives_browser_grant_expiry(served_dir, tmp_path_factory):
+    hosted = _build(served_dir, tmp_path_factory, verifier=_Verifier(expiry=time.time() + 0.8))
+    app = hosted.app
+    await app.agent_start()
+    entered, release, submitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    session = hosted.sessions[0]
+    original = session.submit_turn
+
+    async def slow_submit(blocks, viewer=None):
+        entered.set()
+        await release.wait()
+        await original(blocks, viewer=viewer)
+        submitted.set()
+
+    session.submit_turn = slow_submit
+    held = _Held(app, "alice")
+    try:
+        await held.open([HELLO, _turn("admitted-before-expiry")])
+        await asyncio.wait_for(entered.wait(), 2)
+        assert app.agent_bus.hosted_turn_live
+        await asyncio.wait_for(held.task, 2)
+        assert not submitted.is_set()
+        release.set()
+        await asyncio.wait_for(submitted.wait(), 2)
+        assert session.submitted_turns[0][0][0]["text"] == "admitted-before-expiry"
+        assert app.agent_bus.hosted_turn_live
+        session.emit(TurnEnd(turn=app.agent_bus.turn, stop_reason="end_turn", cost_usd=None))
+        assert not app.agent_bus.hosted_turn_live
+        assert app.agent_bus.hosted_turn_secret is None
+    finally:
+        release.set()
+        await app.agent_stop()
+
+
+@pytest.mark.parametrize("waiting", ["lock", "context"])
+@pytest.mark.parametrize("stop", ["interrupt", "cancel"])
+async def test_resident_stop_fences_a_turn_waiting_before_admission(
+    served_dir, tmp_path_factory, monkeypatch, waiting, stop
+):
+    from annealage_ember import turn_context
+
+    verifier = _Verifier()
+    session_id = sessions.create_session(served_dir, "resident-session")
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        runtime="resident",
+        hosted_verifier=verifier,
+        hosted_ws_verifier=verifier,
+        session_id=session_id,
+        hosted_tool_ops={"mcp__toy__list_notes": "project.read"},
+        settings=settings.resolve(
+            tmp_path_factory.mktemp("resident-service"), flags={"backend": "omp"}
+        ),
+        build_session=lambda on_event, *, bus: FakeSession(on_event, session_id=session_id),
+    )
+    await app.agent_start()
+    session = app.agent_holder.session
+    bus = app.agent_bus
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    old_leave = app.agent_holder.leave_activity_frame
+
+    def leave():
+        old_leave()
+        if app.agent_holder._activity_frames == 0:
+            finished.set()
+
+    app.agent_holder.leave_activity_frame = leave
+    if waiting == "context":
+
+        async def slow_context(blocks, **kwargs):
+            entered.set()
+            await release.wait()
+            return [{"type": "text", "text": "expanded"}]
+
+        monkeypatch.setattr(turn_context, "agent_blocks", slow_context)
+        frame = {**_turn("never"), "blocks": [{"type": "context", "label": "x", "data": {}}]}
+    else:
+        await bus.turn_submission_lock.acquire()
+        frame = _turn("never")
+    held = _Held(app, "alice")
+    try:
+        await held.open([HELLO, frame])
+        if waiting == "context":
+            await asyncio.wait_for(entered.wait(), 2)
+        else:
+            assert app.agent_holder._activity_frames == 1
+        if stop == "interrupt":
+            stopper = await _Held(app, "alice").open([HELLO, {"type": "interrupt"}])
+            await stopper.close()
+        else:
+            response = await make_test_client(app).post(
+                "/agent/session/cancel", headers=_as("alice")
+            )
+            assert response.status_code == 200
+        finished.clear()
+        if waiting == "context":
+            release.set()
+        else:
+            bus.turn_submission_lock.release()
+        await asyncio.wait_for(finished.wait(), 2)
+        assert session.submitted_turns == []
+        assert _logged(app, "user_turn") == []
+        assert any(
+            frame["type"] == "refused" and frame.get("client_id") == "c-1"
+            for frame in held.frames()
+        )
+    finally:
+        release.set()
+        if bus.turn_submission_lock.locked():
+            bus.turn_submission_lock.release()
+        await held.close()
+        await app.agent_stop()
+
+
+async def test_job_interrupt_revokes_even_if_pending_rejection_blocks_past_expiry(
+    served_dir, tmp_path_factory, monkeypatch
+):
+    from annealage_ember.http import turn_inbox
+
+    hosted = _build(served_dir, tmp_path_factory, verifier=_Verifier(expiry=time.time() + 1.2))
+    app = hosted.app
+    await app.agent_start()
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_rejection(bus, reason):
+        blocked.set()
+        await release.wait()
+
+    monkeypatch.setattr(turn_inbox, "stop_for", slow_rejection)
+    turn_socket = stop_socket = None
+    try:
+        turn_socket = await _send(app, "alice", "active")
+        assert app.agent_bus.hosted_turn_live
+        stop_socket = await _Held(app, "alice").open([HELLO, {"type": "interrupt"}])
+        await asyncio.wait_for(blocked.wait(), 2)
+        assert not app.agent_bus.hosted_turn_live
+        await asyncio.wait_for(stop_socket.task, 2)
+        assert not app.agent_bus.hosted_turn_live
+        release.set()
+    finally:
+        release.set()
+        if turn_socket is not None:
+            await turn_socket.close()
+        if stop_socket is not None:
+            await stop_socket.close()
+        await app.agent_stop()
+
+
+async def test_job_turn_after_stop_waits_for_detached_cleanup_and_survives(
+    served_dir, tmp_path_factory, monkeypatch
+):
+    from annealage_ember.http import turn_inbox
+
+    hosted = _build(served_dir, tmp_path_factory, verifier=_Verifier())
+    app = hosted.app
+    await app.agent_start()
+    blocked, release, submitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_stop = turn_inbox.stop_for
+    session = hosted.sessions[0]
+    original_submit = session.submit_turn
+
+    async def slow_stop(bus, reason):
+        blocked.set()
+        await release.wait()
+        await original_stop(bus, reason)
+
+    async def record_submit(blocks, viewer=None):
+        await original_submit(blocks, viewer=viewer)
+        submitted.set()
+
+    monkeypatch.setattr(turn_inbox, "stop_for", slow_stop)
+    session.submit_turn = record_submit
+    stopper = successor = None
+    try:
+        stopper = await _Held(app, "alice").open([HELLO, {"type": "interrupt"}])
+        await asyncio.wait_for(blocked.wait(), 2)
+        successor = await _send(app, "alice", "after-stop", client_id="after")
+        assert not submitted.is_set()
+        release.set()
+        await asyncio.wait_for(submitted.wait(), 2)
+        assert session.submitted_turns[0][0][0]["text"] == "after-stop"
+        assert [turn["client_id"] for turn in _logged(app, "user_turn")] == ["after"]
+    finally:
+        release.set()
+        if successor is not None:
+            await successor.close()
+        if stopper is not None:
+            await stopper.close()
+        await app.agent_stop()
+
+
+async def test_job_cancel_revokes_authority_before_waiting_for_holder_lock(
+    served_dir, tmp_path_factory
+):
+    hosted = _build(served_dir, tmp_path_factory, verifier=_Verifier())
+    app = hosted.app
+    await app.agent_start()
+    held = None
+    try:
+        held = await _send(app, "alice", "active")
+        bus, holder = app.agent_bus, app.agent_holder
+        assert bus.hosted_turn_live and bus.hosted_turn_secret
+        async with holder._lock:
+            cancelling = asyncio.create_task(holder.cancel())
+            await asyncio.sleep(0)
+            assert not cancelling.done()
+            assert not bus.hosted_turn_live
+            assert bus.hosted_turn_secret is None
+        await asyncio.wait_for(cancelling, 2)
+    finally:
+        if held is not None:
+            await held.close()
+        await app.agent_stop()
+
+
+async def test_backpressured_rejection_cannot_block_later_job_turn(
+    served_dir, tmp_path_factory, monkeypatch
+):
+    from annealage_ember.http import turn_inbox
+
+    monkeypatch.setattr(turn_inbox, "NOTIFY_TIMEOUT", 0.05)
+    hosted = _build(served_dir, tmp_path_factory, verifier=_Verifier())
+    app = hosted.app
+    await app.agent_start()
+    rejection_started = asyncio.Event()
+    rejection_cancelled = asyncio.Event()
+    submitted = asyncio.Event()
+    session = hosted.sessions[0]
+    original_submit = session.submit_turn
+
+    async def held_attempt():
+        return turn_inbox.HOLD
+
+    async def blocked_rejection(reason):
+        rejection_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            rejection_cancelled.set()
+
+    async def record_submit(blocks, viewer=None):
+        await original_submit(blocks, viewer=viewer)
+        submitted.set()
+
+    session.submit_turn = record_submit
+    inbox = turn_inbox.for_bus(app.agent_bus)
+    inbox.add(held_attempt, "old", blocked_rejection)
+    stopper = successor = None
+    try:
+        stopper = await _Held(app, "alice").open([HELLO, {"type": "interrupt"}])
+        await asyncio.wait_for(rejection_started.wait(), 2)
+        successor = await _send(app, "alice", "after-backpressure", client_id="after")
+        await asyncio.wait_for(submitted.wait(), 2)
+        assert rejection_cancelled.is_set()
+        assert session.submitted_turns[0][0][0]["text"] == "after-backpressure"
+    finally:
+        if successor is not None:
+            await successor.close()
+        if stopper is not None:
+            await stopper.close()
+        await app.agent_stop()

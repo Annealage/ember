@@ -113,7 +113,6 @@ def register_settings_routes(
     bind=None,
     port=None,
     state_dir=None,
-    hosted_mode=False,
     mounted=False,
     browser_runtime_controls=True,
     model_controls=None,
@@ -132,10 +131,11 @@ def register_settings_routes(
     control keys; ``status()`` reports current application state. Their JSON
     results are returned as ``model_apply``, distinct from persistence.
     """
+    hosted = auth.auth == "hosted"
     state_dir = state_dir or serve_dir
     if settings is None:
         settings = settings_module.resolve(state_dir)
-    controls = model_controls if not hosted_mode else None
+    controls = model_controls if not hosted else None
     control_keys = set()
     if controls:
         for row in (*controls["groups"].values(), *controls["agents"]):
@@ -173,19 +173,19 @@ def register_settings_routes(
             session_id=session_id,
             bind=bind,
             port=port,
-            backend=None if hosted_mode else settings["backend"],
-            omp_base_url=None if hosted_mode else settings["omp_base_url"],
-            omp_api_key=None if hosted_mode else settings["omp_api_key"],
-            backend_logs=None if hosted_mode else getattr(session, "backend_logs", None),
+            backend=None if hosted else settings["backend"],
+            omp_base_url=None if hosted else settings["omp_base_url"],
+            omp_api_key=None if hosted else settings["omp_api_key"],
+            backend_logs=None if hosted else getattr(session, "backend_logs", None),
         )
         facts = {}
-        if not hosted_mode:
+        if not hosted:
             facts = await loop.run_in_executor(None, collect)
         wire = settings.to_wire()
         if control_startup is not None:
             for name in control_keys:
                 wire[name] = dict(control_startup[name])
-        if hosted_mode:
+        if hosted:
             wire = {name: entry for name, entry in wire.items() if _hosted_visible(name)}
         if hidden_runtime_keys:
             wire = {name: entry for name, entry in wire.items() if name not in hidden_runtime_keys}
@@ -203,13 +203,12 @@ def register_settings_routes(
                     "keys": [
                         name
                         for name in section["keys"]
-                        if (not hosted_mode or _hosted_visible(name))
-                        and name not in hidden_runtime_keys
+                        if (not hosted or _hosted_visible(name)) and name not in hidden_runtime_keys
                     ],
                 }
                 for section in settings_module.sections()
                 if any(
-                    (not hosted_mode or _hosted_visible(name)) and name not in hidden_runtime_keys
+                    (not hosted or _hosted_visible(name)) and name not in hidden_runtime_keys
                     for name in section["keys"]
                 )
             ],
@@ -218,8 +217,8 @@ def register_settings_routes(
                 "version": installed.version,
                 "state_dirname": installed.state_dirname,
             },
-            "diagnostics": {} if hosted_mode else facts,
-            "provider_login": bool(provider_login) and not hosted_mode,
+            "diagnostics": {} if hosted else facts,
+            "provider_login": bool(provider_login) and not hosted,
         }
         if controls:
             runtime_info = getattr(app, "agent_runtime_info", {})
@@ -293,13 +292,13 @@ def register_settings_routes(
 
     @app.get("/settings")
     async def get_settings(req):
-        if auth.authenticate(req, "project.read" if hosted_mode else None) is None:
+        if auth.authenticate(req, "project.read" if hosted else None) is None:
             return refusal()
         return await _payload(), 200
 
     @app.put("/settings")
     async def put_settings(req):
-        if auth.authenticate(req, "project.write" if hosted_mode else None) is None:
+        if auth.authenticate(req, "project.write" if hosted else None) is None:
             return refusal()
 
         data, error = await read_json_body(req)
@@ -327,7 +326,7 @@ def register_settings_routes(
                     "error": "backend, model and effort are configured by the operator, "
                     "not in the browser: %s" % ", ".join(restricted),
                 }, 400
-        if hosted_mode:
+        if hosted:
             refused = sorted(
                 name
                 for name in changes
@@ -365,7 +364,7 @@ def register_settings_routes(
                             state_dir,
                             changes,
                             flags=settings.flags,
-                            layer="project" if hosted_mode else None,
+                            layer="project" if hosted else None,
                             layer_overrides=dict.fromkeys(control_keys, settings_module.USER),
                         ),
                     )

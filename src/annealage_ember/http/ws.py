@@ -97,6 +97,63 @@ _REFUSED_BODY = "forbidden"
 _REFUSED_STATUS = 403
 
 
+class _GrantSocket:
+    """Enforce hosted expiry and, for files views, filter all outbound frames."""
+
+    def __init__(self, ws, auth, human, files_view):
+        self._ws = ws
+        self._auth = auth
+        self._human = human
+        self._files_view = files_view
+
+    @property
+    def closed(self):
+        return self._ws.closed
+
+    @closed.setter
+    def closed(self, value):
+        self._ws.closed = value
+
+    def __getattr__(self, name):
+        return getattr(self._ws, name)
+
+    async def send(self, data, *args):
+        if args:
+            if args == (self._ws.CLOSE,):
+                await self._ws.send(data, *args)
+            return
+        if self._auth.expired(self._human):
+            return
+        if not self._files_view:
+            await self._ws.send(data)
+            return
+        try:
+            frame = json.loads(data)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(frame, dict):
+            return
+        kind = frame.get("type")
+        if kind == "hello":
+            session = frame.get("session")
+            if not isinstance(session, dict) or "id" not in session:
+                return
+            data = json.dumps(
+                {"type": "hello", "v": frame.get("v"), "session": {"id": session["id"]}}
+            )
+        elif kind == "event":
+            event = frame.get("event")
+            if not isinstance(event, dict) or event.get("kind") not in {
+                "build_changed",
+                "board_changed",
+                "review_changed",
+            }:
+                return
+        elif kind != "ping":
+            return
+        await self._ws.send(data)
+
+
 def refusal():
     """The one response every failed authentication check returns."""
     return Response(_REFUSED_BODY, _REFUSED_STATUS)
@@ -179,14 +236,33 @@ def register_ws(
         # Host is enforced for every route by app.py's before_request hook and
         # so has already passed by here. The upgrade is not a plain read, so a
         # tailnet login counts only with an Origin this server serves.
-        human = auth.authenticate(req, "project.read")
+        human = auth.authenticate(req, "project.read", websocket=True)
         if human is None:
             return refusal()
 
         ws = await websocket_upgrade(req)
         ws.max_message_length = MAX_WS_MESSAGE
+        files_view = (
+            auth.auth == "hosted" and getattr(human.hosted_claims, "view", "full") == "files"
+        )
+        if auth.auth == "hosted":
+            ws = _GrantSocket(ws, auth, human, files_view)
         conn = None
         connections = observability.websocket_connections()
+
+        def check_expiry():
+            if auth.auth == "hosted" and auth.expired(human):
+                raise asyncio.TimeoutError
+
+        async def before_expiry(awaitable):
+            claims = human.hosted_claims if auth.auth == "hosted" else None
+            timeout = (
+                max(0, claims.exp - time.time())
+                if claims is not None
+                else (0 if auth.auth == "hosted" else None)
+            )
+            return await asyncio.wait_for(awaitable, timeout=timeout)
+
         connections.inc()
         try:
             # After the upgrade, so the page's plain-HTTP refusal probe
@@ -234,24 +310,36 @@ def register_ws(
             feed = getattr(registry, "hosted_feed", None)
             if feed is not None:
                 greeting["hosted_feed"] = True
-            await ws.send(json.dumps(greeting))
+            await before_expiry(ws.send(json.dumps(greeting)))
+            check_expiry()
             # The hello's token is checked only when the token opened the
             # socket: a page signed in by its tailnet login may hold none.
             feed_locked = False
             try:
-                hello = await _greet(
-                    ws,
-                    event_log,
-                    token if human.login is None else None,
-                    session_info["id"],
-                    hello_seq=greeting["seq"],
-                    hosted_feed=feed,
+                hello = await before_expiry(
+                    _greet(
+                        ws,
+                        event_log,
+                        token if human.login is None else None,
+                        session_info["id"],
+                        hello_seq=greeting["seq"],
+                        hosted_feed=feed,
+                        check_expiry=check_expiry,
+                    )
                 )
                 feed_locked = feed is not None and hello is not None
                 if hello is None:
                     return Response.already_handled
                 viewer = hello.get("viewer") or {}
-                conn = await registry.add(ws, tab_id=viewer.get("tab_id"), human=human)
+                check_expiry()
+                if files_view:
+                    conn = await before_expiry(
+                        registry.add(ws, tab_id=viewer.get("tab_id"), human=human, eligible=False)
+                    )
+                else:
+                    conn = await before_expiry(
+                        registry.add(ws, tab_id=viewer.get("tab_id"), human=human)
+                    )
             finally:
                 if feed_locked:
                     feed.lock.release()
@@ -260,7 +348,7 @@ def register_ws(
                 conn,
                 registry,
                 event_log,
-                None if auth.hosted_mode else token,
+                None if auth.auth == "hosted" else token,
                 holder,
                 auth,
                 human,
@@ -269,6 +357,8 @@ def register_ws(
                 browser_runtime_controls,
                 history_session_id=session_info["id"],
             )
+        except asyncio.TimeoutError:
+            await protocol.close_with_code(ws, HOSTED_AUTH_EXPIRED, "hosted delegation expired")
         except (WebSocketError, ConnectionError, asyncio.IncompleteReadError):
             # The peer closed, vanished (a reset or broken pipe as this
             # sends or reads, or the stream ending mid-frame: a tab killed,
@@ -357,7 +447,15 @@ def _origin_is_allowed(req, allowed_origins):
     return origin in allowed_origins
 
 
-async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_feed=None):
+async def _greet(
+    ws,
+    event_log,
+    token,
+    session_id=None,
+    hello_seq=None,
+    hosted_feed=None,
+    check_expiry=lambda: None,
+):
     """Read the client's ``hello`` and answer it, before any writer exists.
 
     Returns the hello frame, or ``None`` if the connection was closed here, in
@@ -386,6 +484,7 @@ async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_f
     """
     while True:
         raw = await ws.receive()
+        check_expiry()
         frame = await _parse(ws, raw)
         if frame is None:
             continue
@@ -413,12 +512,18 @@ async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_f
         frame_hello = frame
         if hosted_feed is not None:
             await hosted_feed.lock.acquire()
+            try:
+                check_expiry()
+            except asyncio.TimeoutError:
+                hosted_feed.lock.release()
+                raise
             position = position if type(position) is int and position >= 0 else 0
             cursor = 0
             frames = []
             try:
                 while True:
                     page = await hosted_feed.replay(cursor)
+                    check_expiry()
                     for record in page["events"]:
                         payload = record["payload"]
                         if record["kind"] == "ember.interrupted":
@@ -453,9 +558,10 @@ async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_f
                         frames.append((seq, protocol.build_event(seq, wire)))
                 frames.sort(key=lambda item: item[0])
                 for _, frame in frames:
+                    check_expiry()
                     await ws.send(json.dumps(frame))
                 return frame_hello
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, asyncio.TimeoutError):
                 hosted_feed.lock.release()
                 raise
             except Exception:
@@ -481,10 +587,13 @@ async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_f
             position = fallback.through
             try:
                 page = await event_log.history_async(limit=recent, compaction_after=hello_seq)
+                check_expiry()
             except ValueError as exc:
+                check_expiry()
                 await ws.send(
                     json.dumps(protocol.build_history_page(session_id, fallback, initial=True))
                 )
+                check_expiry()
                 await ws.send(
                     json.dumps(
                         protocol.build_history_error(
@@ -500,12 +609,15 @@ async def _greet(ws, event_log, token, session_id=None, hello_seq=None, hosted_f
         told = False
         while True:
             replay = await event_log.replay_async(position)
+            check_expiry()
             position = replay.through
             if not replay.events and not replay.truncated:
                 return frame
             for seq, event_wire in replay.events:
+                check_expiry()
                 await ws.send(json.dumps(protocol.build_event(seq, event_wire)))
             if replay.truncated and not told:
+                check_expiry()
                 told = True
                 await ws.send(
                     json.dumps(
@@ -584,13 +696,16 @@ async def _serve_connection(
     session resumed while this connection was open is the one it reaches.
     """
     dispatches = set()
+
+    def remaining():
+        if auth is None or auth.auth != "hosted":
+            return None
+        claims = human.hosted_claims if human is not None else None
+        return max(0, claims.exp - time.time()) if claims is not None else 0
+
     while True:
         try:
-            timeout = None
-            if auth is not None and auth.hosted_mode and human is not None:
-                claims = human.hosted_claims
-                timeout = max(0, claims.exp - time.time()) if claims is not None else 0
-            raw = await asyncio.wait_for(ws.receive(), timeout=timeout)
+            raw = await asyncio.wait_for(ws.receive(), timeout=remaining())
         except asyncio.TimeoutError:
             await protocol.close_with_code(ws, HOSTED_AUTH_EXPIRED, "hosted delegation expired")
             return
@@ -600,7 +715,13 @@ async def _serve_connection(
         if frame is _CLOSED:
             return
         kind = frame["type"]
-        hosted = auth is not None and auth.hosted_mode
+        if (
+            auth is not None
+            and auth.auth == "hosted"
+            and getattr(human.hosted_claims, "view", "full") == "files"
+        ):
+            continue
+        hosted = auth is not None and auth.auth == "hosted"
         if hosted:
             operation = _HOSTED_FRAME_OPS.get(kind)
             if operation is None and protocol.is_product_frame(kind):
@@ -625,26 +746,51 @@ async def _serve_connection(
             )
             continue
         bus = getattr(holder, "bus", None)
-        if hosted and bus is not None and kind == "interrupt":
-            await turn_inbox.stop_for(bus, _INTERRUPTED)
-            hosted_authority.interrupt(bus, holder.session)
+        job = getattr(bus, "runtime", "resident") == "job"
+        if not job and bus is not None and kind == "interrupt":
+            bus.resident_cancel_generation = getattr(bus, "resident_cancel_generation", 0) + 1
+        if job and bus is not None and kind == "interrupt":
+            stop = hosted_authority.interrupt(bus, holder.session)
+            barrier = turn_inbox.chain_stop(bus, stop, turn_inbox.stop_for(bus, _INTERRUPTED))
+            barrier.add_done_callback(_report_dispatch_failure)
             continue
-        tracked = hosted and bus is not None
+        tracked = job and bus is not None
         if tracked and not hosted_authority.enter_frame(bus):
             await ws.send(json.dumps(protocol.build_refused("worker checkpoint is in progress")))
             continue
         scope_bus = bus
         if tracked and kind == "turn":
             hosted_authority.FENCE.set((scope_bus, scope_bus.hosted_cancel_generation))
-        local_activity = not hosted and kind in _AGENT_FRAMES
+        local_activity = not job and kind in _AGENT_FRAMES
+        generation = getattr(bus, "resident_cancel_generation", 0)
+
+        def turn_is_current(
+            check_expiry=True, bus=bus, generation=generation, hosted=hosted, job=job
+        ):
+            return (not check_expiry or not hosted or not auth.expired(human)) and (
+                job or bus is None or getattr(bus, "resident_cancel_generation", 0) == generation
+            )
+
         if local_activity:
             holder.enter_activity_frame()
-        try:
+
+        async def execute(frame=frame, kind=kind, turn_is_current=turn_is_current, bus=bus):
+            if kind == "turn" and bus is not None:
+                try:
+                    await turn_inbox.wait_for_stop(bus)
+                except Exception:
+                    await _refuse(ws, frame.get("client_id"), "the previous stop did not complete")
+                    return
             if kind in _AGENT_FRAMES:
                 await holder.ensure(retry=True)
+            if kind == "turn" and not turn_is_current():
+                await _refuse(ws, frame.get("client_id"), _INTERRUPTED)
+                return
             session = holder.session
-            bus = holder.bus if (session is not None or getattr(holder, "closed", False)) else None
-            dispatching = _dispatch(
+            current_bus = (
+                holder.bus if (session is not None or getattr(holder, "closed", False)) else None
+            )
+            await _dispatch(
                 ws,
                 conn,
                 registry,
@@ -652,26 +798,49 @@ async def _serve_connection(
                 token,
                 frame,
                 session,
-                bus,
+                current_bus,
                 records,
                 browser_runtime_controls,
                 history_session_id=history_session_id,
+                turn_guard=turn_is_current if kind == "turn" else None,
             )
-            if tracked and kind == "turn":
 
-                async def tracked_turn(dispatching=dispatching, bus=scope_bus):
+        async def bounded_dispatch(execute=execute):
+            try:
+                await asyncio.wait_for(execute(), timeout=remaining())
+                return True
+            except asyncio.TimeoutError:
+                await protocol.close_with_code(ws, HOSTED_AUTH_EXPIRED, "hosted delegation expired")
+                return False
+
+        try:
+            if (kind == "turn" and (tracked or hosted)) or (kind == "interrupt" and not job):
+
+                async def background_turn(
+                    tracked=tracked,
+                    local_activity=local_activity,
+                    bus=scope_bus,
+                    execute=execute,
+                ):
                     try:
-                        await dispatching
+                        await execute()
                     finally:
-                        hosted_authority.leave_frame(bus)
+                        if local_activity:
+                            holder.leave_activity_frame()
+                        if tracked:
+                            hosted_authority.leave_frame(bus)
 
-                task = asyncio.ensure_future(tracked_turn())
-                tracked = False  # the task releases the count, even after disconnect
+                task = asyncio.ensure_future(background_turn())
+                if kind == "interrupt" and bus is not None:
+                    barrier = turn_inbox.chain_stop(bus, task)
+                    barrier.add_done_callback(_report_dispatch_failure)
+                tracked = False
+                local_activity = False
                 dispatches.add(task)
                 task.add_done_callback(dispatches.discard)
                 task.add_done_callback(_report_dispatch_failure)
-            else:
-                await dispatching
+            elif not await bounded_dispatch():
+                return
         finally:
             if local_activity:
                 holder.leave_activity_frame()
@@ -696,6 +865,7 @@ async def _dispatch(
     records=None,
     browser_runtime_controls=True,
     history_session_id=None,
+    turn_guard=None,
 ):
     """Route one validated inbound frame."""
     kind = frame["type"]
@@ -837,7 +1007,17 @@ async def _dispatch(
         # blocking this connection's read loop on the whole turn would stop it
         # reading the interrupt frame that ends it.
         if kind == "turn":
-            await _submit_turn(ws, conn, registry, event_log, frame, session, bus, records)
+            await _submit_turn(
+                ws,
+                conn,
+                registry,
+                event_log,
+                frame,
+                session,
+                bus,
+                records,
+                turn_guard=turn_guard,
+            )
             return
         try:
             if kind == "interrupt":
@@ -910,7 +1090,7 @@ async def submit_internal_turn(
     bus = holder.bus
     worker = getattr(bus, "hosted_worker", None)
     if (
-        not getattr(bus, "hosted_mode", False)
+        getattr(bus, "runtime", "resident") != "job"
         or worker is None
         or not isinstance(human, Human)
         or human.hosted_claims is not None
@@ -977,6 +1157,7 @@ async def _submit_turn(
     *,
     internal=False,
     automation_source=None,
+    turn_guard=None,
 ):
     # Resolved before the lock: a product's resolver may take seconds (Loom
     # reads the sketch and crops a render), and other tabs' turns queue on
@@ -997,6 +1178,9 @@ async def _submit_turn(
             await ws.send(json.dumps(protocol.build_refused(str(exc), frame.get("client_id"))))
             _note_turn(frame.get("client_id"), "refused:context")
             return None
+    if turn_guard is not None and not turn_guard():
+        await _refuse(ws, frame.get("client_id"), _INTERRUPTED)
+        return None
     if bus is None:
         return await _submit_turn_locked(
             ws,
@@ -1010,6 +1194,7 @@ async def _submit_turn(
             agent_blocks=agent_blocks,
             internal=internal,
             automation_source=automation_source,
+            turn_guard=turn_guard,
         )
     client_id = frame.get("client_id")
     inbox = turn_inbox.for_bus(bus)
@@ -1035,6 +1220,9 @@ async def _submit_turn(
                     await _refuse(ws, client_id, "the agent could not be started")
                     return None
         async with bus.turn_submission_lock:
+            if turn_guard is not None and not turn_guard(not from_held):
+                await _refuse(ws, client_id, _INTERRUPTED)
+                return None
             return await _submit_turn_locked(
                 ws,
                 conn,
@@ -1049,6 +1237,7 @@ async def _submit_turn(
                 agent_blocks=agent_blocks,
                 internal=internal,
                 automation_source=automation_source,
+                turn_guard=turn_guard,
             )
 
     result = await attempt(False)
@@ -1130,6 +1319,7 @@ async def _submit_turn_locked(
     agent_blocks=None,
     internal=False,
     automation_source=None,
+    turn_guard=None,
 ):
     """Hand one ``turn`` frame to the session, logging what the human sent.
 
@@ -1195,7 +1385,7 @@ async def _submit_turn_locked(
     steering = bool(
         hold_ok
         and bus is not None
-        and getattr(bus, "hosted_mode", False)
+        and getattr(bus, "runtime", "resident") == "job"
         and hosted_authority.is_steer(bus)
     )
     gate = {"starting_ok": True} if defer else {}
@@ -1213,7 +1403,7 @@ async def _submit_turn_locked(
         _note_turn(client_id, "refused:%s" % blocked_reason)
         await ws.send(json.dumps(protocol.build_refused(str(blocked_reason), client_id)))
         return None
-    if bus is not None and getattr(bus, "hosted_mode", False):
+    if bus is not None and getattr(bus, "runtime", "resident") == "job":
         if hosted_authority.fenced_out():
             # This frame waited for the lock while an interrupt cancelled it.
             _note_turn(client_id, "refused:fenced")
@@ -1294,6 +1484,21 @@ async def _submit_turn_locked(
             )
     else:
         blocks_to_send = sent_blocks
+    send_options = {}
+    if (
+        turn_guard is not None
+        and getattr(bus, "auth", "local") == "hosted"
+        and getattr(bus, "runtime", "resident") == "resident"
+        and getattr(session, "supports_send_check", False)
+    ):
+
+        def send_check():
+            return None if turn_guard(False) else _INTERRUPTED
+
+        async def on_send_refused(reason):
+            await _refuse(ws, client_id, reason)
+
+        send_options = {"send_check": send_check, "on_send_refused": on_send_refused}
     try:
         if defer:
             # The agent is still starting (a closed one an interaction just
@@ -1306,9 +1511,10 @@ async def _submit_turn_locked(
                 turn,
                 principal=hosted_principal,
                 generation=hosted_generation,
+                **send_options,
             )
         else:
-            await session.submit_turn(blocks_to_send, viewer=conn.tab_id)
+            await session.submit_turn(blocks_to_send, viewer=conn.tab_id, **send_options)
     except Exception as exc:
         # A session that fails must not take the socket with it: the viewer
         # half of this page keeps working whatever the agent does.

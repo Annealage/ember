@@ -103,7 +103,8 @@ async def test_schema_pause_and_hosted_reject_before_handler():
     bus.paused = True
     paused = await invoke({"query": "pause-private"})
     bus.paused = False
-    bus.hosted_mode = True
+    bus.runtime = "job"
+    bus.auth = "hosted"
     bus.hosted_tool_ops = {}
     hosted = await invoke({"query": "hosted-private"})
 

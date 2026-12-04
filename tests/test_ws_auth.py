@@ -789,7 +789,7 @@ async def test_hosted_ws_denies_undeclared_generic_frame_even_if_map_names_it():
     ws = _HostedFrameWs(frame)
     human = SimpleNamespace(hosted_claims=SimpleNamespace(exp=int(time.time()) + 30))
     auth = SimpleNamespace(
-        hosted_mode=True,
+        auth="hosted",
         expired=lambda _human: False,
         permits=lambda _human, operation: operation == "project.write",
     )
@@ -819,10 +819,173 @@ async def test_hosted_ws_closes_when_delegation_expires():
 
     ws = WaitingWs()
     human = SimpleNamespace(hosted_claims=SimpleNamespace(exp=int(time.time()) - 1))
-    auth = SimpleNamespace(hosted_mode=True)
+    auth = SimpleNamespace(auth="hosted")
 
     await ws_module._serve_connection(ws, None, None, None, None, None, auth, human, {})
 
     opcode, payload = ws.sent[0]
     assert opcode == WebSocket.CLOSE
     assert struct.unpack("!H", payload[:2])[0] == ws_module.HOSTED_AUTH_EXPIRED
+
+
+@pytest.mark.parametrize("runtime", ["resident", "job"])
+async def test_hosted_permission_frame_tracks_the_runtime_activity(runtime, monkeypatch):
+    frame = {
+        "v": protocol.PROTOCOL_VERSION,
+        "type": "permission",
+        "request_id": "request-1",
+        "decision": "allow",
+    }
+    ws = _HostedFrameWs(frame)
+    calls = []
+    bus = SimpleNamespace(runtime=runtime)
+
+    class Holder:
+        session = object()
+        closed = False
+
+        def __init__(self):
+            self.bus = bus
+
+        def enter_activity_frame(self):
+            calls.append("resident-enter")
+
+        def leave_activity_frame(self):
+            calls.append("resident-leave")
+
+        async def ensure(self, *, retry):
+            calls.append("ensure")
+
+    async def dispatch(*args, **kwargs):
+        calls.append("dispatch")
+
+    def enter_job(_bus):
+        calls.append("job-enter")
+        return True
+
+    monkeypatch.setattr(ws_module, "_dispatch", dispatch)
+    monkeypatch.setattr(ws_module.hosted_authority, "enter_frame", enter_job)
+    monkeypatch.setattr(
+        ws_module.hosted_authority, "leave_frame", lambda _bus: calls.append("job-leave")
+    )
+    auth = SimpleNamespace(
+        auth="hosted", permits=lambda human, operation: operation == "project.write"
+    )
+    human = SimpleNamespace(hosted_claims=SimpleNamespace(exp=time.time() + 60, view="full"))
+    with pytest.raises(ConnectionError, match="end test connection"):
+        await ws_module._serve_connection(ws, None, None, None, None, Holder(), auth, human)
+    prefix = "resident" if runtime == "resident" else "job"
+    assert calls == [prefix + "-enter", "ensure", "dispatch", prefix + "-leave"]
+
+
+@pytest.mark.parametrize("kind", ["history", "permission"])
+async def test_hosted_grant_expiry_ends_a_slow_frame_dispatch(kind, monkeypatch):
+    frame = (
+        {"v": protocol.PROTOCOL_VERSION, "type": "history", "session_id": "s", "before": None}
+        if kind == "history"
+        else {
+            "v": protocol.PROTOCOL_VERSION,
+            "type": "permission",
+            "request_id": "request-1",
+            "decision": "allow",
+        }
+    )
+    ws = _HostedFrameWs(frame)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class Holder:
+        session = object()
+        bus = SimpleNamespace(runtime="resident")
+
+        def enter_activity_frame(self):
+            pass
+
+        def leave_activity_frame(self):
+            pass
+
+        async def ensure(self, *, retry):
+            pass
+
+    async def dispatch(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(ws_module, "_dispatch", dispatch)
+    auth = SimpleNamespace(auth="hosted", permits=lambda human, operation: True)
+    human = SimpleNamespace(hosted_claims=SimpleNamespace(exp=time.time() + 0.1, view="full"))
+    task = asyncio.create_task(
+        ws_module._serve_connection(ws, None, None, None, None, Holder(), auth, human)
+    )
+    await asyncio.wait_for(started.wait(), 1)
+    await asyncio.wait_for(task, 1)
+    assert cancelled.is_set()
+    assert ws.sent[-1][0] == WebSocket.CLOSE
+    assert struct.unpack("!H", ws.sent[-1][1][:2])[0] == ws_module.HOSTED_AUTH_EXPIRED
+
+
+async def test_hosted_resident_slow_turn_does_not_block_interrupt(monkeypatch):
+    class Frames(_HostedFrameWs):
+        def __init__(self):
+            super().__init__(
+                {
+                    "v": protocol.PROTOCOL_VERSION,
+                    "type": "turn",
+                    "blocks": [{"type": "text", "text": "slow"}],
+                    "client_id": "one",
+                }
+            )
+            self.frames.append(json.dumps({"v": protocol.PROTOCOL_VERSION, "type": "interrupt"}))
+
+        async def receive(self):
+            if self.frames:
+                if len(self.frames) == 1:
+                    await entered.wait()
+                return self.frames.pop(0)
+            await asyncio.Future()
+            return None
+
+    entered = asyncio.Event()
+    interrupted = asyncio.Event()
+    release = asyncio.Event()
+
+    class Holder:
+        session = object()
+        bus = SimpleNamespace(runtime="resident")
+
+        def enter_activity_frame(self):
+            pass
+
+        def leave_activity_frame(self):
+            pass
+
+        async def ensure(self, *, retry):
+            pass
+
+    async def dispatch(*args, **kwargs):
+        kind = args[5]["type"]
+        if kind == "turn":
+            entered.set()
+            await release.wait()
+        elif kind == "interrupt":
+            interrupted.set()
+
+    monkeypatch.setattr(ws_module, "_dispatch", dispatch)
+    auth = SimpleNamespace(
+        auth="hosted", permits=lambda human, operation: True, expired=lambda human: False
+    )
+    human = SimpleNamespace(hosted_claims=SimpleNamespace(exp=time.time() + 60, view="full"))
+    task = asyncio.create_task(
+        ws_module._serve_connection(Frames(), None, None, None, None, Holder(), auth, human)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(interrupted.wait(), 1)
+    finally:
+        release.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

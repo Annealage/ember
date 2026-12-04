@@ -29,6 +29,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -38,6 +39,7 @@ from toy_product import NOTES_FILE, build_toy_tools
 
 from annealage_ember import app as agent_app
 from annealage_ember.http.routes_mcp import register_mcp_routes
+from annealage_ember.identity import BrowserAuth
 from annealage_ember.session.codex_mcp_stdio_bridge import authority_url, build_server
 from annealage_ember.session.fake import FakeSession
 from annealage_ember.session.permissions import Decision, PermissionBroker
@@ -46,6 +48,26 @@ pytestmark = pytest.mark.asyncio
 
 TOKEN = "mcp-bridge-test-token"
 BROWSER_TOKEN = "mcp-bridge-browser-token"
+
+
+class _McpVerifier:
+    def __init__(self, ops=("project.read",)):
+        self.ops = ops
+        self.calls = []
+
+    def verify(self, token, operation):
+        self.calls.append((token, operation))
+        if token != "request-grant":
+            raise ValueError("wrong audience")
+        return SimpleNamespace(
+            sub="user",
+            wsp="workspace",
+            prj="project",
+            ops=self.ops,
+            exp=time.time() + 60,
+            job="job",
+            rev="rev",
+        )
 
 
 class FakeBus:
@@ -91,7 +113,14 @@ def _notes(project):
 
 
 def _mcp_app(
-    toy_tools, *, broker, token=TOKEN, allowed_origins=(), hosted_mode=False, hosted_bus=None
+    toy_tools,
+    *,
+    broker,
+    token=TOKEN,
+    allowed_origins=(),
+    auth=None,
+    runtime="resident",
+    hosted_bus=None,
 ):
     async def current_broker():
         return broker
@@ -103,7 +132,8 @@ def _mcp_app(
         current_broker=current_broker,
         agent_token=token,
         allowed_origins=allowed_origins,
-        hosted_mode=hosted_mode,
+        auth=auth or BrowserAuth(None),
+        runtime=runtime,
         hosted_bus=hosted_bus,
         hosted_tool_ops=getattr(hosted_bus, "hosted_tool_ops", {}),
     )
@@ -663,7 +693,8 @@ async def test_what_the_model_reads_with_no_viewer_attached_never_carries_the_br
 
 async def test_hosted_mcp_requires_turn_secret_and_declared_tool_operation(project):
     bus = FakeBus()
-    bus.hosted_mode = True
+    bus.auth = "hosted"
+    bus.runtime = "job"
     bus.hosted_tool_ops = {"mcp__toy__list_notes": "project.read"}
     bus.hosted_turn_ops = ("project.read",)
     bus.hosted_turn_exp = time.time() + 30
@@ -672,7 +703,13 @@ async def test_hosted_mcp_requires_turn_secret_and_declared_tool_operation(proje
     bus.hosted_turn_generation = 1
     bus.hosted_fenced = False
     tools = build_toy_tools(bus, project, "sess-hosted")
-    app = _mcp_app(tools, broker=None, hosted_mode=True, hosted_bus=bus)
+    app = _mcp_app(
+        tools,
+        broker=None,
+        runtime="job",
+        hosted_bus=bus,
+        auth=BrowserAuth(None, auth="hosted", hosted_verifier=_McpVerifier()),
+    )
 
     denied = await make_test_client(app).post(
         "/mcp",
@@ -706,3 +743,57 @@ async def test_hosted_mcp_requires_turn_secret_and_declared_tool_operation(proje
         body=json.dumps({"method": "tools/list"}),
     )
     assert fenced.status_code == 403
+
+
+async def test_hosted_resident_mcp_accepts_request_grants_and_agent_token(project):
+    bus = FakeBus()
+    bus.auth, bus.runtime = "hosted", "resident"
+    bus.hosted_tool_ops = {
+        "mcp__toy__list_notes": "project.read",
+        "mcp__toy__add_note": "project.write",
+    }
+    verifier = _McpVerifier()
+    tools = build_toy_tools(bus, project, "sess-resident")
+    app = _mcp_app(
+        tools,
+        broker=None,
+        hosted_bus=bus,
+        auth=BrowserAuth(None, auth="hosted", hosted_verifier=verifier),
+    )
+    client = make_test_client(app)
+
+    async def rpc(method, params=None, token="request-grant"):
+        return await client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            body=json.dumps({"jsonrpc": "2.0", "id": 7, "method": method, "params": params or {}}),
+        )
+
+    initialized = await rpc(
+        "initialize",
+        {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    )
+    assert initialized.status_code == 200
+    assert initialized.json["id"] == 7
+    assert initialized.json["result"]["protocolVersion"] == "2025-03-26"
+    listed = await rpc("tools/list")
+    assert listed.status_code == 200
+    assert {tool["name"] for tool in listed.json["result"]["tools"]} == {"list_notes", "add_note"}
+    called = await rpc("tools/call", {"name": "list_notes", "arguments": {}})
+    assert called.status_code == 200
+    assert not called.json["result"].get("isError", False)
+    denied = await rpc("tools/call", {"name": "add_note", "arguments": {"text": "no"}})
+    assert denied.status_code == 403
+    assert (await rpc("tools/call", {"name": "get_view"})).status_code == 403
+    assert (await rpc("tools/list", token="other-grant")).status_code == 403
+    assert _notes(project) == ["first"]
+    assert ("request-grant", "project.read") in verifier.calls
+    assert ("request-grant", "project.write") in verifier.calls
+
+    internal = await _post(client, {"method": "tools/call", "params": {"name": "list_notes"}})
+    assert internal.status_code == 200
+    assert not internal.json["result"]["isError"]

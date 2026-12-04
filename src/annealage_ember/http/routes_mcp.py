@@ -10,31 +10,16 @@ as a subprocess per thread (``session/codex.py``'s ``config_overrides``) and
 which speaks real MCP over stdio to Codex on one side and this route on the
 other.
 
-Because this endpoint's only legitimate caller is that proxy - a process
-the product's own run launches and that never leaves this machine - it
-speaks a small, internal JSON contract of this package's own rather than the official MCP SDK's full
-Streamable HTTP transport (session ids, SSE, resumability): that machinery
-exists for a general-purpose MCP client reachable from anywhere, which this
-is not. The protocol conformance that actually matters - the wire format
-Codex's own real MCP client sees - is owned entirely by the proxy's stdio
-side, built on the official ``mcp`` SDK's own ``Server``/``stdio_server``.
-This route's request and response bodies are still built from
-``mcp.types.Tool``/``CallToolResult`` (via ``model_dump(by_alias=True)``),
-so the JSON shape matches the real MCP wire format field-for-field
-(``inputSchema``, not ``input_schema``) and the proxy can parse it back with
-the same types on its own side - the two ends cannot drift apart
-independently, even though the transport between them is not itself
-Streamable HTTP.
+The internal agent bridge speaks a private JSON contract. Hosted resident
+callers authenticated by the front use stateless JSON-RPC over HTTP instead.
+Tool and result shapes are built from the official MCP SDK types.
 
-Request body: ``{"method": "tools/list"}`` or ``{"method": "tools/call",
-"params": {"name": ..., "arguments": {...}}}``. Response body on success:
-``{"result": {...}}``, the ``ListToolsResult``/``CallToolResult`` shape for
-the method called. A malformed request is a plain ``{"ok": false, "error":
-...}`` 400, matching every other JSON route in this package
-(``read_json_body``).
+The private bridge uses ``{"method": "tools/list"}`` or
+``{"method": "tools/call", "params": {...}}`` and returns ``{"result": ...}``.
+Hosted resident front requests use JSON-RPC 2.0 and are authorised against the
+declared operation of each called tool.
 
-Token- and Origin-gated like ``/ws``/``/settings`` (``ws.py``'s
-``_token_is_allowed``/``_origin_is_allowed``, reused rather than reinvented),
+The agent bridge is token- and Origin-gated like ``/ws``/``/settings``
 but against a different token: the run's *agent* token, never the browser
 token. A tool-execution surface reachable from wherever the app-server
 subprocess runs must never be unauthenticated, even bound to loopback only,
@@ -175,7 +160,8 @@ def register_mcp_routes(
     current_broker,
     agent_token,
     allowed_origins=(),
-    hosted_mode=False,
+    auth=None,
+    runtime="resident",
     hosted_bus=None,
     hosted_tool_ops=None,
 ):
@@ -195,15 +181,9 @@ def register_mcp_routes(
     (``app.retry_remotes``) has a bridge of its own in the next session an
     app resumes with, which must find its route.
 
-    ``agent_token`` is the run's agent token, and the only credential these
-    routes accept. It is deliberately not the browser token: this route's
-    caller is a subprocess the agent's own backend launches, whose command
-    line and environment the agent's shell may be able to read, and the
-    browser token is what authorises a permission decision over ``/ws``.
-    Holding the agent token lets a caller do what the agent can already do
-    through its own tools, with every write-grade call still reaching the
-    human; it opens no browser route (``create_app`` refuses a run whose two
-    tokens are equal).
+    ``agent_token`` is the run's agent token, distinct from the browser token.
+    Hosted resident callers may also use a front token scoped to the requested
+    operation; a job accepts only its active turn secret.
 
     ``current_broker`` is an async function returning the broker a
     ``tools/call`` is gated by, awaited once per call: ``create_app``'s
@@ -213,10 +193,9 @@ def register_mcp_routes(
     has gone. ``create_app`` registers these routes only once a real
     session exists; a viewer-only app has no ``/mcp`` at all.
     """
-    if hosted_mode:
-        if hosted_bus is None:
-            raise ValueError("hosted MCP routes require the hosted turn bus")
-        hosted_bus.hosted_tool_ops = dict(hosted_tool_ops or {})
+    if runtime == "job" and hosted_bus is None:
+        raise ValueError("job MCP routes require the turn bus")
+    declared_ops = dict(hosted_tool_ops or {})
     tool_table = tools.tool_table()
     # Rebuilt only when the reached remotes change (``ToolServer.reconnect``
     # replaces the tuple).
@@ -229,7 +208,9 @@ def register_mcp_routes(
         return remote_cache["tables"].get(name)
 
     async def serve(req, table, server_name):
-        if hosted_mode:
+        job = runtime == "job"
+        external = False
+        if job:
             expected = getattr(hosted_bus, "hosted_turn_secret", None)
             if (
                 expected is None
@@ -242,11 +223,19 @@ def register_mcp_routes(
                 return refusal()
             generation = hosted_bus.hosted_turn_generation
         elif not _token_is_allowed(req, agent_token):
-            return refusal()
+            if auth is None or auth.auth != "hosted":
+                return refusal()
+            external = True
         if not _origin_is_allowed(req, allowed_origins):
             return refusal()
         if table is None:
             return {"ok": False, "error": "no such MCP server"}, 404
+        if auth is not None and auth.auth == "hosted":
+            table = {
+                name: spec
+                for name, spec in table.items()
+                if namespaced(server_name, name) in declared_ops
+            }
 
         data, error = await read_json_body(req)
         if error is not None:
@@ -262,6 +251,66 @@ def register_mcp_routes(
         if not isinstance(params, dict):
             return {"ok": False, "error": '"params" must be an object'}, 400
 
+        if external:
+            operation = "project.read"
+            if method == "tools/call":
+                name = params.get("name")
+                operation = (
+                    declared_ops.get(namespaced(server_name, name))
+                    if isinstance(name, str)
+                    else None
+                )
+            if operation is None or auth.authenticate(req, operation) is None:
+                return refusal()
+            if data.get("jsonrpc") != "2.0":
+                return {"ok": False, "error": "invalid JSON-RPC request"}, 400
+            request_id = data.get("id")
+            if method == "notifications/initialized":
+                return "", 202
+            if "id" not in data:
+                return {"ok": False, "error": "missing JSON-RPC id"}, 400
+
+            def rpc(result):
+                return {"jsonrpc": "2.0", "id": request_id, "result": result}, 200
+
+            if method == "initialize":
+                version = params.get("protocolVersion")
+                if not isinstance(version, str):
+                    return {"ok": False, "error": "missing protocol version"}, 400
+                return rpc(
+                    {
+                        "protocolVersion": version,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": server_name, "version": "1.0"},
+                    }
+                )
+            if method == "ping":
+                return rpc({})
+            if method == "resources/list":
+                return rpc({"resources": []})
+            if method == "prompts/list":
+                return rpc({"prompts": []})
+            if method == "tools/list":
+                visible = {
+                    name: spec
+                    for name, spec in table.items()
+                    if namespaced(server_name, name) in declared_ops
+                }
+                return rpc(_tool_list_result(visible))
+            if method == "tools/call":
+                arguments = params.get("arguments", {})
+                if not isinstance(arguments, dict) or name not in table:
+                    return {"ok": False, "error": "invalid tool call"}, 400
+                result = await _call_tool_result(
+                    table, await current_broker(), name, arguments, server_name=server_name
+                )
+                return rpc(result.model_dump(mode="json", by_alias=True, exclude_none=True))
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "Method not found"},
+            }, 200
+
         if method == "tools/list":
             return {"result": _tool_list_result(table)}, 200
 
@@ -273,7 +322,7 @@ def register_mcp_routes(
                     "ok": False,
                     "error": '"params" must be {"name": str, "arguments"?: object}',
                 }, 400
-            token = hosted_authority.BRIDGE_GENERATION.set(generation) if hosted_mode else None
+            token = hosted_authority.BRIDGE_GENERATION.set(generation) if job else None
             try:
                 call_result = await _call_tool_result(
                     table, await current_broker(), name, arguments, server_name=server_name

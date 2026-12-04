@@ -33,10 +33,12 @@ import asyncio
 import contextlib
 import json
 import struct
+from types import SimpleNamespace
 
 import pytest
 from microdot.websocket import WebSocket
 
+from annealage_ember.http import ws as ws_module
 from annealage_ember.identity import Human
 from annealage_ember.protocol import CLOSE_OVERFLOW, build_call, build_event, build_ping
 from annealage_ember.session.base import PermissionRequest, TextDelta, ToolUse, TurnEnd
@@ -152,6 +154,45 @@ _TURN_END = build_event(1, TurnEnd(turn=1, stop_reason="end_turn", cost_usd=0.01
 
 def _delta(turn, text):
     return build_event(1, TextDelta(turn=turn, text=text).to_wire())
+
+
+async def test_files_only_connections_do_not_count_as_permission_presence():
+    presence = []
+    registry = ViewerRegistry(on_presence=presence.append)
+    passive = await registry.add(_FakeWebSocket(), tab_id="files", eligible=False)
+    assert presence[-1] == 0
+    with pytest.raises(NoViewerConnected):
+        await registry.call("toy.get_view", {}, timeout=1, url="http://x")
+    full = await registry.add(_FakeWebSocket(), tab_id="full")
+    assert presence[-1] == 1
+    await registry.remove(full)
+    assert presence[-1] == 0
+    await registry.remove(passive)
+    assert presence[-1] == 0
+
+
+async def test_expired_hosted_grant_receives_no_registry_broadcasts():
+    expired = False
+    checked = asyncio.Event()
+
+    def is_expired(_human):
+        if expired:
+            checked.set()
+        return expired
+
+    raw = _FakeWebSocket()
+    socket = ws_module._GrantSocket(raw, SimpleNamespace(expired=is_expired), None, False)
+    registry = ViewerRegistry()
+    conn = await registry.add(socket)
+    try:
+        await _wait_for_sent_count(raw, 1)
+        raw.sent.clear()
+        expired = True
+        await registry.broadcast(build_event(42, {"kind": "review_changed", "marker": "private"}))
+        await asyncio.wait_for(checked.wait(), 1)
+        assert raw.sent == []
+    finally:
+        await registry.remove(conn)
 
 
 # ---------------------------------------------------------------------------

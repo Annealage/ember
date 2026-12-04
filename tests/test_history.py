@@ -243,6 +243,77 @@ def hello(**fields):
 
 
 @pytest.mark.asyncio
+async def test_expiry_during_hosted_replay_sends_no_history_and_releases_feed_lock():
+    expired = False
+
+    class Feed:
+        def __init__(self):
+            self.lock = asyncio.Lock()
+
+        async def replay(self, cursor):
+            nonlocal expired
+            await asyncio.sleep(0)
+            expired = True
+            return {
+                "cursor": cursor,
+                "events": [
+                    {
+                        "kind": "ember.event",
+                        "payload": {
+                            "native_sequence": 1,
+                            "event": {"event": {"kind": "user_turn", "text": "private"}},
+                            "provisional": False,
+                        },
+                    }
+                ],
+            }
+
+    def check_expiry():
+        if expired:
+            raise asyncio.TimeoutError
+
+    feed = Feed()
+    sock = Socket(hello())
+    with pytest.raises(asyncio.TimeoutError):
+        await ws_module._greet(
+            sock, EventLog(), "tok", "s", hosted_feed=feed, check_expiry=check_expiry
+        )
+    assert sock.sent == []
+    assert not feed.lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_files_view_socket_filters_live_events_and_redacts_greeting():
+    sock = Socket()
+    filtered = ws_module._GrantSocket(
+        sock, SimpleNamespace(expired=lambda human: False), None, files_view=True
+    )
+    frames = [
+        {
+            "type": "hello",
+            "v": protocol.PROTOCOL_VERSION,
+            "session": {"id": "s", "model": "private-model"},
+            "usage": "private-cost",
+        },
+        {"type": "event", "event": {"kind": "user_turn", "text": "private"}},
+        {"type": "event", "event": {"kind": "build_changed", "revision": "visible"}},
+        {"type": "event", "event": {"kind": "board_changed"}},
+        {"type": "event", "event": {"kind": "review_changed"}},
+        {"type": "history_page", "events": [{"event": {"kind": "user_turn"}}]},
+        {"type": "ping"},
+    ]
+    for frame in frames:
+        await filtered.send(json.dumps(frame))
+    assert sock.sent == [
+        {"type": "hello", "v": protocol.PROTOCOL_VERSION, "session": {"id": "s"}},
+        frames[2],
+        frames[3],
+        frames[4],
+        frames[6],
+    ]
+
+
+@pytest.mark.asyncio
 async def test_first_greeting_is_bounded_and_catches_events_emitted_during_send():
     log = EventLog()
     for number in range(1, 26):
@@ -368,7 +439,7 @@ async def test_history_requires_only_hosted_project_read():
     sock = OneFrame(frame)
     operations = []
     auth = SimpleNamespace(
-        hosted_mode=True,
+        auth="hosted",
         permits=lambda human, operation: (
             operations.append(operation) or operation == "project.read"
         ),

@@ -1021,7 +1021,8 @@ async def test_host_tool_table_only_is_an_allow_list_over_a_remotes_tools(fake, 
 async def test_hosted_mode_drops_remote_tools_the_declaration_has_no_operation_for(
     fake, bus, tmp_path
 ):
-    bus.hosted_mode = True
+    bus.runtime = "job"
+    bus.auth = "hosted"
     bus.hosted_tool_ops = {
         "mcp__toy__list_notes": "project.read",
         "mcp__fake__lookup": "project.read",
@@ -1162,7 +1163,8 @@ def _importable(module):
 
 @pytest.mark.asyncio
 async def test_hosted_remote_calls_use_declared_operation_not_tool_grade(fake, bus, tmp_path):
-    bus.hosted_mode = True
+    bus.runtime = "job"
+    bus.auth = "hosted"
     bus.hosted_tool_ops = {
         "mcp__fake__lookup": "project.read",
         "mcp__fake__store": "project.write",
@@ -1398,7 +1400,7 @@ def test_a_hosted_session_holds_its_permission_cards_until_answered(
     shared approval defaults."""
     pytest.importorskip("omp_rpc")  # the omp backend; absent on Python 3.10
     tools = _tools(bus, tmp_path, _fake(fake))
-    broker = _session("omp", tools, tmp_path, hosted_mode=hosted)._broker
+    broker = _session("omp", tools, tmp_path, auth="hosted" if hosted else "local")._broker
     assert broker._hold is held
     assert (broker.timeout >= 7 * 24 * 3600) is held
 

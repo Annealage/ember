@@ -27,6 +27,10 @@ MIT-licensed client that already handles v2 chunk reassembly, message
 pagination and host-tool/host-URI dispatch exists and is safe to embed; the
 protocol doc (`omp://rpc.md`) remains the wire contract of record, not a
 fallback this module has to also speak by hand.
+The host may attach a send check to a resident input. The check travels with
+the input through the queue and runs after prompt preparation and at the RPC
+write gate. A refusal ends the input and notifies its originating caller.
+
 
 **Concurrency model -- resolved by reading `omp_rpc/client.py` directly, not
 assumed.** ``RpcClient`` is not asyncio-native. It is a synchronous,
@@ -525,6 +529,8 @@ class OmpSession:
     #: A message during a turn is held locally until its terminal boundary.
     steers = False
 
+    supports_send_check = True
+
     def __init__(
         self,
         on_event,
@@ -884,7 +890,9 @@ class OmpSession:
                 self._automation_completion = None
                 self._automation_attempt_id = None
 
-    async def submit_turn(self, blocks: list, viewer: Optional[str] = None) -> None:
+    async def submit_turn(
+        self, blocks: list, viewer: Optional[str] = None, *, send_check=None, on_send_refused=None
+    ) -> None:
         """Queue human inputs until the current backend turn reaches a boundary."""
         if self._client is None or self._status != AGENT_READY:
             self._emit(
@@ -896,8 +904,14 @@ class OmpSession:
         input_id = uuid.uuid4().hex
         turn = self._next_input_turn
         self._emit(InputState(input_id, turn, "received"))
-        check = self.send_guard() if self.send_guard is not None else None
-        job = (input_id, turn, blocks, viewer, check)
+        authority_check = self.send_guard() if self.send_guard is not None else None
+        if authority_check is not None and send_check is not None:
+
+            def check():
+                return authority_check() or send_check()
+        else:
+            check = authority_check or send_check
+        job = (input_id, turn, blocks, viewer, check, send_check, on_send_refused)
         if (
             self._running
             or self._input_queue
@@ -915,7 +929,7 @@ class OmpSession:
         await self._send_input(job)
 
     async def _send_input(self, job) -> None:
-        input_id, turn, blocks, viewer, check = job
+        input_id, turn, blocks, viewer, check, send_check, on_send_refused = job
         self._turn = turn
         self._turn_started = time.monotonic()
         self._active_input_id = input_id
@@ -932,8 +946,9 @@ class OmpSession:
                 self._automation_interrupted or self._closing
             ):
                 raise RuntimeError("OMP automated prompt was stopped before submission; not sent")
-            if check is not None and check():
-                raise RuntimeError(check())
+            refusal = check() if check is not None else None
+            if refusal:
+                raise RuntimeError(refusal)
 
             def send_prompt():
                 # In the thread that calls the provider, behind whatever the
@@ -979,6 +994,15 @@ class OmpSession:
                     InputState(input_id, turn, "rejected", _refusal_view(str(exc))[0] or str(exc))
                 )
                 self._refused(str(exc) or type(exc).__name__, turn, ends_turn=True)
+                if send_check is not None and on_send_refused is not None:
+                    reason = send_check()
+                    if reason:
+                        try:
+                            await on_send_refused(reason)
+                        except Exception as failure:
+                            sys.stderr.write(
+                                "warning: could not report input refusal: %r\n" % (failure,)
+                            )
 
     async def _tear_down_after_uncertain_send(self, exc: BaseException, viewer) -> None:
         """Kill omp's process group and fail closed; fence the worker through
@@ -1011,9 +1035,13 @@ class OmpSession:
 
     def _settle_queued_inputs(self, reason: str) -> None:
         while self._input_queue:
-            input_id, turn, _blocks, _viewer, _check = self._input_queue.popleft()
+            input_id, turn, _blocks, _viewer, _check, _send_check, on_send_refused = (
+                self._input_queue.popleft()
+            )
             self._emit(InputState(input_id, turn, "rejected", reason))
             self._emit(TurnEnd(turn=turn, stop_reason="rejected", cost_usd=None))
+            if on_send_refused is not None:
+                asyncio.ensure_future(on_send_refused(reason))
 
     def _refused(self, reason: str, turn: int, *, ends_turn: bool) -> None:
         """`omp` refused a message (at once, or later: ``_on_protocol_error``).

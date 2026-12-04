@@ -83,19 +83,22 @@ class _HostedVerifier:
             prj="prj_test",
             ops=(operation,),
             job="job_test",
+            view="full",
             rev="rev_test",
             exp=int(time.time()) + 60,
         )
 
 
-def _hosted_client(serve_dir, state_dir):
+def _hosted_client(serve_dir, state_dir, runtime="job"):
     service_dir = state_dir.parent / "service-settings"
     return make_test_client(
         create_toy_app(
             serve_dir,
-            hosted_mode=True,
+            auth="hosted",
+            runtime=runtime,
             hosted_verifier=_HostedVerifier(),
-            hosted_state_dir=state_dir,
+            hosted_ws_verifier=_HostedVerifier() if runtime == "resident" else None,
+            hosted_state_dir=state_dir if runtime == "job" else None,
             settings=settings.resolve(service_dir),
         )
     )
@@ -426,13 +429,14 @@ async def test_a_mounted_app_neither_applies_nor_saves_a_bind_of_its_own(served_
     assert saved["port"] == 9000 and saved["units"] != "in"
 
 
-async def test_hosted_settings_reads_hide_backend_and_credentials(served_dir):
-    state_dir = served_dir.parent / "worker-state"
+@pytest.mark.parametrize("runtime", ["job", "resident"])
+async def test_hosted_settings_reads_hide_backend_and_credentials(served_dir, runtime):
+    state_dir = served_dir.parent / "worker-state" if runtime == "job" else served_dir
     settings.apply(
         state_dir,
         {"backend": "omp", "omp_base_url": "https://private.example", "omp_api_key": "secret"},
     )
-    client = _hosted_client(served_dir, state_dir)
+    client = _hosted_client(served_dir, state_dir, runtime)
     payload = body_of(await client.get("/settings", headers=_hosted_headers()))
     assert not {
         "backend",
@@ -456,7 +460,8 @@ async def test_the_window_payload_is_readable_without_a_request(served_dir):
     service_dir = state_dir.parent / "service-settings"
     app = create_toy_app(
         served_dir,
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
         hosted_verifier=_HostedVerifier(),
         hosted_state_dir=state_dir,
         settings=settings.resolve(service_dir),
@@ -477,10 +482,11 @@ async def test_the_window_payload_is_readable_without_a_request(served_dir):
         {"open_browser": False},
     ],
 )
-async def test_hosted_settings_reject_frozen_changes_atomically(served_dir, changes):
-    state_dir = served_dir.parent / "worker-state"
+@pytest.mark.parametrize("runtime", ["job", "resident"])
+async def test_hosted_settings_reject_frozen_changes_atomically(served_dir, changes, runtime):
+    state_dir = served_dir.parent / "worker-state" if runtime == "job" else served_dir
     settings.apply(state_dir, {"model": "before"})
-    client = _hosted_client(served_dir, state_dir)
+    client = _hosted_client(served_dir, state_dir, runtime)
     project_path = settings.project_config_path(state_dir)
     user_path = settings.user_settings_path()
     before_project = project_path.read_bytes()
@@ -501,7 +507,8 @@ async def test_hosted_agent_refuses_backend_with_a_shell(served_dir):
         create_toy_app(
             served_dir,
             session_id="hosted-session",
-            hosted_mode=True,
+            auth="hosted",
+            runtime="job",
             hosted_verifier=_HostedVerifier(),
             hosted_state_dir=served_dir.parent / "worker-state",
             hosted_tool_ops={"mcp__toy__list_notes": "project.read"},
@@ -837,7 +844,8 @@ async def test_model_override_equal_to_startup_reports_saved_provenance(served_d
 async def test_hosted_cannot_opt_into_operator_model_settings(served_dir, model_controls):
     app = create_toy_app(
         served_dir,
-        hosted_mode=True,
+        auth="hosted",
+        runtime="job",
         hosted_verifier=_HostedVerifier(),
         hosted_state_dir=served_dir.parent / "worker-state",
         settings=settings.resolve(served_dir.parent / "service-settings"),
