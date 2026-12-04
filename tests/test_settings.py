@@ -336,6 +336,7 @@ def test_emitter_round_trips_every_value_type_in_the_table(tmp_path):
             "backend": "codex",
             "omp_base_url": "http://localhost:11434",
             "omp_api_key": "test-key-123",
+            "omp_compaction_threshold_tokens": 25000,
         },
     )
 
@@ -360,6 +361,7 @@ def test_emitter_round_trips_every_value_type_in_the_table(tmp_path):
     assert project_mapping["backend"] == "codex"
     assert project_mapping["omp_base_url"] == "http://localhost:11434"
     assert project_mapping["omp_api_key"] == "test-key-123"
+    assert project_mapping["omp_compaction_threshold_tokens"] == 25000
 
     for key in settings.SETTING_KEYS:
         assert resolved.provenance(key.name) in (settings.USER, settings.PROJECT)

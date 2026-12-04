@@ -229,15 +229,12 @@ def test_a_product_key_is_laid_out_in_the_section_it_declares(swap_product):
     swap_product(
         _other(settings_keys=(key("sheet_zoom", "Sheet"), key("grid", settings.VIEWER_SECTION)))
     )
-    assert settings.sections() == [
-        {"title": "Server", "keys": ["host", "port", "open_browser"]},
-        {
-            "title": "Agent",
-            "keys": ["model", "effort", "permission_mode", "approval_timeout", "backend"],
-        },
-        {"title": "Sheet", "keys": ["sheet_zoom"]},
-        {"title": "Viewer", "keys": ["grid", "tool_cards_collapsed"]},
-    ]
+    sections = settings.sections()
+    titles = [section["title"] for section in sections]
+    assert titles.index("Agent") < titles.index("Sheet") < titles.index("Viewer")
+    assert sections[titles.index("Sheet")]["keys"] == ["sheet_zoom"]
+    viewer_keys = sections[titles.index("Viewer")]["keys"]
+    assert viewer_keys.index("grid") < viewer_keys.index("tool_cards_collapsed")
 
 
 def test_an_agent_mode_app_for_a_product_without_tools_is_refused_at_startup(

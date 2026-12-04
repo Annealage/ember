@@ -1088,11 +1088,20 @@ async def test_request_usage_keeps_one_owner_and_positional_ids_across_followups
 @pytest.mark.parametrize("wait_in", ["callback", "followup"])
 async def test_whole_run_timeout_includes_callback_and_followup(monkeypatch, tmp_path, wait_in):
     cleaned = []
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    offset = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + offset)
+
+    def expire_deadline():
+        nonlocal offset
+        offset = 61
 
     async def script(session):
         turn = len(session.submitted_turns)
         if turn == 2:
             session.emit(TextDelta(turn=turn, text="partial correction"))
+            expire_deadline()
             try:
                 await asyncio.sleep(3600)
             finally:
@@ -1103,6 +1112,7 @@ async def test_whole_run_timeout_includes_callback_and_followup(monkeypatch, tmp
     async def on_turn(_):
         if wait_in == "callback":
             try:
+                expire_deadline()
                 await asyncio.sleep(3600)
             finally:
                 cleaned.append("callback")
@@ -1111,9 +1121,9 @@ async def test_whole_run_timeout_includes_callback_and_followup(monkeypatch, tmp
     built = script_session(monkeypatch, script)
     result = await asyncio.wait_for(
         run_prompt(
-            "go", **make_args(tmp_path, timeout=0.05, on_turn_result=on_turn, max_followups=2)
+            "go", **make_args(tmp_path, timeout=60, on_turn_result=on_turn, max_followups=2)
         ),
-        2,
+        120,
     )
     assert (result.stop_reason, result.error) == ("timeout", "timeout")
     assert cleaned == [wait_in]
