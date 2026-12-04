@@ -926,6 +926,8 @@ Agent-owned HTTP routes name their canonical `project.*` operation. Hosted resid
 
 Hosted residents pass `hosted_viewer_route(app, request)` to classify each dispatched HTTP route and WebSocket upgrade. The resident HTTP and WebSocket verifiers implement `verify(token, operation, *, viewer)` and verify the token for that route. The resolver must return `True` only for a route open to files-view users; an absent resolver gives `False`. Files-view tokens cannot open other routes even when they grant the same operation. Hosted job verifiers continue to use `verify(token, operation)`.
 
+For a hosted resident workspace, construct `FrontDoor(None, ..., hosted=True)` and mount each project app with its own hosted HTTP and WebSocket verifiers. `await front.serve(unix_socket=path)` serves the existing front door and its project apps on a Unix socket. Hosted mode omits the local front page, login, app list, static files and metrics; the product owns and authenticates its root routes. The socket path must not exist at bind time. The host owns stale-socket recovery, and Ember removes the socket on clean shutdown only while the path still names the socket it created.
+
 Files-view WebSockets receive a redacted hello and public change events, not conversation history. On each connection the page refetches its current state; the server catches up changes after the hello from its bounded event ring before registering the viewer. If that gap exceeds the ring, the server closes the socket so the page reconnects and refetches.
 
 ### Observability

@@ -26,6 +26,12 @@ blocks for as long as its remote MCP servers take to answer (up to
 served calls ``create_app`` through
 ``asyncio.to_thread`` and then ``mount`` on the event loop.
 
+``hosted=True`` omits the local front page, login, app list, static files and
+metrics. The product registers and authenticates its own root routes. Project
+apps retain their own hosted authentication. ``serve(unix_socket=path)`` binds
+a Unix socket without replacing an existing path and removes its socket on
+clean shutdown only if the path still names the same inode.
+
 A product's page served under a prefix reaches the agent layer's modules
 through the import map entry ``"agent/": "./agent/static/"`` (relative, so it
 resolves under the prefix; the policy's ``base-uri 'none'`` rules out a
@@ -35,9 +41,13 @@ resolves under the prefix; the policy's ``base-uri 'none'`` rules out a
 
 import asyncio
 import inspect
+import os
 import re
+import socket
+import stat
 import sys
 from pathlib import Path
+from types import MethodType
 
 from microdot import Microdot, Response
 
@@ -86,6 +96,10 @@ class FrontDoor:
     ``/p/<id>``, which redirects to ``/p/<id>/`` so the page's relative URLs
     resolve under its app.
 
+    ``hosted=True`` omits the local front-door routes and accepts
+    ``page_html=None``. Product root routes must perform their own
+    authentication. Mounted apps use their own verifiers.
+
     ``before_stop`` is a list of callables, sync or async, that ``serve``
     calls with no arguments on its way out, in order, before it stops any
     app: a product building apps in threads (``create_app`` blocks) waits
@@ -108,11 +122,12 @@ class FrontDoor:
         identity=None,
         metrics=True,
         metrics_token=None,
+        hosted=False,
     ):
         if agent_token is not None and agent_token == token:
             raise ValueError("the agent token must differ from the browser token")
         agent_app.configure_request_limits()
-        page_html = Path(page_html)
+        self.hosted = hosted
         self.host = host
         self.port = port
         self.login = login if login is not None else LoginNonces()
@@ -140,30 +155,37 @@ class FrontDoor:
 
         if register_routes is not None:
             register_routes(self.app, allowed_origins)
-        page = page_html.read_bytes()
+        if not hosted:
+            page_html = Path(page_html)
+            page = page_html.read_bytes()
 
-        @self.app.get("/")
-        async def front_page(req):
-            return Response(page, headers={"Content-Type": "text/html; charset=utf-8"})
+            @self.app.get("/")
+            async def front_page(req):
+                return Response(page, headers={"Content-Type": "text/html; charset=utf-8"})
 
-        @self.app.get("/apps")
-        async def list_apps(req):
-            if auth.authenticate(req) is None:
-                return refusal()
-            return self.apps(), 200
+            @self.app.get("/apps")
+            async def list_apps(req):
+                if auth.authenticate(req) is None:
+                    return refusal()
+                return self.apps(), 200
 
-        register_agent_static_routes(self.app)
-        register_login_routes(
-            self.app, token=token, nonces=self.login, allowed_origins=allowed_origins
+            register_agent_static_routes(self.app)
+            register_login_routes(
+                self.app, token=token, nonces=self.login, allowed_origins=allowed_origins
+            )
+            register_whoami_route(self.app, auth=auth)
+        csp = (
+            "default-src 'none'; frame-ancestors 'none'"
+            if hosted
+            else agent_app.content_security_policy(page_html)
         )
-        register_whoami_route(self.app, auth=auth)
         agent_app.install_response_handlers(
             self.app,
-            agent_app.content_security_policy(page_html),
+            csp,
             product.current().server_header,
             front_door=True,
         )
-        if metrics:
+        if metrics and not hosted:
             observability.mount(self.app, auth=auth, metrics_token=metrics_token)
 
     def mount(self, app_id, app, *, background=()):
@@ -310,7 +332,7 @@ class FrontDoor:
         """``{app id: app.agent_status()}`` for every app mounted."""
         return {app_id: app.agent_status() for app_id, app in self._apps.items()}
 
-    async def serve(self, on_ready=None):
+    async def serve(self, on_ready=None, *, unix_socket=None):
         """Serve every mounted app until interrupted, as ``app.serve`` serves
         one: listening before ``on_ready`` (a function or coroutine function)
         is called and before any app is started; on the way out, the
@@ -318,12 +340,18 @@ class FrontDoor:
         which runs its ``agent_on_stop``), then the listener closed, draining
         for at most ``app.SHUTDOWN_DRAIN_TIMEOUT``. The apps are stopped even
         when the bind fails, so their own teardown (a workspace lock) still
-        runs."""
+        runs. ``unix_socket`` selects a Unix socket instead of TCP. An existing
+        path is refused; the caller owns stale-socket recovery.
+        """
         server = None
+        socket_identity = None
         try:
-            server = await self.app.start_server(
-                host=self.host, port=self.port, start_serving=False
-            )
+            if unix_socket is None:
+                server = await self.app.start_server(
+                    host=self.host, port=self.port, start_serving=False
+                )
+            else:
+                server, socket_identity = await _start_unix_server(self.app, unix_socket)
             await server.start_serving()
             self._serving = True
             await self._start_all()
@@ -341,6 +369,8 @@ class FrontDoor:
             await self._stop_all()
             if server is not None:
                 await agent_app.close_server(server)
+            if socket_identity is not None:
+                _remove_socket(unix_socket, socket_identity)
             if cancelled is not None:
                 raise cancelled
 
@@ -382,6 +412,47 @@ class FrontDoor:
                 sys.stderr.write(
                     "warning: the app %s did not stop cleanly: %r\n" % (app_id, result)
                 )
+
+
+def _remove_socket(path, identity):
+    try:
+        current = os.lstat(path)
+        if stat.S_ISSOCK(current.st_mode) and (current.st_dev, current.st_ino) == identity:
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+async def _start_unix_server(app, path):
+    async def serve(reader, writer):
+        if not hasattr(writer, "awrite"):
+
+            async def awrite(self, data):
+                self.write(data)
+                await self.drain()
+
+            async def aclose(self):
+                self.close()
+                await self.wait_closed()
+
+            writer.awrite = MethodType(awrite, writer)
+            writer.aclose = MethodType(aclose, writer)
+        await app.handle_request(reader, writer)
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    identity = None
+    try:
+        sock.bind(os.fspath(path))
+        info = os.lstat(path)
+        identity = (info.st_dev, info.st_ino)
+        sock.setblocking(False)
+        server = await asyncio.start_unix_server(serve, sock=sock, start_serving=False)
+        return server, identity
+    except BaseException:
+        sock.close()
+        if identity is not None:
+            _remove_socket(path, identity)
+        raise
 
 
 def _report_start(app_id, task):
