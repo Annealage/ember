@@ -828,6 +828,11 @@ class EventLog:
             gap = await asyncio.to_thread(self._read_between, plan.after, plan.before)
         return plan.replay(gap)
 
+    def replay_recent(self, last_seq: int) -> Replay:
+        """Replay from the bounded in-memory ring without reading history."""
+        plan = self._plan(last_seq)
+        return Replay(events=plan.ring, truncated=plan.before is not None, through=plan.through)
+
     def _plan(self, last_seq: Optional[int]) -> "_ReplayPlan":
         """What a replay from ``last_seq`` is made of, fixed at one moment:
         nothing here waits, so the ring copy, the file's bound and

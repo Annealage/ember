@@ -922,6 +922,8 @@ The agent holds a shell in a directory whose contents may have come from anywher
 
 Agent-owned HTTP routes name their canonical `project.*` operation. Hosted resident apps also supply `hosted_ws_verifier`, which verifies the distinct WebSocket token audience. WebSockets require `project.read` at upgrade and check every inbound frame against the verified grant, closing with 4401 at expiry. Product frame classes and MCP tools need explicit operation maps (`hosted_frame_ops` and `hosted_tool_ops`). A hosted job's MCP bridge requires its per-turn secret and checks the live turn's grant. A hosted resident accepts the agent token or a verified front request token covering the declared tool operation.
 
+Files-view WebSockets receive a redacted hello and public change events, not conversation history. On each connection the page refetches its current state; the server catches up changes after the hello from its bounded event ring before registering the viewer. If that gap exceeds the ring, the server closes the socket so the page reconnects and refetches.
+
 ### Observability
 
 `annealage_ember.observability` is the one metrics module for every product in a process: one `prometheus_client` registry (`registry()`, with process CPU/memory/fds, GC and thread counts), get-or-create `counter`/`gauge`/`histogram` that refuse a conflicting redefinition and any label named like an identity, path or payload (`session`, `project`, `path`, `model`, `user`, ...), `bounded(value, allowed)` to keep a label's values to a fixed set, and `add_collector` for gauges computed at scrape time. Metric names start `annealage_`.

@@ -101,6 +101,22 @@ _HOSTED_FRAME_OPS = {
 PING_INTERVAL = 5.0
 _REFUSED_BODY = "forbidden"
 _REFUSED_STATUS = 403
+_FILES_EVENT_KINDS = frozenset(("build_changed", "board_changed", "review_changed"))
+
+
+def _files_event_allowed(frame):
+    event = frame.get("event")
+    return (
+        isinstance(event, dict)
+        and isinstance(event.get("kind"), str)
+        and event["kind"] in _FILES_EVENT_KINDS
+    )
+
+
+def _files_frame_allowed(frame):
+    return frame.get("type") == "ping" or (
+        frame.get("type") == "event" and _files_event_allowed(frame)
+    )
 
 
 class _GrantSocket:
@@ -145,15 +161,16 @@ class _GrantSocket:
             if not isinstance(session, dict) or "id" not in session:
                 return
             data = json.dumps(
-                {"type": "hello", "v": frame.get("v"), "session": {"id": session["id"]}}
+                {
+                    "type": "hello",
+                    "v": frame.get("v"),
+                    "protocol": frame.get("protocol"),
+                    "seq": frame.get("seq"),
+                    "session": {"id": session["id"]},
+                }
             )
         elif kind == "event":
-            event = frame.get("event")
-            if not isinstance(event, dict) or event.get("kind") not in {
-                "build_changed",
-                "board_changed",
-                "review_changed",
-            }:
+            if not _files_event_allowed(frame):
                 return
         elif kind != "ping":
             return
@@ -275,6 +292,7 @@ def register_ws(
         if auth.auth == "hosted":
             ws = _GrantSocket(ws, auth, human, files_view)
         conn = None
+        registered_files = []
         connections = observability.websocket_connections()
 
         def check_expiry():
@@ -345,6 +363,20 @@ def register_ws(
                 bus.durable_inbox.resume_recovery()
             if feed is not None:
                 greeting["hosted_feed"] = True
+
+            async def register_files(hello_frame):
+                viewer = hello_frame.get("viewer") or {}
+                check_expiry()
+                registered_files.append(
+                    await registry.add(
+                        ws,
+                        tab_id=viewer.get("tab_id"),
+                        human=human,
+                        eligible=False,
+                        frame_filter=_files_frame_allowed,
+                    )
+                )
+
             await before_expiry(ws.send(json.dumps(greeting)))
             check_expiry()
             # The hello's token is checked only when the token opened the
@@ -360,6 +392,8 @@ def register_ws(
                         hello_seq=greeting["seq"],
                         hosted_feed=feed,
                         check_expiry=check_expiry,
+                        files_view=files_view,
+                        register_files=register_files if files_view and feed is None else None,
                     )
                 )
                 feed_locked = feed is not None and hello is not None
@@ -367,9 +401,17 @@ def register_ws(
                     return Response.already_handled
                 viewer = hello.get("viewer") or {}
                 check_expiry()
-                if files_view:
+                if files_view and feed is None:
+                    conn = registered_files[0]
+                elif files_view:
                     conn = await before_expiry(
-                        registry.add(ws, tab_id=viewer.get("tab_id"), human=human, eligible=False)
+                        registry.add(
+                            ws,
+                            tab_id=viewer.get("tab_id"),
+                            human=human,
+                            eligible=False,
+                            frame_filter=_files_frame_allowed,
+                        )
                     )
                 else:
                     conn = await before_expiry(
@@ -404,6 +446,8 @@ def register_ws(
             pass
         finally:
             connections.dec()
+            if conn is None and registered_files:
+                conn = registered_files[0]
             if conn is not None:
                 conn.closed = True
                 await registry.remove(conn)
@@ -489,6 +533,8 @@ async def _greet(
     session_id=None,
     hello_seq=None,
     hosted_feed=None,
+    files_view=False,
+    register_files=None,
     check_expiry=lambda: None,
 ):
     """Read the client's ``hello`` and answer it, before any writer exists.
@@ -609,6 +655,24 @@ async def _greet(
                     )
                 )
                 return None
+        if files_view:
+            # The page refetches on the server hello. Catch up only from that
+            # snapshot, without reading or exposing the conversation history.
+            position = hello_seq
+            while True:
+                replay = event_log.replay_recent(position)
+                if replay.truncated:
+                    await protocol.close_with_code(ws, protocol.CLOSE_OVERFLOW, "retry catchup")
+                    return None
+                position = replay.through
+                if not replay.events:
+                    if register_files is not None:
+                        check_expiry()
+                        await register_files(frame)
+                    return frame
+                for seq, event_wire in replay.events:
+                    check_expiry()
+                    await ws.send(json.dumps(protocol.build_event(seq, event_wire)))
         recent = frame.get("history_turns")
         reconnect = (
             frame.get("session_id") == session_id

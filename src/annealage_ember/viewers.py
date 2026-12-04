@@ -119,6 +119,7 @@ class _Connection:
         "tab_id",
         "human",
         "eligible",
+        "frame_filter",
         "queue",
         "writer_task",
         "removed",
@@ -126,13 +127,21 @@ class _Connection:
     )
 
     def __init__(
-        self, conn_id: int, ws, tab_id: Optional[str], human, queue_maxsize: int, eligible=True
+        self,
+        conn_id: int,
+        ws,
+        tab_id: Optional[str],
+        human,
+        queue_maxsize: int,
+        eligible=True,
+        frame_filter=None,
     ):
         self.id = conn_id
         self.ws = ws
         self.tab_id = tab_id
         self.human = human
         self.eligible = eligible
+        self.frame_filter = frame_filter
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
         self.writer_task: Optional[asyncio.Task] = None
         self.removed = False
@@ -238,16 +247,19 @@ class ViewerRegistry:
     # -- connection lifecycle -------------------------------------------------
 
     async def add(
-        self, ws, tab_id: Optional[str] = None, human=None, *, eligible=True
+        self, ws, tab_id: Optional[str] = None, human=None, *, eligible=True, frame_filter=None
     ) -> _Connection:
         """Register a freshly upgraded connection and start its writer task.
 
         Eligible connections become primary immediately; passive subscribers
         never receive viewer calls or participate in primary election.
+        ``frame_filter``, when supplied, drops frames before they enter the queue.
         Returns the handle ``http/ws.py`` must pass to every other method
         for this socket, and must eventually pass to ``remove``.
         """
-        conn = _Connection(self._next_conn_id, ws, tab_id, human, self._queue_maxsize, eligible)
+        conn = _Connection(
+            self._next_conn_id, ws, tab_id, human, self._queue_maxsize, eligible, frame_filter
+        )
         self._next_conn_id += 1
         self._connections[conn.id] = conn
         conn.writer_task = asyncio.ensure_future(self._run_writer(conn))
@@ -567,6 +579,8 @@ class ViewerRegistry:
         future already resolves once ``_close_overflowed`` reaches
         ``remove``.
         """
+        if conn.frame_filter is not None and not conn.frame_filter(frame):
+            return None
         try:
             conn.queue.put_nowait(frame)
             return None

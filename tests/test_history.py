@@ -283,6 +283,53 @@ async def test_expiry_during_hosted_replay_sends_no_history_and_releases_feed_lo
 
 
 @pytest.mark.asyncio
+async def test_files_view_preserves_separate_hosted_feed_replay():
+    class Feed:
+        def __init__(self):
+            self.lock = asyncio.Lock()
+
+        async def replay(self, cursor):
+            if cursor:
+                return {"cursor": cursor, "events": []}
+            return {
+                "cursor": 1,
+                "events": [
+                    {
+                        "kind": "ember.event",
+                        "payload": {
+                            "native_sequence": 1,
+                            "event": {"event": {"kind": "review_changed"}},
+                            "provisional": False,
+                        },
+                    }
+                ],
+            }
+
+    feed = Feed()
+    raw = Socket(hello(history_turns=1))
+    sock = ws_module._GrantSocket(
+        raw, SimpleNamespace(expired=lambda human: False), None, files_view=True
+    )
+    try:
+        await ws_module._greet(
+            sock, EventLog(), "tok", "s", hello_seq=0, hosted_feed=feed, files_view=True
+        )
+        assert raw.sent == [
+            {
+                "v": protocol.PROTOCOL_VERSION,
+                "type": "event",
+                "seq": 1,
+                "event": {"kind": "review_changed"},
+                "durable": True,
+                "provisional": False,
+            }
+        ]
+    finally:
+        if feed.lock.locked():
+            feed.lock.release()
+
+
+@pytest.mark.asyncio
 async def test_files_view_socket_filters_live_events_and_redacts_greeting():
     sock = Socket()
     filtered = ws_module._GrantSocket(
@@ -292,6 +339,8 @@ async def test_files_view_socket_filters_live_events_and_redacts_greeting():
         {
             "type": "hello",
             "v": protocol.PROTOCOL_VERSION,
+            "protocol": protocol.PROTOCOL_VERSION,
+            "seq": 12,
             "session": {"id": "s", "model": "private-model"},
             "usage": "private-cost",
         },
@@ -305,12 +354,117 @@ async def test_files_view_socket_filters_live_events_and_redacts_greeting():
     for frame in frames:
         await filtered.send(json.dumps(frame))
     assert sock.sent == [
-        {"type": "hello", "v": protocol.PROTOCOL_VERSION, "session": {"id": "s"}},
+        {
+            "type": "hello",
+            "v": protocol.PROTOCOL_VERSION,
+            "protocol": protocol.PROTOCOL_VERSION,
+            "seq": 12,
+            "session": {"id": "s"},
+        },
         frames[2],
         frames[3],
         frames[4],
         frames[6],
     ]
+
+
+@pytest.mark.asyncio
+async def test_files_view_catches_changes_after_server_hello_without_replaying_history():
+    log = EventLog()
+    log.append(UserTurn(turn=1, blocks=[{"type": "text", "text": "private history"}]))
+    hello_seq = log.current_seq
+    log.append(Wire("build_changed", revision="between hello and refetch"))
+    log.append(UserTurn(turn=2, blocks=[{"type": "text", "text": "private catchup"}]))
+
+    async def append_during_send(frame):
+        if frame.get("event", {}).get("kind") == "build_changed":
+            log.append(Wire("board_changed", revision="during catchup"))
+
+    raw = Socket(hello(history_turns=1), append_during_send)
+    sock = ws_module._GrantSocket(
+        raw, SimpleNamespace(expired=lambda human: False), None, files_view=True
+    )
+    result = await ws_module._greet(sock, log, "tok", "s", hello_seq=hello_seq, files_view=True)
+    assert result is not None
+    assert [frame["event"]["kind"] for frame in raw.sent] == [
+        "build_changed",
+        "board_changed",
+    ]
+    assert "private" not in json.dumps(raw.sent)
+
+
+@pytest.mark.asyncio
+async def test_files_view_registers_before_events_after_final_catchup(monkeypatch):
+    log = EventLog()
+    registry = ViewerRegistry(event_log=log)
+    delivered = asyncio.Event()
+
+    async def on_send(frame):
+        if frame.get("event", {}).get("kind") == "review_changed":
+            delivered.set()
+
+    raw = Socket(hello(history_turns=1), on_send)
+    raw.closed = False
+    sock = ws_module._GrantSocket(
+        raw, SimpleNamespace(expired=lambda human: False), None, files_view=True
+    )
+    registered = []
+    recent = log.replay_recent
+
+    async def publish():
+        seq = log.append(Wire("review_changed"))
+        await registry.broadcast(protocol.build_event(seq, {"kind": "review_changed"}))
+
+    def final_snapshot(position):
+        result = recent(position)
+        asyncio.get_running_loop().call_soon(asyncio.create_task, publish())
+        return result
+
+    async def register(_frame):
+        registered.append(await registry.add(sock, eligible=False))
+
+    monkeypatch.setattr(log, "replay_recent", final_snapshot)
+    try:
+        await asyncio.wait_for(
+            ws_module._greet(
+                sock, log, "tok", "s", hello_seq=0, files_view=True, register_files=register
+            ),
+            timeout=1,
+        )
+        await asyncio.wait_for(delivered.wait(), timeout=1)
+    finally:
+        for conn in registered:
+            await registry.remove(conn)
+
+
+@pytest.mark.asyncio
+async def test_files_view_reconnects_when_catchup_exceeds_the_ring(monkeypatch):
+    log = EventLog()
+    hello_seq = log.current_seq
+    for _ in range(501):
+        log.append(Wire("review_changed"))
+    monkeypatch.setattr(log, "_read_between", lambda *args: pytest.fail("read history"))
+
+    class ClosingSocket(Socket):
+        CLOSE = 8
+        closed = False
+
+        async def send(self, data, *args):
+            if args:
+                self.close_payload = data
+            else:
+                await super().send(data)
+
+    raw = ClosingSocket(hello(history_turns=1))
+    sock = ws_module._GrantSocket(
+        raw, SimpleNamespace(expired=lambda human: False), None, files_view=True
+    )
+    assert (
+        await ws_module._greet(sock, log, "tok", "s", hello_seq=hello_seq, files_view=True) is None
+    )
+    assert raw.sent == []
+    assert raw.closed
+    assert int.from_bytes(raw.close_payload[:2], "big") == protocol.CLOSE_OVERFLOW
 
 
 @pytest.mark.asyncio

@@ -197,6 +197,24 @@ async def test_files_view_reconnect_and_touch_do_not_take_calls_from_full_viewer
         await registry.close_all()
 
 
+async def test_private_events_do_not_overflow_a_files_viewer():
+    registry = ViewerRegistry(queue_maxsize=2)
+    socket = _FakeWebSocket()
+    conn = await registry.add(socket, eligible=False, frame_filter=ws_module._files_frame_allowed)
+    try:
+        for seq in range(300):
+            await registry.broadcast(build_event(seq, {"kind": "user_turn", "text": "private"}))
+            await registry.broadcast(
+                {"type": "input_state", "client_id": "private", "state": "accepted"}
+            )
+        await registry.broadcast(build_event(301, {"kind": "review_changed"}))
+        await _wait_for_sent_count(socket, 1)
+        assert not socket.closed
+        assert json.loads(socket.sent[0][0])["event"]["kind"] == "review_changed"
+    finally:
+        await registry.remove(conn)
+
+
 async def test_expired_hosted_grant_receives_no_registry_broadcasts():
     expired = False
     checked = asyncio.Event()
