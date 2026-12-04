@@ -1,52 +1,26 @@
-"""A hosted run's omp profile: the platform's one mounted omp auth store, and nothing else.
+"""Build a temporary omp profile for a hosted run.
 
-A hosted worker is given two mounts and names them in its environment:
-
-``ANNEALAGE_OMP_AUTH_FILE``
-    omp's auth store (``agent.db``: provider logins, OAuth and API keys) in an
-    omp auth directory mounted read-write, e.g. ``/annealage/omp-auth/agent.db``.
-``ANNEALAGE_USAGE_DIR``
-    a directory the worker may write, e.g. ``/annealage/usage``. It is omp's
-    ``--session-dir``, so the omp session JSONL (one record per provider
-    request) lands there and the platform reads it after the job. Ember writes no
-    usage file of its own.
-
-``ANNEALAGE_OMP_MODELS_FILE`` (optional)
-    omp's provider config (``models.yml``: e.g. a local llama-swap endpoint with
-    ``auth: none``), a read-only file in the same mount or a sibling one. When set
-    it is linked into the agent directory too, so omp sees the providers; when
-    unset the run has only the auth store's providers.
-
-All three names are reserved. ``hosted_profile`` builds one throwaway omp agent
-directory per run holding only a symlink to that auth file (a refreshed token is
-refreshed once for everyone; a symlink cannot make the target read-only, so the
-mount does that), and yields it with the session directory::
-
-    with hosted_profile(parent=scratch) as profile:
-        await run_prompt(prompt, omp_agent_dir=profile.agent_dir,
-                         omp_session_dir=profile.session_dir, ...)
-    # or launch.build_session(..., omp_agent_dir=profile.agent_dir,
-    #                         omp_session_dir=profile.session_dir)
-
-The model is the caller's ``provider/model`` reference against the providers the
-auth store and the optional models file hold; there is no proxy URL or token variable.
-
-Every other credential source is refused with ``HostedProfileError`` rather
-than ignored: an auth file outside the mount, a relative, missing or non-file
-path, a symlink out of the mount, the retired proxy token, and the well-known
-provider key variables in the environment (``AMBIENT_CREDENTIAL_ENV``; omp would
-use them, so a worker must not carry them). The list is the known names, not a
-proof that nothing else in the environment is a credential.
+Legacy workers mount ``ANNEALAGE_OMP_AUTH_FILE``. Gateway workers instead set
+``ANNEALAGE_OMP_GATEWAY_URL`` and ``ANNEALAGE_OMP_GATEWAY_TOKEN_FILE``.
+Both use ``ANNEALAGE_USAGE_DIR`` and may supply ``ANNEALAGE_OMP_MODELS_FILE``.
+The models file must be operator-owned and mounted read-only. Its other
+provider entries are trusted configuration and are not restricted by Ember.
+The resulting paths are passed as ``omp_agent_dir`` and ``omp_session_dir``
+to Ember's session or headless interfaces.
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Mapping, Optional, Union
+from urllib.parse import urlsplit
+
+import yaml
 
 #: Environment variable naming the mounted omp auth file.
 AUTH_FILE_ENV = "ANNEALAGE_OMP_AUTH_FILE"
@@ -54,6 +28,8 @@ AUTH_FILE_ENV = "ANNEALAGE_OMP_AUTH_FILE"
 USAGE_DIR_ENV = "ANNEALAGE_USAGE_DIR"
 #: Environment variable naming the optional mounted omp ``models.yml``.
 MODELS_FILE_ENV = "ANNEALAGE_OMP_MODELS_FILE"
+GATEWAY_URL_ENV = "ANNEALAGE_OMP_GATEWAY_URL"
+GATEWAY_TOKEN_FILE_ENV = "ANNEALAGE_OMP_GATEWAY_TOKEN_FILE"
 #: omp reads its provider config from this file in its agent directory.
 MODELS_FILE_NAME = "models.yml"
 #: omp's auth store is this file in its agent directory.
@@ -77,6 +53,51 @@ AMBIENT_CREDENTIAL_ENV = (
     "AZURE_OPENAI_API_KEY",
     "PI_CODING_AGENT_DIR",
 )
+
+# omp 18.22.2 provider catalogue and auth policies, plus credential-chain
+# selectors and named profiles. Kept gateway-only to preserve legacy workers.
+GATEWAY_AMBIENT_ENV = tuple(
+    """
+    OMP_PROFILE PI_PROFILE OMP_AUTH_BROKER_URL OMP_AUTH_BROKER_TOKEN
+    OPENAI_CODEX_OAUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GOOGLE_CLOUD_API_KEY
+    GOOGLE_APPLICATION_CREDENTIALS XAI_OAUTH_TOKEN COPILOT_GITHUB_TOKEN CURSOR_ACCESS_TOKEN
+    AWS_BEARER_TOKEN_BEDROCK AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+    AWS_PROFILE AWS_DEFAULT_PROFILE AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE
+    AWS_SDK_LOAD_CONFIG AWS_EC2_METADATA_SERVICE_ENDPOINT AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE
+    AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI
+    AWS_CONTAINER_AUTHORIZATION_TOKEN AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
+    AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN
+    ABLITERATION_API_KEY ABLIT_KEY AIAND_API_KEY ALIBABA_TOKEN_PLAN_API_KEY
+    BAILIAN_TOKEN_PLAN_API_KEY BASETEN_API_KEY CHUTES_API_KEY COMMAND_CODE_API_KEY
+    COMMANDCODE_API_KEY CORAL_API_KEY CORALBRICKS_API_KEY DEEPINFRA_API_KEY
+    DEEPSEEK_API_KEY SILICONFLOW_API_KEY SILICONFLOW_CN_API_KEY FIREWORKS_API_KEY
+    TOGETHER_API_KEY MODULAR_API_KEY TYPESAFE_API_KEY COREWEAVE_API_KEY WANDB_API_KEY
+    NVIDIA_API_KEY DEVIN_API_KEY GMI_API_KEY HUGGINGFACE_HUB_TOKEN HF_TOKEN
+    INCEPTION_API_KEY KIRO_API_KEY MOONSHOT_API_KEY KIMI_API_KEY STEPFUN_API_KEY
+    HELMCODE_API_KEY MODEL_API_KEY META_API_KEY NANO_GPT_API_KEY NOVITA_API_KEY
+    VENICE_API_KEY AI_GATEWAY_API_KEY VERCEL_AI_GATEWAY_API_KEY
+    CLOUDFLARE_AI_GATEWAY_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_AUTH_TOKEN
+    LIQUID_API_KEY NACE_API_KEY SNOWFLAKE_PAT LITELLM_API_KEY BIFROST_API_KEY
+    MODAL_PROXY_TOKEN KILO_API_KEY ZAI_API_KEY ZENMUX_API_KEY ZHIPU_API_KEY
+    UMANS_AI_CODING_PLAN_API_KEY QIANFAN_API_KEY QWEN_OAUTH_TOKEN QWEN_PORTAL_API_KEY
+    SYNTHETIC_API_KEY MINIMAX_CODE_API_KEY MINIMAX_CODE_CN_API_KEY MINIMAX_API_KEY
+    ALIBABA_CODING_PLAN_API_KEY SAKANA_API_KEY FUGU_API_KEY SAMBANOVA_API_KEY
+    SCW_SECRET_KEY SCW_API_KEY OTARI_API_KEY AIMLAPI_API_KEY GITLAB_TOKEN
+    OPENCODE_API_KEY CLINE_API_KEY FIREPASS_API_KEY WAFER_SERVERLESS_API_KEY
+    XIAOMI_API_KEY XIAOMI_TOKEN_PLAN_AMS_API_KEY XIAOMI_TOKEN_PLAN_CN_API_KEY
+    XIAOMI_TOKEN_PLAN_SGP_API_KEY OLLAMA_CLOUD_API_KEY OLLAMA_API_KEY LM_STUDIO_API_KEY
+    LLAMA_CPP_API_KEY VLLM_API_KEY YOLO_AUTO_API_KEY CHARM_HYPER_API_KEY HYPER_API_KEY
+    SINGULARITYAPI_DEV_API_KEY SINGULARITYAPI_TECH_API_KEY
+""".split()
+)
+
+
+def _refuse_gateway_ambient(env: Mapping[str, str]) -> None:
+    present = [name for name in GATEWAY_AMBIENT_ENV if env.get(name)]
+    if present:
+        raise HostedProfileError(
+            "a gateway worker must not carry credential or profile variables: " + ", ".join(present)
+        )
 
 
 class HostedProfileError(ValueError):
@@ -171,6 +192,60 @@ def usage_dir_from_env(env: Optional[Mapping[str, str]] = None) -> Path:
     return path.resolve()
 
 
+def _gateway_config(env: Mapping[str, str]) -> tuple[str, Path]:
+    """Validate the gateway inputs without putting the token in the profile."""
+    if env.get(AUTH_FILE_ENV, "").strip():
+        raise HostedProfileError(f"{AUTH_FILE_ENV} cannot be used with the gateway")
+    value = env.get(GATEWAY_URL_ENV, "").strip()
+    try:
+        url = urlsplit(value)
+        valid = (
+            value
+            and not any(c.isspace() for c in value)
+            and url.scheme in ("http", "https")
+            and url.hostname
+            and url.username is None
+            and url.password is None
+            and not url.query
+            and not url.fragment
+            and url.port != 0
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HostedProfileError(f"{GATEWAY_URL_ENV} must be an absolute HTTP(S) URL")
+    token_value = env.get(GATEWAY_TOKEN_FILE_ENV, "").strip()
+    token = Path(token_value)
+    if not token_value or not token.is_absolute():
+        raise HostedProfileError(f"{GATEWAY_TOKEN_FILE_ENV} must be an absolute file path")
+    try:
+        contents = token.read_bytes() if token.is_file() else b""
+    except (OSError, ValueError) as exc:
+        raise HostedProfileError(f"{GATEWAY_TOKEN_FILE_ENV} is not readable") from exc
+    if not contents.strip():
+        raise HostedProfileError(f"{GATEWAY_TOKEN_FILE_ENV} must name a non-empty file")
+    return value, token
+
+
+def _gateway_models(models: Optional[Path], url: str, token: Path) -> dict:
+    try:
+        data = yaml.safe_load(models.read_text(encoding="utf-8")) if models else {}
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise HostedProfileError(f"{MODELS_FILE_ENV} cannot be read as YAML") from exc
+    if data is None:
+        data = {}
+    if not isinstance(data, dict) or not isinstance(data.get("providers", {}), dict):
+        raise HostedProfileError(f"{MODELS_FILE_ENV} must contain a providers mapping")
+    providers = data.setdefault("providers", {})
+    for name in ("anthropic", "openai-codex"):
+        providers[name] = {
+            "transport": "pi-native",
+            "baseUrl": url,
+            "apiKey": f"!cat {shlex.quote(str(token))}",
+        }
+    return data
+
+
 @contextlib.contextmanager
 def hosted_profile(
     env: Optional[Mapping[str, str]] = None,
@@ -180,16 +255,33 @@ def hosted_profile(
     parent: Optional[Path] = None,
     prefix: str = "omp-agent-",
 ) -> Iterator[HostedProfile]:
-    """Yield a fresh temp omp agent directory holding only the link to the mounted auth file, with the usage
-    directory; remove the directory (never the link's target) on exit, normally or not. ``env`` defaults to
-    ``os.environ``; ``mount`` to ``AUTH_MOUNT``; ``models_mount`` is an extra root the models file may sit in; ``parent`` is where the directory is created (a run's scratch)."""
-    refuse_ambient_credentials(env)
-    auth = auth_file_from_env(env, mount=mount)
-    models = models_file_from_env(env, mount=mount, models_mount=models_mount)
-    session_dir = usage_dir_from_env(env)
+    """Yield a temporary agent directory and the usage directory; remove it on exit.
+
+    ``models_mount`` allows the optional models file in a sibling mount. Gateway
+    mode is selected when either gateway input is present, and requires both.
+    """
+    source = os.environ if env is None else env
+    refuse_ambient_credentials(source)
+    gateway = GATEWAY_URL_ENV in source or GATEWAY_TOKEN_FILE_ENV in source
+    if gateway:
+        # omp inherits the real process environment even when the profile was
+        # constructed from an explicit mapping.
+        refuse_ambient_credentials()
+        _refuse_gateway_ambient(source)
+        _refuse_gateway_ambient(os.environ)
+        url, token = _gateway_config(source)
+        auth = None
+    else:
+        auth = auth_file_from_env(source, mount=mount)
+    models = models_file_from_env(source, mount=mount, models_mount=models_mount)
+    session_dir = usage_dir_from_env(source)
+    merged = _gateway_models(models, url, token) if gateway else None
     with tempfile.TemporaryDirectory(prefix=prefix, dir=parent) as directory:
         agent_dir = Path(directory)
-        (agent_dir / AUTH_FILE_NAME).symlink_to(auth)
-        if models is not None:
+        if auth is not None:
+            (agent_dir / AUTH_FILE_NAME).symlink_to(auth)
+        if gateway:
+            (agent_dir / MODELS_FILE_NAME).write_text(yaml.safe_dump(merged), encoding="utf-8")
+        elif models is not None:
             (agent_dir / MODELS_FILE_NAME).symlink_to(models)
         yield HostedProfile(agent_dir=agent_dir, session_dir=session_dir)
