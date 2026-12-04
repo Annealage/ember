@@ -2680,11 +2680,11 @@ export function initChat({
     renderInterrupt(store.getState().chat);
     renderExportButton();
   }
-  function handleLive() {
+  function handleLive({ excludeClientIds = [] } = {}) {
     if (!viewerOnly && sessionId && durableInputs) {
       for (const entry of store.getState().chat.pendingUser) {
         if ((entry.state === "acceptance_uncertain" || (entry.state === "sending" && entry.durable))
-            && entry.sessionId === sessionId) {
+            && entry.sessionId === sessionId && !excludeClientIds.includes(entry.clientId)) {
           send({ type: "input_status", client_id: entry.clientId });
         }
       }

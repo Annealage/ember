@@ -1056,6 +1056,8 @@ const beforeStatusQuery = sent.length;
 online = false;
 online = true;
 chat.handleHello({ id: "another-restored-tab", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+chat.handleLive({ excludeClientIds: ["ack-uncertain"] });
+out.heldStatusQuery = sent.slice(beforeStatusQuery);
 chat.handleLive();
 out.statusQuery = sent.slice(beforeStatusQuery);
 input.value = "draft after uncertainty";
@@ -1306,6 +1308,7 @@ def test_durable_delivery_replays_each_input_and_resend_requires_confirmation(ob
         "states": ["done", "done"],
     }
     assert observed["uncertainPending"] == "acceptance_uncertain"
+    assert observed["heldStatusQuery"] == []
     assert observed["statusQuery"] == [{"type": "input_status", "client_id": "ack-uncertain"}]
     assert observed["otherSessionQueries"] == []
     assert observed["manualCancelled"] == "current draft"
