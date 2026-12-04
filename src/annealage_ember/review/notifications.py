@@ -43,7 +43,11 @@ def _sender(human):
     }
     claims = human.hosted_claims
     result["claims"] = (
-        {key: getattr(claims, key) for key in ("sub", "wsp", "prj", "ops", "job", "rev", "exp")}
+        {
+            key: getattr(claims, key)
+            for key in ("sub", "wsp", "prj", "ops", "job", "rev", "exp", "view")
+            if hasattr(claims, key)
+        }
         if claims is not None
         else None
     )

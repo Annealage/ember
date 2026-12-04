@@ -30,27 +30,36 @@ from .http.ws import _origin_is_allowed, _token_is_allowed
 
 
 class HostedClaims(Protocol):
-    """The validated, job-scoped identity and authority from the hosted front."""
+    """The validated identity and authority from the hosted front."""
 
     sub: str
     wsp: str
     prj: str
     ops: tuple[str, ...]
+    exp: int
+
+
+class HostedJobClaims(HostedClaims, Protocol):
     job: str
     rev: str
-    exp: int
+
+
+class HostedResidentClaims(HostedClaims, Protocol):
+    view: str
 
 
 class HostedVerifier(Protocol):
     """Verify a hosted delegation token for the operation being attempted."""
 
-    def verify(self, token: str, requested_operation: str) -> HostedClaims: ...
+    def verify(self, token: str, requested_operation: str) -> HostedJobClaims: ...
 
 
 class HostedResidentVerifier(Protocol):
     """Verify a resident delegation against the dispatched route's visibility."""
 
-    def verify(self, token: str, requested_operation: str, *, viewer: bool) -> HostedClaims: ...
+    def verify(
+        self, token: str, requested_operation: str, *, viewer: bool
+    ) -> HostedResidentClaims: ...
 
 
 DELEGATION_HEADER = "Authorization"
@@ -391,6 +400,8 @@ __all__ = [
     "BrowserAuth",
     "HostedClaims",
     "HostedResidentVerifier",
+    "HostedJobClaims",
+    "HostedResidentClaims",
     "HostedVerifier",
     "Human",
     "TailscaleIdentity",

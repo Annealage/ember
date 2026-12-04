@@ -101,6 +101,19 @@ async def test_fifo_delivery_waits_for_previous_turn_and_preserves_attribution(o
     assert submitted(app) == [blocks("one"), blocks("two")]
 
 
+async def test_resident_claims_without_job_fields_can_queue_and_deliver(outbox_app):
+    app, outbox, auth, _ = outbox_app
+    actor = human()
+    del actor.hosted_claims.job
+    del actor.hosted_claims.rev
+    actor.hosted_claims.view = "full"
+
+    assert outbox.enqueue("resident", actor, blocks("resident input"))["status"] == "queued"
+    await outbox.deliver()
+    assert submitted(app) == [blocks("resident input")]
+    assert auth.checked[-1][0].hosted_claims.view == "full"
+
+
 async def test_enqueue_is_idempotent_snapshots_blocks_and_rejects_id_reuse(outbox_app):
     app, outbox, _, _ = outbox_app
     original = blocks("original")
