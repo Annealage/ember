@@ -159,6 +159,22 @@ out.closed = (() => {
   return [set, chat().closed];
 })();
 
+store.resetChatTurns();
+store.setChatUserTurn(1, text("first"), "first", null, null, null, "pending");
+store.appendChatTextDelta(1, "working");
+store.setChatUserTurn(1, text("steer"), "steer", null, null, null, "pending");
+store.setChatUserTurn(1, text("steer"), "steer", null, null, null, "pending");
+store.setChatDelivery("steer", "delivery_uncertain", null, 9);
+store.setChatDelivery("steer", "accepted", null, 4);
+out.durableInputs = { turn: turn(1), state: chat().inputStates.steer };
+store.assignChatInputTurn("steer", 2);
+out.assignedInput = [turn(1), turn(2)];
+store.assignChatInputTurn("later", 3);
+store.setChatUserTurn(4, text("late replay"), "later", null, null, null, "pending");
+out.assignmentBeforeReplay = turn(3).user;
+store.resetChatTurns();
+out.durableReset = chat().inputStates;
+
 console.log(JSON.stringify(out));
 """
 
@@ -172,6 +188,18 @@ def observed(tmp_path_factory):
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
+
+
+def test_durable_inputs_share_a_turn_without_overwriting_or_regressing(observed):
+    result = observed["durableInputs"]
+    assert result["turn"]["user"] == [{"type": "text", "text": "first"}]
+    assert [s["kind"] for s in result["turn"]["segments"]] == ["text", "user"]
+    assert result["turn"]["segments"][1]["blocks"] == [{"type": "text", "text": "steer"}]
+    assert result["state"]["state"] == "delivery_uncertain"
+    assert observed["durableReset"] == {}
+    assert [s["kind"] for s in observed["assignedInput"][0]["segments"]] == ["text"]
+    assert observed["assignedInput"][1]["clientId"] == "steer"
+    assert observed["assignmentBeforeReplay"] == [{"type": "text", "text": "late replay"}]
 
 
 def test_a_refused_message_is_handed_back_once_and_stops_being_pending(observed):

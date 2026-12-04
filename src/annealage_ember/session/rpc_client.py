@@ -195,6 +195,17 @@ class LeanRpcClient(RpcClient):
         finally:
             local.check = previous
 
+    @contextlib.contextmanager
+    def observe_write(self, callback):
+        """Notify this thread's caller once its RPC command is on the pipe."""
+        local = self._gate_local
+        previous = getattr(local, "written", None)
+        local.written = callback
+        try:
+            yield
+        finally:
+            local.written = previous
+
     @property
     def _request_timeout(self) -> float:
         """How long ``_request`` waits for a response: the longer wait the calling thread asked for
@@ -270,7 +281,11 @@ class LeanRpcClient(RpcClient):
     def _write_json(self, process, payload):
         check = getattr(self._gate_local, "check", None)
         if check is None or payload.get("type") not in _WORK_COMMANDS:
-            return super()._write_json(process, payload)
+            result = super()._write_json(process, payload)
+            callback = getattr(self._gate_local, "written", None)
+            if callback is not None:
+                callback()
+            return result
         if process.stdin is None:
             raise RpcProcessExitError("RPC process stdin is unavailable")
         with self._write_lock:
@@ -283,6 +298,10 @@ class LeanRpcClient(RpcClient):
                 process.stdin.flush()
             except (BrokenPipeError, OSError) as exc:
                 raise RpcProcessExitError(f"Failed to write RPC command: {exc}") from exc
+        callback = getattr(self._gate_local, "written", None)
+        if callback is not None:
+            callback()
+        return None
 
     def _append_event(self, payload: Dict[str, Any]) -> None:
         observability.rpc_event(payload.get("type"))

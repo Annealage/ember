@@ -21,12 +21,13 @@ NOTIFY_TIMEOUT = 1.0
 
 
 class _Entry:
-    __slots__ = ("attempt", "client_id", "reject", "context")
+    __slots__ = ("attempt", "client_id", "reject", "context", "retry_errors")
 
-    def __init__(self, attempt, client_id, reject):
+    def __init__(self, attempt, client_id, reject, retry_errors=False):
         self.attempt = attempt
         self.client_id = client_id
         self.reject = reject
+        self.retry_errors = retry_errors
         # The hosted fence a message was received under is its own.
         self.context = contextvars.copy_context()
 
@@ -43,10 +44,10 @@ class TurnInbox:
     def has(self, client_id):
         return client_id is not None and any(e.client_id == client_id for e in self._entries)
 
-    def add(self, attempt, client_id, reject):
+    def add(self, attempt, client_id, reject, *, retry_errors=False):
         """Keep a message. ``attempt()`` is awaited again until it is not
         ``HOLD``; ``reject(reason)`` tells the page when it is dropped."""
-        self._entries.append(_Entry(attempt, client_id, reject))
+        self._entries.append(_Entry(attempt, client_id, reject, retry_errors))
         if self._task is None:
             self._task = asyncio.ensure_future(self._run())
             self._task.add_done_callback(self._done)
@@ -103,7 +104,7 @@ class TurnInbox:
                 raise
             except Exception as exc:
                 sys.stderr.write("warning: a held turn failed: %r\n" % (exc,))
-                result = None
+                result = HOLD if entry.retry_errors else None
             if result is HOLD:
                 await asyncio.sleep(POLL_SECONDS)
                 continue

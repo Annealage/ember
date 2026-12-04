@@ -195,6 +195,9 @@ let state = Object.freeze({
   connectionFailure: null,
   chat: Object.freeze({
     turns: Object.freeze([]),
+    inputStates: Object.freeze({}),
+    inputTurns: Object.freeze({}),
+    unboundInputs: Object.freeze({}),
     pendingUser: Object.freeze([]),
     closed: null,
     pending: Object.freeze([]),
@@ -452,6 +455,104 @@ function setChatInputState(turn, stateName, detail = null) {
     state = { ...state, chat: Object.freeze({ ...chat, turns: nextTurns }) };
   }, ["chat"]);
 }
+// Delivery belongs to an input, not a turn: several steers can share a turn.
+// History pages may arrive out of order, so retain the newest durable state.
+function setChatDelivery(clientId, stateName, detail = null, seq = null) {
+  if (!clientId) return;
+  commit(() => {
+    const chat = state.chat;
+    const previous = chat.inputStates[clientId];
+    if (previous && ((Number.isInteger(seq) && Number.isInteger(previous.seq) && seq < previous.seq)
+        || (!Number.isInteger(seq) && previous.state !== "accepted" && stateName === "accepted"))) return;
+    if (previous && ["interrupt_uncertain", "resend_available"].includes(previous.state) && stateName === "submitted") return;
+    const inputStates = Object.freeze({
+      ...chat.inputStates, [clientId]: Object.freeze({ state: stateName, detail, seq: seq ?? previous?.seq ?? null }),
+    });
+    state = { ...state, chat: Object.freeze({ ...chat, inputStates }) };
+  }, ["chat"]);
+}
+// The durable assignment can follow acceptance, whose provisional turn may
+// differ from the turn in which the input is actually delivered.
+function assignChatInputTurn(clientId, turn) {
+  if (!clientId || !Number.isInteger(turn)) return;
+  commit(() => {
+    const chat = state.chat;
+    let input = null;
+    let turns = chat.turns.map((t) => {
+      if (t.turn === turn) return t;
+      if (t.clientId === clientId && t.user) {
+        input = { blocks: t.user, at: t.startedAt };
+        return Object.freeze({ ...t, user: null, clientId: null, complete: t.complete || t.segments.length === 0 });
+      }
+      const segment = t.segments.find((s) => s.kind === "user" && s.clientId === clientId);
+      if (!segment) return t;
+      input = { blocks: segment.blocks, at: segment.at };
+      return Object.freeze({ ...t, segments: Object.freeze(t.segments.filter((s) => s !== segment)) });
+    });
+    if (input) {
+      const target = ensureTurn({ ...chat, turns }, turn);
+      turns = target.turns.map((t, i) => {
+        if (i !== target.idx) return t;
+        if (!t.user) return Object.freeze({ ...t, user: input.blocks, clientId, startedAt: input.at });
+        if (t.clientId === clientId || t.segments.some((s) => s.kind === "user" && s.clientId === clientId)) return t;
+        const segment = Object.freeze({ kind: "user", blocks: input.blocks, clientId, at: input.at });
+        return Object.freeze({ ...t, segments: Object.freeze([...t.segments, segment]) });
+      });
+    }
+    state = { ...state, chat: Object.freeze({
+      ...chat, turns: Object.freeze(turns), inputTurns: Object.freeze({ ...chat.inputTurns, [clientId]: turn }),
+    }) };
+  }, ["chat"]);
+}
+function unbindChatInput(clientId) {
+  if (!clientId) return;
+  commit(() => {
+    const chat = state.chat;
+    let input = chat.unboundInputs[clientId] || null;
+    const turns = chat.turns.map((t) => {
+      if (t.clientId === clientId && t.user) {
+        input = { clientId, blocks: t.user, at: t.startedAt };
+        return Object.freeze({ ...t, user: null, clientId: null, complete: t.complete || t.segments.length === 0 });
+      }
+      const segment = t.segments.find((s) => s.kind === "user" && s.clientId === clientId);
+      if (!segment) return t;
+      input = { clientId, blocks: segment.blocks, at: segment.at };
+      return Object.freeze({ ...t, segments: Object.freeze(t.segments.filter((s) => s !== segment)) });
+    });
+    state = { ...state, chat: Object.freeze({
+      ...chat, turns: Object.freeze(turns),
+      unboundInputs: Object.freeze({ ...chat.unboundInputs, [clientId]: input || { clientId, blocks: null, at: null } }),
+    }) };
+  }, ["chat"]);
+}
+
+
+function acceptPendingChatUserTurn(clientId) {
+  changePending(clientId, () => ({ state: "accepted" }));
+}
+function addChatRestoredInput(turn, seq, blocks, details = {}) {
+  commit(() => {
+    const chat = state.chat;
+    if (seq != null && chat.turns.some((t) =>
+      t.segments.some((s) => s.kind === "restored" && s.seq === seq))) return;
+    const target = ensureTurn(chat, Number.isInteger(turn) ? turn : 0);
+    const turns = target.turns.map((t, i) => i === target.idx
+      ? Object.freeze({ ...t, segments: Object.freeze([...t.segments, Object.freeze({ kind: "restored", seq, blocks, details })]) })
+      : t);
+    state = { ...state, chat: Object.freeze({ ...chat, turns: Object.freeze(turns) }) };
+  }, ["chat"]);
+}
+
+function markPendingAcceptanceUncertain(clientId, reason, sessionId = null) {
+  changePending(clientId, () => ({ state: "acceptance_uncertain", reason, sessionId }));
+}
+function markPendingNotAccepted(clientId, reason) {
+  changePending(clientId, () => ({ state: "not_accepted", reason }));
+}
+
+
+
+
 
 // `pendingUser` without the entry for `clientId`, or unchanged when it has
 // none (another tab's message, or one already retired).
@@ -463,18 +564,33 @@ function withoutPending(pendingUser, clientId) {
 // A `user_turn` event: a human-authored turn or an explicitly sourced
 // automatic turn. Its origin is retained beside the blocks through replay.
 function setChatUserTurn(
-  turn, blocks, clientId = null, automationSource = null, redeliveryOf = null, at = null,
+  turn, blocks, clientId = null, automationSource = null, redeliveryOf = null, at = null, delivery = null,
 ) {
   commit(() => {
     const chat = state.chat;
+    if (clientId && Object.hasOwn(chat.unboundInputs, clientId)) {
+      const input = Object.freeze({ clientId, blocks, at });
+      state = { ...state, chat: Object.freeze({
+        ...chat, unboundInputs: Object.freeze({ ...chat.unboundInputs, [clientId]: input }),
+        pendingUser: withoutPending(chat.pendingUser, clientId),
+      }) };
+      return;
+    }
+    turn = chat.inputTurns[clientId] ?? turn;
     const { turns, idx } = ensureTurn(chat, turn);
     const nextTurns = Object.freeze(
-      turns.map((t, i) => (i === idx
-        ? Object.freeze({
+      turns.map((t, i) => {
+        if (i !== idx) return t;
+        if ((delivery === "steer" || delivery === "pending") && t.user && t.clientId !== clientId) {
+          if (t.segments.some((s) => s.kind === "user" && s.clientId === clientId)) return t;
+          const segment = Object.freeze({ kind: "user", blocks, clientId, at: stampOf(at) });
+          return Object.freeze({ ...t, segments: Object.freeze([...t.segments, segment]) });
+        }
+        return Object.freeze({
           ...t, user: blocks, automationSource, redeliveryOf, clientId,
           startedAt: typeof at === "number" ? at : t.startedAt,
-        })
-        : t)),
+        });
+      }),
     );
     const pendingUser = withoutPending(chat.pendingUser, clientId);
     state = { ...state, chat: Object.freeze({ ...chat, turns: nextTurns, pendingUser }) };
@@ -626,23 +742,23 @@ function endChatTurn(
 
 // Old full-turn pages may predate turn_end (or include abandoned queued input).
 // Such input is transcript, never a new running turn.
-function completeChatHistory(turnNumbers) {
+function completeChatHistory(turnNumbers, interrupted = false) {
   commit(() => {
     const chat = state.chat;
     const turns = Object.freeze(chat.turns.map((turn) => (
-      turnNumbers.has(turn.turn) && !turn.complete
-        ? Object.freeze({ ...turn, complete: true }) : turn
+      turnNumbers.has(turn.turn) && (!turn.complete || interrupted)
+        ? Object.freeze({ ...turn, complete: true, stopReason: interrupted ? "interrupted" : turn.stopReason }) : turn
     )));
     state = { ...state, chat: Object.freeze({ ...chat, turns }) };
   }, ["chat"]);
 }
 
 // A turn this tab has just sent, held until the server logs or refuses it.
-function queueChatUserTurn(clientId, blocks) {
+function queueChatUserTurn(clientId, blocks, sessionId = null, durable = false) {
   commit(() => {
     const chat = state.chat;
     const entry = Object.freeze({
-      clientId, blocks, state: "sending", reason: null, resent: false, sentAt: Date.now(),
+      clientId, blocks, sessionId, durable, state: "sending", reason: null, resent: false, sentAt: Date.now(),
     });
     state = {
       ...state,
@@ -851,7 +967,8 @@ function resetChatTurns() {
     state = {
       ...state,
       chat: Object.freeze({
-        ...state.chat, turns: Object.freeze([]), actionResults: Object.freeze([]),
+        ...state.chat, turns: Object.freeze([]), inputStates: Object.freeze({}), inputTurns: Object.freeze({}),
+        unboundInputs: Object.freeze({}), actionResults: Object.freeze([]),
       }),
     };
   }, ["chat"]);
@@ -1046,6 +1163,13 @@ export const store = Object.freeze({
   setPaused,
   setChatUserTurn,
   setChatInputState,
+  setChatDelivery,
+  assignChatInputTurn,
+  unbindChatInput,
+  acceptPendingChatUserTurn,
+  addChatRestoredInput,
+  markPendingAcceptanceUncertain,
+  markPendingNotAccepted,
   appendChatTextDelta,
   appendChatThinkingDelta,
   addChatTurnError,

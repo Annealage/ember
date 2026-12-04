@@ -64,7 +64,15 @@ from .http.routes_review import register_review_routes
 from .http.routes_session import register_session_routes
 from .http.routes_settings import register_settings_routes
 from .http.static import register_agent_static_routes
-from .http.ws import host_is_allowed, ping_forever, refusal, register_ws, submit_internal_turn
+from .http.ws import (
+    host_is_allowed,
+    ping_forever,
+    recover_durable,
+    refusal,
+    register_ws,
+    submit_internal_turn,
+    withdraw_durable,
+)
 from .identity import HOSTED_OPERATIONS, BrowserAuth, HostedVerifier, check_bind
 from .review.watcher import ReviewWatcher
 from .session import secret_paths
@@ -680,15 +688,42 @@ def create_app(
     # is up. Everything else unfinished was running, so it is ended as
     # interrupted and never replayed. Jobs replay nothing: a turn there
     # runs under a delegation that expires with its session.
-    undelivered = {} if runtime == "job" else dict(event_log.undelivered_turns)
+    durable_resident = (
+        runtime == "resident"
+        and session_id is not None
+        and settings.get("backend") == "omp"
+        and not external_agents
+    )
+    pending_only_turns = set()
+    if durable_resident:
+        from .session.events import read_records
+        from .session.inbox import Inbox
+
+        inputs = Inbox._index(read_records(event_log._path))
+        pending_only_turns = {entry[5] for entry in inputs.values() if entry[2] == "pending"} - {
+            entry[5] for entry in inputs.values() if entry[2] != "pending"
+        }
+    undelivered = (
+        {}
+        if runtime == "job"
+        else {
+            turn: wire
+            for turn, wire in event_log.undelivered_turns
+            if wire.get("delivery") != "pending"
+        }
+    )
     redeliveries = []
     for turn in () if runtime == "job" else event_log.unfinished_turns:
+        if turn in pending_only_turns:
+            continue
         if turn in undelivered:
             event_log.append(TurnEnd(turn=turn, stop_reason="redelivered", cost_usd=None))
             redeliveries.append((turn, undelivered[turn]))
         else:
             event_log.append(TurnEnd(turn=turn, stop_reason="interrupted", cost_usd=None))
     registry = ViewerRegistry(event_log=event_log, on_presence=_presence)
+    if durable_resident:
+        registry.enable_ordered_events()
     registry.hosted_feed = feed
     # The tool layer's view of the browser, and the holder of the human's pause
     # switch. Built here rather than by the session factory because both halves
@@ -706,6 +741,11 @@ def create_app(
         publish=_event_publisher(registry, event_log),
         turn=event_log.last_turn,
     )
+    bus.durable_enabled = durable_resident
+    if durable_resident:
+        bus.durable_inbox = Inbox(
+            event_log, sessions.state_dir(state_project_dir) / "pending", session_id
+        )
     bus.remote_action_context = lambda: {
         "project_id": str(Path(serve_dir).resolve()),
         "source_manifest": remote_actions.UNKNOWN,
@@ -892,6 +932,14 @@ def create_app(
                 ),
             )
             session = ExternalAgentSession(publish, bus.broker)
+        if session is not None:
+            bus.durable_enabled = durable_resident and callable(
+                getattr(session, "submit_durable_input", None)
+            )
+            if bus.durable_enabled:
+                session.durable_input_mode = True
+                if getattr(session, "_resume", None):
+                    session._strict_resume = True
         if runtime == "job" and session is not None:
             session.send_guard = lambda: hosted_authority.checker(bus)
             if bus.hosted_worker is not None:
@@ -2122,6 +2170,9 @@ class AgentHolder:
         reopens it; only ``launch`` does. Job authority is invalidated before
         waiting for the holder lock. Returns the turns it interrupted (possibly
         none), or ``None`` when there was no live session to end."""
+        if getattr(self.bus, "durable_enabled", False):
+            self.bus._durable_stopping = True
+            await withdraw_durable(self.bus, self._registry)
         fenced_session = self.session
         stop = None
         if getattr(self.bus, "runtime", "resident") == "job":
@@ -2132,6 +2183,8 @@ class AgentHolder:
             if getattr(self.bus, "runtime", "resident") == "job" and session is not fenced_session:
                 stop = hosted_authority.interrupt(self.bus, session)
             if self._stopped or self.closed or session is None:
+                if getattr(self.bus, "durable_enabled", False):
+                    self.bus._durable_stopping = False
                 return None
             start = self._start_task
             self._start_task = None
@@ -2147,12 +2200,16 @@ class AgentHolder:
                 except Exception:
                     # The stop callback permanently fences on uncertainty.
                     pass
+            if getattr(self.bus, "durable_enabled", False):
+                await session.stop_for_revocation()
             await _end_session(start, session)
             self._release_lock()
             interrupted = sorted(self._turns)
             _end_unfinished_turns(self._publish, self._turns)
             self._turns.clear()
             # In-flight authority was invalidated before backend shutdown.
+        if getattr(self.bus, "durable_enabled", False):
+            self.bus._durable_stopping = False
         self._note_change()
         return interrupted
 
@@ -2239,6 +2296,8 @@ class AgentHolder:
         if self._started:
             raise RuntimeError("this app has already been started")
         self._started = True
+        if getattr(self.bus, "durable_enabled", False):
+            await recover_durable(self.bus, self._registry)
         # A session opened already (an app built closed, reached by a request
         # before this ran) was started when it was opened.
         if self.session is not None and self._start_task is None:
@@ -2314,6 +2373,14 @@ class AgentHolder:
             # spent waiting on WebSocket handlers that would never return on
             # their own.
             await self._registry.close_all()
+            if getattr(self.bus, "durable_inbox", None) is not None:
+                for name in ("_accept_reconcile_task", "_interrupt_reconcile_task"):
+                    task = getattr(self.bus, name, None)
+                    if task is not None:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                await self._registry.close_ordered_events()
+                await self.bus.durable_inbox.close()
         finally:
             self._note_change()
             await self._run_on_stop()

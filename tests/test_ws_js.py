@@ -51,7 +51,7 @@ const { initWs } = await import(pathToFileURL(process.argv[2]).href);
 const paused = [];
 const agent = [];
 const refetches = [];
-initWs({
+const controller = initWs({
   onEvent: { models_changed: () => refetches.push("models") },
   onPaused: (v) => paused.push(v),
   onAgentEvent: (event, meta) => agent.push([event.kind, event.text || null, meta.replayed]),
@@ -70,7 +70,9 @@ const delta = (seq, text) => event(seq, { kind: "text_delta", turn: 1, text });
 let ws = sockets[0];
 ws.open();
 out.firstHello = ws.sent[0];
+out.beforeFirstServerHello = controller.send({ type: "turn", blocks: [], client_id: "early" });
 ws.deliver(hello(4, "s1", false));
+out.afterFirstServerHello = controller.send({ type: "turn", blocks: [], client_id: "ready" });
 ws.deliver(event(1, { kind: "pause_changed", paused: true }));
 ws.deliver(event(2, { kind: "models_changed" }));
 ws.deliver(delta(3, "Hel"));
@@ -91,7 +93,9 @@ await new Promise((r) => setTimeout(r, 1200));
 ws = sockets[1];
 ws.open();
 out.sameSessionHello = { last_seq: ws.sent[0].last_seq, session_id: ws.sent[0].session_id };
+out.beforeReconnectHello = controller.send({ type: "turn", blocks: [], client_id: "early-reconnect" });
 ws.deliver(hello(7, "s1", false));
+out.afterReconnectHello = controller.send({ type: "turn", blocks: [], client_id: "ready-reconnect" });
 
 // The server comes back on another session with a longer log: it answers
 // from the start, and the page takes that replay rather than dropping it as
@@ -105,10 +109,15 @@ agent.length = 0;
 ws.deliver(hello(40, "s2", false));
 ws.deliver(delta(1, "other"));
 out.otherSessionReplay = agent.slice();
+ws.deliver({ type: "input_state", client_id: "c1", state: "accepted", seq: 2 });
+out.inputStateFrame = agent[agent.length - 1];
+ws.deliver({ type: "input_restored", blocks: [{ type: "text", text: "queued" }] });
+out.inputRestoredFrame = agent[agent.length - 1];
 
 const restricted = initWs({ indicator: null, allowModelChange: false });
 const restrictedSocket = sockets[3];
 restrictedSocket.open();
+restrictedSocket.deliver(hello(0, "restricted", false));
 out.restrictedModelSend = restricted.send({ type: "set_model", model: "wrong" });
 out.restrictedPauseSend = restricted.send({ type: "pause", paused: true });
 out.restrictedFrames = restrictedSocket.sent.map((frame) => frame.type);
@@ -126,6 +135,18 @@ def observed(tmp_path_factory):
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
+
+
+def test_input_state_ack_is_forwarded_to_chat(observed):
+    assert observed["inputStateFrame"] == ["input_state", None, False]
+    assert observed["inputRestoredFrame"] == ["input_restored", None, False]
+
+
+def test_user_frames_wait_for_each_server_hello(observed):
+    assert observed["beforeFirstServerHello"] is False
+    assert observed["afterFirstServerHello"] is True
+    assert observed["beforeReconnectHello"] is False
+    assert observed["afterReconnectHello"] is True
 
 
 def test_a_first_hello_offers_no_position(observed):

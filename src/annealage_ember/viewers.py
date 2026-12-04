@@ -23,6 +23,7 @@ import inspect
 import json
 import re
 import sys
+from collections import deque
 from typing import Any, Dict, Optional
 
 from . import product, protocol
@@ -198,6 +199,41 @@ class ViewerRegistry:
         self._primary: Optional[_Connection] = None
         self._pending: Dict[str, tuple] = {}  # call_id -> (future, _Connection)
         self._next_call_id = 1
+        self._ordered_events = None
+        self._ordered_task = None
+
+    def enable_ordered_events(self):
+        """Publish log events in append order, after their durability barriers."""
+        self._ordered_events = deque()
+        self._event_log.publication_observers.append(self._queue_ordered_event)
+
+    async def close_ordered_events(self):
+        if self._ordered_events is None:
+            return
+        self._event_log.publication_observers.remove(self._queue_ordered_event)
+        task, self._ordered_task = self._ordered_task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _queue_ordered_event(self, seq, wire, gate):
+        self._ordered_events.append((seq, wire, gate))
+        if self._ordered_task is None or self._ordered_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._ordered_task = loop.create_task(self._publish_ordered_events())
+
+    async def _publish_ordered_events(self):
+        while self._ordered_events:
+            seq, wire, gate = self._ordered_events[0]
+            if gate is not None and not await asyncio.shield(gate):
+                await self.close_all(code=1011, reason="durable event storage failed")
+                await self._event_log.await_publication_recovery()
+            if wire.get("kind") != "input_sent":
+                await self._broadcast_frame(build_event(seq, wire))
+            self._ordered_events.popleft()
 
     # -- connection lifecycle -------------------------------------------------
 
@@ -400,6 +436,11 @@ class ViewerRegistry:
         own caller sees them resolved by the time it returns rather than
         racing a background task it has no handle to.
         """
+        if self._ordered_events is not None and frame.get("type") == "event":
+            return
+        await self._broadcast_frame(frame)
+
+    async def _broadcast_frame(self, frame):
         overflow_closes = []
         for conn in list(self._connections.values()):
             closer = await self._enqueue(conn, frame)

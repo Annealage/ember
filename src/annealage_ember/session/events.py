@@ -309,13 +309,49 @@ class EventLog:
         #: Optional hosted-feed consumers receive (seq, envelope) only for
         #: validated producer classes. This hook is not a durable sink.
         self.hosted_feed_observers: list = []
+        #: Synchronous, append-ordered delivery to a serial publisher. The
+        #: optional gate resolves only when a durable append is safe to expose.
+        self.publication_observers: list = []
+        self.close_observers: list = []
+        self._durable_gates: dict = {}
+        self._durable_ready = asyncio.Event()
+        self._durable_ready.set()
         self._request_usage: dict = {}
         #: The ``client_id`` of every ``user_turn`` in this session's log, for
         #: ``has_user_turn``; kept by ``_index_history``.
         self._user_turn_ids: set = set()
+        # A partial append must not be followed by another record in this
+        # process. Reopening repairs the incomplete final line first.
+        self._append_failed = False
+        if self._path is not None and self._path.exists():
+            self._repair_tail()
         if self._path is not None:
             self._seq = self._recover_seq()
             self._fd = os.open(str(self._path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+
+    def _repair_tail(self) -> None:
+        """Discard an incomplete final record before indexing or appending."""
+        with open(self._path, "r+b") as f:
+            f.seek(0, os.SEEK_END)
+            end = f.tell()
+            if not end:
+                return
+            f.seek(end - 1)
+            if f.read(1) == b"\n":
+                return
+            pos = end
+            while pos:
+                size = min(pos, 65536)
+                pos -= size
+                f.seek(pos)
+                chunk = f.read(size)
+                newline = chunk.rfind(b"\n")
+                if newline >= 0:
+                    pos += newline + 1
+                    break
+            f.truncate(pos)
+            f.flush()
+            os.fsync(f.fileno())
 
     def _recover_seq(self) -> int:
         """The highest seq already written to ``self._path``, or 0, noting
@@ -427,6 +463,8 @@ class EventLog:
         point in the stream a freshly connected client is starting from,
         with nothing before it to replay.
         """
+        if self._durable_gates:
+            return min(self._durable_gates) - 1
         return self._seq
 
     def has_user_turn(self, client_id) -> bool:
@@ -490,7 +528,7 @@ class EventLog:
         self.last_turn = last_turn
         self._user_turn_ids = ids
 
-    def append(self, event) -> int:
+    def append(self, event, *, wire_override=None, durable=False) -> int:
         """Assign the next seq to ``event`` and record it. Returns that seq.
 
         ``event`` is anything with a ``to_wire()`` method returning a
@@ -498,7 +536,9 @@ class EventLog:
         this module has no other dependency on that class, so a caller
         with some other object shaped the same way works identically.
         """
-        wire = event.to_wire()
+        wire = event.to_wire() if wire_override is None else wire_override
+        if self._append_failed:
+            raise OSError("event log append failed; reopen to repair its tail")
         if wire.get("kind") == "request_usage":
             event_id = wire.get("event_id")
             if isinstance(event_id, str):
@@ -511,18 +551,35 @@ class EventLog:
                             % event_id
                         )
                     return previous_seq
-                self._request_usage[event_id] = (_usage_identity(wire), self._seq + 1)
-        self._seq += 1
-        seq = self._seq
-        self._ring.append((seq, wire))
+        seq = self._seq + 1
         if self._fd is not None:
             line = (json.dumps({"seq": seq, "event": wire}) + "\n").encode("utf-8")
-            os.write(self._fd, line)
+            try:
+                view = memoryview(line)
+                while view:
+                    written = os.write(self._fd, view)
+                    if written <= 0:
+                        raise OSError("short event log write")
+                    view = view[written:]
+            except OSError:
+                self._append_failed = True
+                raise
             offset = self._file_size
             self._file_size += len(line)
         else:
             offset = 0
+        self._seq = seq
+        if wire.get("kind") == "request_usage" and isinstance(wire.get("event_id"), str):
+            self._request_usage[wire["event_id"]] = (_usage_identity(wire), seq)
+        self._ring.append((seq, wire))
         self._index_history(seq, wire, offset)
+        gate = None
+        if durable:
+            gate = asyncio.get_running_loop().create_future()
+            self._durable_gates[seq] = gate
+            self._durable_ready.clear()
+        for observe in self.publication_observers:
+            observe(seq, wire, gate)
         for observe in self.observers:
             try:
                 observe(wire)
@@ -543,6 +600,27 @@ class EventLog:
                                 "warning: a hosted feed observer failed: %r\n" % (exc,)
                             )
         return seq
+
+    def durable_result(self, through: int, success: bool) -> None:
+        """Resolve publication gates covered by an off-loop fsync barrier."""
+        for seq, gate in list(self._durable_gates.items()):
+            if seq <= through:
+                if not gate.done():
+                    gate.set_result(success)
+                if success:
+                    del self._durable_gates[seq]
+        if not self._durable_gates:
+            self._durable_ready.set()
+
+    @property
+    def durable_pending(self) -> bool:
+        """Whether replay could expose an input not yet confirmed durable."""
+        return bool(self._durable_gates)
+
+    async def await_publication_recovery(self) -> None:
+        """Wait until pending or failed durable appends are safe for replay."""
+        while self._durable_gates:
+            await self._durable_ready.wait()
 
     def _index_history(self, seq: int, event: dict, offset: int) -> None:
         kind = event.get("kind")
@@ -599,6 +677,10 @@ class EventLog:
 
     def history_pending(self, compaction_after=None) -> HistoryPage:
         """A pending-only snapshot when a transcript read is unavailable."""
+        if self._durable_gates:
+            # Its index includes uncommitted changes; do not expose any of
+            # that derived state to a pending-only fallback.
+            return HistoryPage([], None, False, self.current_seq)
         records = list(self._pending_history.values())
         marker = self._compaction_marker
         if compaction_after is not None and marker is not None and marker[0] > compaction_after:
@@ -621,6 +703,7 @@ class EventLog:
         indivisible group and may make a page larger than the requested limit.
         Everything needed to read is captured before the first await.
         """
+        await self.await_publication_recovery()
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("history limit must be an integer from 1 to 50")
         through = self._seq
@@ -749,7 +832,8 @@ class EventLog:
         """What a replay from ``last_seq`` is made of, fixed at one moment:
         nothing here waits, so the ring copy, the file's bound and
         ``through`` all describe the same point in the stream."""
-        if last_seq is None or last_seq < 0 or last_seq > self._seq:
+        through = self.current_seq
+        if last_seq is None or last_seq < 0 or last_seq > through:
             # A last_seq higher than any seq this log has issued came from a
             # different run of the log (most likely a new session after a
             # restart, counting up from a lower seq): the client has none of
@@ -757,17 +841,17 @@ class EventLog:
             # than with an empty reply that would read as "already caught
             # up". A negative one is no position at all.
             last_seq = 0
-        ring = [(seq, wire) for seq, wire in self._ring if seq > last_seq]
+        ring = [(seq, wire) for seq, wire in self._ring if last_seq < seq <= through]
         # The first seq the ring can answer for; with an empty ring, the next
         # one to be issued.
-        oldest = self._ring[0][0] if self._ring else self._seq + 1
+        oldest = min(self._ring[0][0], through + 1) if self._ring else through + 1
         # Past the ring's reach, everything between last_seq and oldest fell
         # off it (or was written by an earlier process). It is not silently
         # skippable: it comes from the file, and whatever the file cannot
         # supply is reported rather than handed over as a history with a
         # hole in it.
         before = oldest if last_seq < oldest - 1 else None
-        return _ReplayPlan(after=last_seq, before=before, ring=ring, through=self._seq)
+        return _ReplayPlan(after=last_seq, before=before, ring=ring, through=through)
 
     def _read_between(self, after: int, before: int) -> "_ReplayGap":
         """The file's records with ``after < seq < before``, coalesced, and
@@ -802,6 +886,8 @@ class EventLog:
         descriptor number the OS may since have reissued to something
         else entirely.
         """
+        for observe in self.close_observers:
+            observe()
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None

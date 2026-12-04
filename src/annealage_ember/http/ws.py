@@ -26,9 +26,12 @@ would answer questions an unauthenticated caller should not be able to ask.
 """
 
 import asyncio
+import hashlib
 import json
 import sys
 import time
+import uuid
+from pathlib import Path
 
 from microdot import Response
 from microdot.websocket import WebSocket, WebSocketError, websocket_upgrade
@@ -75,6 +78,9 @@ _HOSTED_FRAME_OPS = {
     "hello": "project.read",
     "history": "project.read",
     "turn": "project.exec",
+    "resend": "project.exec",
+    "withdraw": "project.exec",
+    "input_status": "project.exec",
     "interrupt": "project.exec",
     "result": "project.exec",
     "error": "project.exec",
@@ -152,6 +158,27 @@ class _GrantSocket:
         elif kind != "ping":
             return
         await self._ws.send(data)
+
+
+def _durable_identity(human, project_dir):
+    """Scope browser drafts to the authenticated principal and actual project."""
+    principal = attribution(human)
+    login = getattr(human, "login", None)
+    principal_key = (
+        "principal:" + principal[0]
+        if principal
+        else "login:" + login
+        if isinstance(login, str) and login
+        else "local-token"
+    )
+    workspace = getattr(human, "workspace_id", None)
+    project = getattr(human, "project_id", None)
+    if isinstance(workspace, str) and workspace and isinstance(project, str) and project:
+        identity = ["hosted", workspace, project]
+    else:
+        identity = ["local", str(Path(project_dir).resolve())]
+    encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return principal_key, hashlib.sha256(encoded).hexdigest()
 
 
 def refusal():
@@ -307,7 +334,15 @@ def register_ws(
             # Capture this alongside the greeting's sequence, before the
             # send can yield to an append. Catchup delivers later changes.
             greeting["compaction"] = event_log.last_compaction
+            greeting["durable_inputs"] = bool(
+                bus is not None and getattr(bus, "durable_enabled", False)
+            )
+            greeting["durable_principal"], greeting["durable_project"] = _durable_identity(
+                human, session_info["cwd"]
+            )
             feed = getattr(registry, "hosted_feed", None)
+            if bus is not None and getattr(bus, "durable_enabled", False):
+                bus.durable_inbox.resume_recovery()
             if feed is not None:
                 greeting["hosted_feed"] = True
             await before_expiry(ws.send(json.dumps(greeting)))
@@ -665,7 +700,9 @@ async def _parse(ws, raw):
 
 #: The frames that need a session, which one reaching an idle-closed app
 #: resumes first.
-_AGENT_FRAMES = frozenset(("turn", "interrupt", "permission", "set_model"))
+_AGENT_FRAMES = frozenset(
+    ("turn", "resend", "withdraw", "input_status", "interrupt", "permission", "set_model")
+)
 
 
 async def _serve_connection(
@@ -747,6 +784,20 @@ async def _serve_connection(
             continue
         bus = getattr(holder, "bus", None)
         job = getattr(bus, "runtime", "resident") == "job"
+        admission = None
+        admission_id = (
+            frame.get("client_id")
+            if kind == "turn"
+            else frame.get("new_client_id")
+            if kind == "resend"
+            else None
+        )
+        if bus is not None and getattr(bus, "durable_enabled", False) and admission_id is not None:
+            admissions = getattr(bus, "_input_admissions", None)
+            if admissions is None:
+                admissions = bus._input_admissions = {}
+            admission = asyncio.get_running_loop().create_future()
+            admissions.setdefault(admission_id, set()).add(admission)
         if not job and bus is not None and kind == "interrupt":
             bus.resident_cancel_generation = getattr(bus, "resident_cancel_generation", 0) + 1
         if job and bus is not None and kind == "interrupt":
@@ -775,20 +826,28 @@ async def _serve_connection(
             holder.enter_activity_frame()
 
         async def execute(frame=frame, kind=kind, turn_is_current=turn_is_current, bus=bus):
-            if kind == "turn" and bus is not None:
+            durable = bus is not None and getattr(bus, "durable_enabled", False)
+            if kind == "turn" and bus is not None and not durable:
                 try:
                     await turn_inbox.wait_for_stop(bus)
                 except Exception:
                     await _refuse(ws, frame.get("client_id"), "the previous stop did not complete")
                     return
-            if kind in _AGENT_FRAMES:
+            if kind in _AGENT_FRAMES and not (
+                durable and kind in ("turn", "resend", "withdraw", "input_status")
+            ):
                 await holder.ensure(retry=True)
-            if kind == "turn" and not turn_is_current():
+                durable = bus is not None and getattr(bus, "durable_enabled", False)
+            if durable:
+                await recover_durable(bus, registry)
+            if kind == "turn" and not durable and not turn_is_current():
                 await _refuse(ws, frame.get("client_id"), _INTERRUPTED)
                 return
             session = holder.session
             current_bus = (
-                holder.bus if (session is not None or getattr(holder, "closed", False)) else None
+                holder.bus
+                if (session is not None or getattr(holder, "closed", False) or durable)
+                else None
             )
             await _dispatch(
                 ws,
@@ -814,13 +873,22 @@ async def _serve_connection(
                 return False
 
         try:
-            if (kind == "turn" and (tracked or hosted)) or (kind == "interrupt" and not job):
+            if (
+                (kind == "turn" and (tracked or hosted))
+                or (
+                    kind in ("turn", "resend", "withdraw", "input_status")
+                    and getattr(bus, "durable_enabled", False)
+                )
+                or (kind == "interrupt" and not job)
+            ):
 
                 async def background_turn(
                     tracked=tracked,
                     local_activity=local_activity,
                     bus=scope_bus,
                     execute=execute,
+                    admission=admission,
+                    admission_id=admission_id,
                 ):
                     try:
                         await execute()
@@ -829,6 +897,13 @@ async def _serve_connection(
                             holder.leave_activity_frame()
                         if tracked:
                             hosted_authority.leave_frame(bus)
+                        if admission is not None:
+                            pending = bus._input_admissions.get(admission_id, set())
+                            pending.discard(admission)
+                            if not pending:
+                                bus._input_admissions.pop(admission_id, None)
+                            if not admission.done():
+                                admission.set_result(None)
 
                 task = asyncio.ensure_future(background_turn())
                 if kind == "interrupt" and bus is not None:
@@ -986,6 +1061,98 @@ async def _dispatch(
         seq = event_log.append(event)
         await asyncio.ensure_future(registry.broadcast(protocol.build_event(seq, event.to_wire())))
         return
+    durable = (
+        getattr(bus, "durable_inbox", None) if getattr(bus, "durable_enabled", False) else None
+    )
+    if durable is not None and kind == "input_status":
+        durable.resume_recovery()
+        try:
+            while True:
+                admissions = tuple(
+                    getattr(bus, "_input_admissions", {}).get(frame["client_id"], ())
+                )
+                if not admissions:
+                    break
+                await asyncio.gather(*(asyncio.shield(item) for item in admissions))
+            await durable.log.await_publication_recovery()
+            async with bus.turn_submission_lock:
+                status = await durable.status(frame["client_id"])
+                if status is None:
+                    response = protocol.build_input_state(
+                        frame["client_id"],
+                        "acceptance_uncertain",
+                        reason="The input is not in the log; an earlier connection may still deliver it.",
+                    )
+                else:
+                    original, state, turn, bound, reason, seq = status
+                    response = protocol.build_input_state(
+                        frame["client_id"],
+                        "accepted" if state in ("pending", "sent") else state,
+                        seq,
+                        reason,
+                    )
+                    response.update(
+                        turn=turn if bound and turn is not None else original["turn"],
+                        blocks=original["blocks"],
+                        unbound=bound and turn is None,
+                    )
+                    if frame["client_id"] in getattr(bus, "_interrupt_uncertain", set()):
+                        response["interrupt_uncertain"] = True
+                    if frame["client_id"] in getattr(bus, "_resend_available", set()):
+                        response["resend_available"] = True
+                await ws.send(json.dumps(response))
+        except OSError:
+            await ws.send(
+                json.dumps(
+                    protocol.build_input_state(
+                        frame["client_id"],
+                        "acceptance_uncertain",
+                        reason="Storage is unavailable; acceptance cannot yet be confirmed.",
+                    )
+                )
+            )
+        return
+    if durable is not None and kind in ("resend", "withdraw"):
+        async with bus.turn_submission_lock:
+            found = await durable.lookup(frame["client_id"])
+            if found is None:
+                await _refuse(
+                    ws,
+                    frame.get("new_client_id", frame["client_id"]),
+                    "input not found in this session",
+                )
+                return
+            original, state = found
+            if kind == "withdraw":
+                if state != "pending":
+                    await _refuse(ws, frame["client_id"], "only a pending input can be withdrawn")
+                    return
+                seq = await durable.outcome(frame["client_id"], "input_withdrawn")
+                event = {"kind": "input_withdrawn", "client_id": frame["client_id"]}
+                await registry.broadcast(protocol.build_event(seq, event))
+                await ws.send(
+                    json.dumps(protocol.build_input_state(frame["client_id"], "withdrawn", seq))
+                )
+                return
+            if state not in ("delivery_uncertain", "submitted", "withdrawn") and not (
+                state == "sent"
+                and frame["client_id"] in getattr(bus, "_interrupt_uncertain", set())
+            ):
+                await _refuse(ws, frame["new_client_id"], "this input cannot be resent")
+                return
+            if (
+                state == "submitted"
+                and frame["client_id"] not in getattr(bus, "_interrupt_uncertain", set())
+                and frame["client_id"] not in getattr(bus, "_resend_available", set())
+                and not await durable.submission_interrupted(frame["client_id"])
+            ):
+                await _refuse(ws, frame["new_client_id"], "the submitted input was not interrupted")
+                return
+        frame = {"type": "turn", "blocks": original["blocks"], "client_id": frame["new_client_id"]}
+        kind = "turn"
+    if durable is not None and kind == "turn":
+        await _accept_durable(ws, conn, registry, bus, frame)
+        return
     if kind in _AGENT_FRAMES:
         if session is None:
             # Viewer-only: the frames are still defined and validated so one
@@ -1021,8 +1188,36 @@ async def _dispatch(
             return
         try:
             if kind == "interrupt":
-                await turn_inbox.stop_for(bus, _INTERRUPTED)
-                await session.interrupt()
+                if durable is None:
+                    await turn_inbox.stop_for(bus, _INTERRUPTED)
+                    await session.interrupt()
+                else:
+                    async with _input_boundary(bus):
+                        turn = bus.turn
+                        ident = await _interrupt_intent(durable, turn)
+                        restored = await session.interrupt()
+                        if not restored:
+                            await _recover_interrupts(bus)
+                        else:
+                            entries = []
+                            for queue, messages in (
+                                ("steering", restored.steering),
+                                ("follow_up", restored.follow_up),
+                            ):
+                                for item in messages:
+                                    blocks = []
+                                    if item.text:
+                                        blocks.append({"type": "text", "text": item.text})
+                                    blocks.extend(item.images or ())
+                                    entries.append({"queue": queue, "blocks": blocks})
+                            await _complete_interrupt(
+                                durable,
+                                ident,
+                                turn,
+                                entries,
+                                images_dropped=bool(getattr(restored, "images_dropped", False)),
+                                truncated=bool(getattr(restored, "truncated", False)),
+                            )
             elif kind == "set_model":
                 await session.set_model(frame["model"])
             else:
@@ -1057,6 +1252,10 @@ async def _dispatch(
                 )
             )
         except Exception as exc:
+            if kind == "interrupt" and durable is not None:
+                task = getattr(bus, "_interrupt_reconcile_task", None)
+                if task is None or task.done():
+                    bus._interrupt_reconcile_task = asyncio.create_task(_reconcile_interrupt(bus))
             # A session that fails must not take the socket with it: the viewer
             # half of this page keeps working whatever the agent does.
             sys.stderr.write("warning: session could not handle a %s frame: %r\n" % (kind, exc))
@@ -1143,6 +1342,388 @@ async def submit_internal_turn(
         hosted_authority.FENCE.reset(fence)
         hosted_authority.GENERATION.reset(generation)
         hosted_authority.leave_frame(bus)
+
+
+async def _interrupt_intent(store, turn):
+    from ..session.inbox import _WireEvent
+
+    async with store._lock:
+        inputs = await store._get_index()
+        affected = [
+            client_id
+            for client_id, entry in inputs.items()
+            if entry[2] in ("sent", "submitted") and (entry[5] == turn or entry[5] is None)
+        ]
+        ident = uuid.uuid4().hex
+        event = {
+            "kind": "input_interrupt_intent",
+            "interrupt_id": ident,
+            "turn": turn,
+            "client_ids": affected,
+        }
+        store.log.append(_WireEvent(event), durable=True)
+        await store._sync()
+        return ident
+
+
+async def _complete_interrupt(
+    store, ident, turn, entries, *, images_dropped=False, truncated=False
+):
+    from ..session.inbox import _WireEvent
+
+    event = {
+        "kind": "input_restored"
+        if entries or images_dropped or truncated
+        else "input_interrupt_complete",
+        "interrupt_id": ident,
+        "turn": turn,
+    }
+    if event["kind"] == "input_restored":
+        event.update(entries=entries, images_dropped=images_dropped, truncated=truncated)
+    async with store._lock:
+        store.log.append(_WireEvent(event), durable=True)
+        await store._sync()
+
+
+async def _recover_interrupts(bus, *, session_lost=False):
+    from ..session.events import read_records
+    from ..session.inbox import _WireEvent
+
+    store = bus.durable_inbox
+    async with store._lock:
+        records = await asyncio.to_thread(lambda: list(read_records(store.log._path)))
+        pending = {}
+        uncertain = set()
+        resendable = set()
+        for record in records:
+            event = record["event"]
+            kind = event.get("kind")
+            ident = event.get("interrupt_id")
+            if kind == "input_interrupt_intent":
+                pending[ident] = event
+            elif kind in ("input_restored", "input_interrupt_complete"):
+                pending.pop(ident, None)
+            elif kind == "input_interrupt_uncertain":
+                uncertain.add(event.get("client_id"))
+            elif kind == "input_resend_available":
+                resendable.add(event.get("client_id"))
+        for ident, intent in pending.items():
+            for client_id in intent.get("client_ids", ()):
+                if client_id not in uncertain:
+                    store.log.append(
+                        _WireEvent(
+                            {
+                                "kind": "input_interrupt_uncertain",
+                                "client_id": client_id,
+                                "interrupt_id": ident,
+                                "turn": intent.get("turn"),
+                            }
+                        ),
+                        durable=True,
+                    )
+                    uncertain.add(client_id)
+            store.log.append(
+                _WireEvent(
+                    {
+                        "kind": "input_interrupt_complete",
+                        "interrupt_id": ident,
+                        "turn": intent.get("turn"),
+                    }
+                ),
+                durable=True,
+            )
+            await store._sync()
+        if session_lost:
+            inputs = await store._get_index()
+            for client_id, entry in inputs.items():
+                if entry[2] == "submitted" and entry[5] is None and client_id not in resendable:
+                    store.log.append(
+                        _WireEvent(
+                            {
+                                "kind": "input_resend_available",
+                                "client_id": client_id,
+                                "reason": "session_lost",
+                            }
+                        ),
+                        durable=True,
+                    )
+                    resendable.add(client_id)
+            if store.log.durable_pending:
+                await store._sync()
+        bus._interrupt_uncertain = uncertain
+        bus._resend_available = resendable
+
+
+async def _reconcile_interrupt(bus):
+    await bus.durable_inbox.log.await_publication_recovery()
+    await _recover_interrupts(bus)
+
+
+async def _reconcile_failed_accept(bus, registry):
+    await bus.durable_inbox.log.await_publication_recovery()
+    async with bus.turn_submission_lock:
+        if getattr(bus, "_durable_stopping", False):
+            return
+        while bus._uncertain_accepts:
+            client_id = next(iter(bus._uncertain_accepts))
+            found = await bus.durable_inbox.lookup(client_id)
+            if found is not None and found[1] == "pending":
+                _queue_durable(bus, registry, found[0])
+            elif found is None:
+                await registry.broadcast(
+                    protocol.build_input_state(
+                        client_id,
+                        "acceptance_uncertain",
+                        reason="The input is not in the log; an earlier connection may still deliver it.",
+                    )
+                )
+            bus._uncertain_accepts.discard(client_id)
+
+
+async def _accept_durable(ws, conn, registry, bus, frame):
+    client_id = frame.get("client_id")
+    if client_id is None:
+        await _refuse(ws, None, "durable inputs require a client_id")
+        return
+    async with bus.turn_submission_lock:
+        if getattr(bus, "_durable_stopping", False):
+            await _refuse(ws, client_id, "the agent is stopping; this input was not accepted")
+            return
+        session = bus.agent_holder.session
+        if session and getattr(session, "_running", False):
+            turn = bus.turn
+        else:
+            turn = bus.turn + 1
+        who = attribution(conn.human)
+        event = UserTurn(
+            turn=turn,
+            blocks=frame["blocks"],
+            client_id=client_id,
+            viewer=conn.tab_id,
+            by=_login(conn),
+            principal_id=who[0] if who else None,
+            display=who[1] if who else None,
+        )
+        try:
+            seq, created, should_queue = await bus.durable_inbox.accept(event)
+        except OSError:
+            if not hasattr(bus, "_uncertain_accepts"):
+                bus._uncertain_accepts = set()
+            bus._uncertain_accepts.add(client_id)
+            task = getattr(bus, "_accept_reconcile_task", None)
+            if task is None or task.done():
+                bus._accept_reconcile_task = asyncio.create_task(
+                    _reconcile_failed_accept(bus, registry)
+                )
+            await ws.send(
+                json.dumps(
+                    protocol.build_input_state(
+                        client_id,
+                        "acceptance_uncertain",
+                        reason="Acceptance could not be confirmed; reconnect to reconcile before resending.",
+                    )
+                )
+            )
+            return
+        original, _ = await bus.durable_inbox.lookup(client_id)
+        if should_queue:
+            _queue_durable(bus, registry, original)
+        if created:
+            wire = event.to_wire()
+            wire["delivery"] = "pending"
+            await registry.broadcast(protocol.build_event(seq, wire))
+        if created and getattr(bus.agent_holder, "_cancelled", False):
+            asyncio.create_task(bus.agent_holder.launch())
+        acknowledgement = protocol.build_input_state(client_id, "accepted", seq)
+        acknowledgement.update(turn=original["turn"], blocks=original["blocks"])
+        await ws.send(json.dumps(acknowledgement))
+
+
+def _input_boundary(bus):
+    lock = getattr(bus, "_durable_input_boundary", None)
+    if lock is None:
+        lock = bus._durable_input_boundary = asyncio.Lock()
+    return lock
+
+
+class _InputHeld(Exception):
+    pass
+
+
+class _InputWithdrawn(Exception):
+    pass
+
+
+def _queue_durable(bus, registry, wire):
+    client_id = wire["client_id"]
+    inbox = turn_inbox.for_bus(bus)
+    if inbox.has(client_id):
+        return
+
+    async def attempt():
+        holder = bus.agent_holder
+        await holder.ensure(retry=True)
+        found = await bus.durable_inbox.lookup(client_id)
+        if found is None:
+            return None
+        if found[1] == "sent":
+            seq = await bus.durable_inbox.outcome(client_id, "input_delivery_uncertain")
+            event = {"kind": "input_delivery_uncertain", "client_id": client_id}
+            await registry.broadcast(protocol.build_event(seq, event))
+            await registry.broadcast(
+                protocol.build_input_state(client_id, "delivery_uncertain", seq)
+            )
+            return None
+        if found[1] != "pending":
+            seq, event = await bus.durable_inbox.settle(client_id)
+            await registry.broadcast(protocol.build_event(seq, event))
+            await registry.broadcast(
+                protocol.build_input_state(client_id, found[1], seq, event.get("reason"))
+            )
+            return None
+        session = holder.session
+        if session is None or session.agent_status() != AGENT_READY:
+            return HOLD
+        send = getattr(session, "submit_durable_input", None)
+        if send is None or not session.durable_input_ready():
+            return HOLD
+        if turn_refusal(session, bus) is not None:
+            return HOLD
+        try:
+            blocks = wire["blocks"]
+            if turn_context.has_context(blocks):
+                blocks = await turn_context.agent_blocks(
+                    blocks, bus=bus, serve_dir=_serve_dir(session, bus)
+                )
+
+            async def before_send():
+                ended = getattr(session, "_agent_end_turns", ())
+                if getattr(session, "_running", False) and getattr(session, "_turn", None) in ended:
+                    await asyncio.sleep(0)
+                    settling = getattr(session, "_turn_settle_task", None)
+                    if settling is not None:
+                        await asyncio.shield(settling)
+                async with bus.turn_submission_lock:
+                    if getattr(holder, "_stopped", False) or getattr(
+                        bus, "_durable_stopping", False
+                    ):
+                        raise _InputWithdrawn()
+                    current = await bus.durable_inbox.lookup(client_id)
+                    if current is None or current[1] != "pending":
+                        raise _InputWithdrawn()
+                    if turn_refusal(session, bus) is not None:
+                        raise _InputHeld()
+                    prefix = []
+                    started = not getattr(session, "_running", False)
+                    if started:
+                        prefix = bus.begin_turn([])
+                    actual_turn = bus.turn
+                    try:
+                        if started:
+                            bound_seq = await bus.durable_inbox.bind_turn(client_id, actual_turn)
+                            binding = {
+                                "kind": "input_turn",
+                                "client_id": client_id,
+                                "turn": actual_turn,
+                            }
+                        else:
+                            bound_seq = await bus.durable_inbox.bind_unbound(client_id)
+                            binding = {"kind": "input_unbound", "client_id": client_id}
+                        await registry.broadcast(protocol.build_event(bound_seq, binding))
+                        await bus.durable_inbox.sent(client_id)
+                    except BaseException:
+                        if started:
+                            bus.abort_unsubmitted_turn(actual_turn)
+                        raise
+                    if not started and not getattr(session, "_running", False):
+                        prefix = bus.begin_turn([])
+                        actual_turn = bus.turn
+                        started = True
+                    if started:
+                        bus.mark_turn_submitted(actual_turn)
+                    return actual_turn, prefix
+
+            await turn_inbox.wait_for_stop(bus)
+            written = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            async with _input_boundary(bus):
+                task = asyncio.create_task(
+                    send(
+                        blocks,
+                        bus.turn,
+                        before_send,
+                        on_written=lambda: loop.call_soon_threadsafe(written.set),
+                    )
+                )
+                write_wait = asyncio.create_task(written.wait())
+                try:
+                    await asyncio.wait((task, write_wait), return_when=asyncio.FIRST_COMPLETED)
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        asyncio.wait((task, write_wait), return_when=asyncio.FIRST_COMPLETED)
+                    )
+                    raise
+                finally:
+                    write_wait.cancel()
+            result = await asyncio.shield(task)
+            if result is None:
+                return HOLD
+            state, reason = result
+        except _InputHeld:
+            return HOLD
+        except _InputWithdrawn:
+            return HOLD if getattr(bus, "_durable_stopping", False) else None
+        except turn_context.ContextRefused as exc:
+            current = await bus.durable_inbox.lookup(client_id)
+            if current is None or current[1] != "pending":
+                return None
+            state, reason = "failed", str(exc)
+        seq = await bus.durable_inbox.outcome(client_id, "input_" + state, reason)
+        event = {"kind": "input_" + state, "client_id": client_id}
+        if reason is not None:
+            event["reason"] = reason
+        await registry.broadcast(protocol.build_event(seq, event))
+        await registry.broadcast(protocol.build_input_state(client_id, state, seq, reason))
+        return None
+
+    inbox.add(attempt, client_id, lambda reason: asyncio.sleep(0), retry_errors=True)
+
+
+async def withdraw_durable(bus, registry, reason="stop"):
+    async with bus.turn_submission_lock:
+        inbox = getattr(bus, "turn_inbox", None)
+        ids = set(getattr(bus, "_uncertain_accepts", ()))
+        if inbox is not None:
+            ids.update(entry.client_id for entry in inbox._entries)
+        for client_id in ids:
+            found = await bus.durable_inbox.lookup(client_id)
+            if found is None:
+                continue
+            if found[1] == "withdrawn":
+                await bus.durable_inbox.settle(client_id)
+            elif found[1] == "pending":
+                seq = await bus.durable_inbox.outcome(client_id, "input_withdrawn", reason)
+                event = {"kind": "input_withdrawn", "client_id": client_id, "reason": reason}
+                await registry.broadcast(protocol.build_event(seq, event))
+                await registry.broadcast(
+                    protocol.build_input_state(client_id, "withdrawn", seq, reason)
+                )
+            else:
+                continue
+            getattr(bus, "_uncertain_accepts", set()).discard(client_id)
+
+
+async def recover_durable(bus, registry):
+    if getattr(bus, "_durable_recovered", False):
+        return
+    async with bus.turn_submission_lock:
+        if getattr(bus, "_durable_recovered", False):
+            return
+        wires = await bus.durable_inbox.recover()
+        await _recover_interrupts(bus, session_lost=True)
+        bus._durable_recovered = True
+    for wire in wires:
+        _queue_durable(bus, registry, wire)
 
 
 async def _submit_turn(

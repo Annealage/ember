@@ -378,6 +378,7 @@ export function initWs({
 } = {}) {
   let ws = null;
   let opened = false; // true once this attempt's WebSocket has reached readyState OPEN
+  let helloReady = false;
   let lastSeq = 0;
   // The session lastSeq is a position in: the hello's `session.id` when the
   // events counted in it arrived. A seq means nothing in another session's
@@ -532,6 +533,7 @@ export function initWs({
   // coming for it, and the caller must reconcile its own optimistic state
   // immediately instead of waiting on an answer that will never arrive.
   function send(frame) {
+    if (frame.type !== "hello" && frame.type !== "turn" && !helloReady) return false;
     if (frame.type === "set_model" && !allowModelChange) return false;
     if (frame.type === "history") {
       if (frame.session_id !== seqSession
@@ -541,7 +543,7 @@ export function initWs({
       if (frame.before === null) initialHistoryExpected = true;
     }
     let written = false;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.OPEN && (helloReady || frame.type === "hello")) {
       ws.send(JSON.stringify({ ...frame, v: PROTOCOL_VERSION }));
       written = true;
     }
@@ -630,6 +632,7 @@ export function initWs({
     const old = ws;
     ws = null;
     opened = false;
+    helloReady = false;
     clearLiveness();
     if (old) {
       try {
@@ -705,6 +708,10 @@ export function initWs({
       handleHello(frame);
     } else if (frame.type === "event") {
       handleEvent(frame);
+    } else if (frame.type === "input_state") {
+      onAgentEvent({ kind: "input_state", ...frame }, { replayed: false });
+    } else if (frame.type === "input_restored") {
+      onAgentEvent({ kind: "input_restored", ...frame }, { replayed: false, seq: frame.seq });
     } else if (frame.type === "hosted_interrupted") {
       if (hostedFeed && frame.durable === true && typeof frame.event_id === "string"
           && frame.event_id && !interruptionIds.has(frame.event_id)) {
@@ -817,19 +824,20 @@ export function initWs({
     clearTimeout(fallbackTimer);
     fallbackTimer = null;
     endDown();
+    // The chat must apply the authenticated project, principal and input
+    // capability before any user frame can leave this socket.
+    onHello(frame.session, { compaction: frame.compaction, seq: frame.seq, hostedFeed,
+      durableInputs: frame.durable_inputs === true, durablePrincipal: frame.durable_principal,
+      durableProject: frame.durable_project });
+    helloReady = true;
     store.setConnection("live");
     if (recovered) diag("live", { recovered: true });
-    // The product's resync, on every (re)connect: it stops its fallback poll
-    // and refetches what it shows, because a replayed product event is not
-    // handed to its handler (handleEvent), so a change announced while this
-    // page was away would otherwise leave it stale with no further event to
-    // prompt a refetch.
     onLive();
     // The pause flag comes with the greeting for the same reason: this tab may
     // have connected long after it was set, and `pause_changed` only reaches a
     // client that was attached when it happened.
     onPaused(!!(frame.session && frame.session.paused));
-    onHello(frame.session, { compaction: frame.compaction, seq: frame.seq, hostedFeed });
+    // Identity and capabilities were applied before the socket became live.
   }
 
   function handleHistoryPage(frame) {
@@ -931,6 +939,7 @@ export function initWs({
   function handleClose(event) {
     const wasOpened = opened;
     opened = false;
+    helloReady = false;
     ws = null;
     clearLiveness();
     if (stopped) return;
@@ -1153,9 +1162,6 @@ export function initWs({
   listenToPage();
   connect();
 
-  // `send` is the only capability this module hands back: chat.js's turn,
-  // permission and interrupt frames all go out through it, so there is
-  // still exactly one WebSocket and one place (this closure) that owns its
-  // lifecycle, reconnects and replay bookkeeping.
-  return { send };
+  // Readiness is scoped to this socket's server hello, not merely OPEN.
+  return { send, isReady: () => helloReady && !!ws && ws.readyState === WebSocket.OPEN };
 }

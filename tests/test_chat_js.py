@@ -37,6 +37,14 @@ globalThis.CSS = { escape: (s) => s };
 globalThis.addEventListener = () => {};
 const windowEvents = [];
 globalThis.dispatchEvent = (event) => { windowEvents.push([event.type, event.detail]); return true; };
+const tabStorage = new Map();
+globalThis.sessionStorage = {
+  get length() { return tabStorage.size; },
+  key(i) { return [...tabStorage.keys()][i] ?? null; },
+  getItem(k) { return tabStorage.get(k) ?? null; },
+  setItem(k, v) { tabStorage.set(k, String(v)); },
+  removeItem(k) { tabStorage.delete(k); },
+};
 
 class El {
   constructor(tag) {
@@ -116,7 +124,8 @@ const { store } = await import(pathToFileURL(dir + "/store.js").href);
 
 const sent = [];
 let online = true;
-const chat = initChat({ send: (frame) => { if (!online) return false; sent.push(frame); return true; } });
+let canSendNow = true;
+const chat = initChat({ canSend: () => canSendNow, send: (frame) => { if (!online) return false; sent.push(frame); return true; } });
 const input = el("chatInput");
 const sendMessage = (text) => { input.value = text; el("chatSend").listeners.click[0](); };
 const out = {};
@@ -942,6 +951,295 @@ out.compactionHostedAfterOlderHistory = compactionNow();
 chat.handleHello({ id: "another-compaction-session", agent: "ready" });
 out.compactionAfterSessionChange = compaction.hidden;
 
+// Durable delivery is per input, including multiple inputs in one turn.
+chat.handleHello({ id: "durable-input", agent: "ready" });
+const durableEvent = (event, seq) => chat.handleEvent(event, { replayed: true, seq });
+durableEvent({ kind: "user_turn", turn: 1, client_id: "d1", delivery: "pending",
+  blocks: [{ type: "text", text: "original" }] }, 1);
+durableEvent({ kind: "input_submitted", client_id: "d1" }, 2);
+durableEvent({ kind: "text_delta", turn: 1, text: "working" }, 3);
+durableEvent({ kind: "user_turn", turn: 1, client_id: "d2", delivery: "pending",
+  blocks: [{ type: "text", text: "steer" }] }, 4);
+durableEvent({ kind: "input_delivery_uncertain", client_id: "d2" }, 5);
+const durableRow = [...el("chatLog").children].reverse().find((r) => r.dataset.turn === "1");
+const steerNode = durableRow.children[1].children[0].children[1];
+const steerMark = steerNode.children[3];
+out.durableSteer = [durableRow.children[0].children[1].textContent, steerNode.children[0].textContent,
+  steerMark.textContent, steerMark.children[0].textContent];
+let warning = "";
+globalThis.confirm = (message) => { warning = message; return false; };
+const beforeResend = sent.length;
+steerMark.children[0].listeners.click[0]();
+out.cancelledResend = sent.length - beforeResend;
+globalThis.confirm = (message) => { warning = message; return true; };
+steerMark.children[0].listeners.click[0]();
+out.durableResend = { warning, frame: sent[sent.length - 1] };
+// The resend is accepted by the server; do not leak its optimistic row into
+// the unrelated reconnect/reconciliation scenario below.
+durableEvent({ kind: "user_turn", turn: 0, client_id: out.durableResend.frame.new_client_id,
+  delivery: "pending", blocks: [{ type: "text", text: "steer" }] }, 6);
+durableEvent({ kind: "input_local", client_id: "d2" }, 6);
+durableEvent({ kind: "input_delivery_uncertain", client_id: "d2" }, 5);
+out.durableLatest = store.getState().chat.inputStates.d2.state;
+durableEvent({ kind: "turn_end", turn: 1, stop_reason: "interrupted" }, 7);
+out.interruptedResend = durableRow.children[0].children[5].children[0].textContent;
+durableEvent({ kind: "user_turn", turn: 2, client_id: "d3", delivery: "pending",
+  blocks: [{ type: "text", text: "waiting" }] }, 8);
+const waitingRow = [...el("chatLog").children].reverse().find((r) => r.dataset.turn === "2");
+const waitingMark = waitingRow.children[0].children[5];
+out.acceptedLabel = waitingMark.textContent;
+waitingMark.children[0].listeners.click[0]();
+out.withdrawFrame = sent[sent.length - 1];
+durableEvent({ kind: "input_failed", client_id: "d3", reason: "refused" }, 9);
+out.failedLabel = waitingMark.textContent;
+input.value = "draft";
+chat.handleEvent({ kind: "input_restored", turn: 1, blocks: [{ type: "text", text: "queued" }] });
+out.restoredQueue = input.value;
+store.clearChatAttachments();
+let restoredUploads = [];
+globalThis.fetch = async (url, options) => {
+  restoredUploads.push([options.body.type, Array.from(new Uint8Array(await options.body.arrayBuffer()))]);
+  return { ok: true, json: async () => ({ ok: true, path: "images/restored.png",
+    url: "/asset/restored.png", bytes: 3, media_type: "image/png" }) };
+};
+const restored = { kind: "input_restored", turn: 1, blocks: [
+  { type: "text", text: "again" }, { type: "image", data: "AQID", mimeType: "image/png" },
+] };
+chat.handleEvent(restored, { replayed: true, seq: 41 });
+chat.handleEvent(restored, { replayed: true, seq: 41 });
+const restoredRows = () => {
+  const visit = (node) => (node?.children || []).flatMap((child) =>
+    child.removed ? [] : [child, ...visit(child)]);
+  return visit(el("chatLog")).filter((r) => r.className === "turn restoredturn");
+};
+out.restoredBeforeCopy = { text: input.value, uploads: restoredUploads.length, rows: restoredRows().length };
+out.restoredOrder = store.getState().chat.turns.find((t) => t.turn === 1).segments.map((s) => s.kind);
+let restoredWarning = "";
+globalThis.confirm = (message) => { restoredWarning = message; return true; };
+const restoredButton = restoredRows().at(-1).children[0].children[2];
+await restoredButton.listeners.click[0]();
+out.restoredReplay = { text: input.value, uploads: restoredUploads, warning: restoredWarning,
+  attachments: store.getState().chat.attachments.map((a) => [a.state, a.path]) };
+chat.handleHello({ id: "another-restored-tab", agent: "ready" });
+input.value = "other tab draft";
+chat.handleEvent(restored, { replayed: true, history: true, seq: 41 });
+out.restoredOtherTab = { text: input.value, uploads: restoredUploads.length, rows: restoredRows().length };
+globalThis.fetch = async () => ({ ok: false, json: async () => ({ ok: false, error: "Upload denied" }) });
+await restoredRows().at(-1).children[0].children[2].listeners.click[0]();
+out.restoredFailure = { toast: el("toast").textContent,
+  state: store.getState().chat.attachments.at(-1).state };
+const partial = { kind: "input_restored", turn: 1, blocks: [
+  { type: "text", text: "partial" },
+  { type: "image", data: "AQID", mimeType: "image/png" },
+  { type: "image", data: "BAUG", mimeType: "image/png" },
+] };
+let attempts = 0;
+globalThis.fetch = async () => {
+  attempts++;
+  if (attempts === 2) return { ok: false, json: async () => ({ ok: false }) };
+  return { ok: true, json: async () => ({ ok: true, path: "images/" + attempts + ".png",
+    url: "/asset/x", bytes: 3, media_type: "image/png" }) };
+};
+store.clearChatAttachments();
+input.value = "draft";
+chat.handleEvent(partial, { replayed: true, seq: 42 });
+const partialButton = restoredRows().at(-1).children[0].children[2];
+await partialButton.listeners.click[0]();
+await partialButton.listeners.click[0]();
+out.partialRetry = { text: input.value, attempts,
+  states: store.getState().chat.attachments.map((a) => a.state) };
+store.queueChatUserTurn("ack-uncertain", [{ type: "text", text: "maybe" }]);
+chat.handleEvent({ kind: "input_state", client_id: "ack-uncertain", state: "acceptance_uncertain",
+  reason: "Reconnect to reconcile" });
+out.uncertainPending = store.getState().chat.pendingUser.find((p) => p.clientId === "ack-uncertain").state;
+const beforeStatusQuery = sent.length;
+online = false;
+online = true;
+chat.handleHello({ id: "another-restored-tab", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+chat.handleLive();
+out.statusQuery = sent.slice(beforeStatusQuery);
+input.value = "draft after uncertainty";
+chat.handleEvent({ kind: "input_state", client_id: "ack-uncertain", state: "not_accepted" });
+const absentRow = liveRows().find((r) => r.dataset.clientId === "ack-uncertain");
+out.absenceBeforeCopy = { text: input.value, state: absentRow.children[0].children[3].textContent };
+absentRow.children[0].children[3].children[0].listeners.click[0]();
+out.absenceAfterCopy = input.value;
+chat.handleEvent({ kind: "input_restored", turn: 1, entries: [
+  { queue: "steering", blocks: [{ type: "text", text: "one" }] },
+  { queue: "follow_up", blocks: [{ type: "text", text: "two" }] },
+], images_dropped: true, truncated: true }, { replayed: true, seq: 91 });
+const recovered = restoredRows().slice(-2);
+out.multipleRestored = recovered.map((r) => [r.children[0].children[0].textContent, r.children[0].children[1].textContent]);
+chat.handleEvent({ kind: "input_restored", turn: 1, entries: [], images_dropped: true },
+  { replayed: true, seq: 92 });
+const omittedRow = restoredRows().at(-1);
+out.omittedOnly = [omittedRow.children[0].children[1].textContent, omittedRow.children[0].children[2].hidden];
+store.queueChatUserTurn("ack-only", [{ type: "text", text: "saved" }]);
+chat.handleEvent({ kind: "input_state", client_id: "ack-only", state: "accepted", turn: 10,
+  blocks: [{ type: "text", text: "saved" }], seq: 50 });
+out.ackOnly = { pending: store.getState().chat.pendingUser.some((p) => p.clientId === "ack-only"),
+  user: store.getState().chat.turns.find((t) => t.turn === 10).user };
+chat.handleHello({ id: "unbound-input", agent: "ready" });
+const unboundEvents = [
+  { kind: "user_turn", turn: 1, blocks: [{ type: "text", text: "run" }], client_id: "run", delivery: "pending" },
+  { kind: "user_turn", turn: 2, blocks: [{ type: "text", text: "steer" }], client_id: "steer", delivery: "pending" },
+  { kind: "turn_end", turn: 1, stop_reason: "end_turn", cost_usd: 1 },
+  { kind: "input_unbound", client_id: "steer" },
+  { kind: "input_submitted", client_id: "steer" },
+];
+unboundEvents.forEach((event, i) => chat.handleEvent(event, { replayed: true, seq: i + 1 }));
+const unboundRow = [...el("chatLog").children].reverse().find((r) => r.className === "turn unboundturn" && !r.removed);
+out.unbound = {
+  text: unboundRow.children[0].children[0].textContent,
+  state: unboundRow.children[0].children[3].textContent,
+  note: unboundRow.children[0].children[5].textContent,
+  associated: store.getState().chat.turns.some((t) => t.clientId === "steer"
+    || t.segments.some((s) => s.clientId === "steer")),
+};
+chat.handleEvent({ kind: "input_resend_available", client_id: "steer", reason: "session_lost" },
+  { replayed: true, seq: 6 });
+out.unboundResend = {
+  label: unboundRow.children[0].children[3].textContent,
+  button: unboundRow.children[0].children[3].children[0].textContent,
+};
+chat.handleEvent({ kind: "input_interrupt_uncertain", client_id: "steer" }, { replayed: true, seq: 7 });
+chat.handleEvent({ kind: "input_submitted", client_id: "steer" }, { replayed: true, seq: 8 });
+out.lateSubmission = {
+  label: unboundRow.children[0].children[3].textContent,
+  button: unboundRow.children[0].children[3].children[0].textContent,
+};
+store.queueChatUserTurn("old-session", [{ type: "text", text: "old" }]);
+chat.handleEvent({ kind: "input_state", client_id: "old-session", state: "acceptance_uncertain" });
+const beforeOtherSession = sent.length;
+chat.handleHello({ id: "different-session", agent: "ready" });
+out.otherSessionQueries = sent.slice(beforeOtherSession);
+input.value = "current draft";
+const oldRow = liveRows().find((r) => r.dataset.clientId === "old-session");
+const manualButton = oldRow.children[0].children[3].children[0];
+let manualWarning = "";
+globalThis.confirm = (message) => { manualWarning = message; return false; };
+manualButton.listeners.click[0]();
+out.manualCancelled = input.value;
+globalThis.confirm = (message) => { manualWarning = message; return true; };
+manualButton.listeners.click[0]();
+out.manualRecovery = { text: input.value, warning: manualWarning };
+chat.handleHello({ id: "durable-query", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+sendMessage("unacknowledged");
+const lostAckId = sent.at(-1).client_id;
+const beforeLostAckReconnect = sent.length;
+out.lostAckId = lostAckId;
+// Simulate a reload: the in-memory pending row disappears, not tab storage.
+store.dropChatUserTurn(lostAckId);
+chat.handleHello({ id: "durable-query", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+chat.handleLive();
+out.lostAckQuery = sent.slice(beforeLostAckReconnect);
+input.value = "untouched";
+chat.handleEvent({ kind: "input_state", client_id: lostAckId, state: "acceptance_uncertain" });
+out.lostAckBeforeCopy = input.value;
+out.lostAckState = store.getState().chat.pendingUser.find((p) => p.clientId === lostAckId).state;
+store.setConnection("live");
+const sameSessionUncertain = liveRows().find((r) => r.dataset.clientId === lostAckId);
+out.sameSessionUncertain = {
+  text: input.value,
+  buttons: sameSessionUncertain.children[0].children[3].children.map((b) => b.textContent),
+};
+const crossAttachment = store.reserveChatAttachment("upload");
+store.completeChatAttachment(crossAttachment, { path: "images/kept.png", url: "/asset/kept.png", bytes: 3, mediaType: "image/png" });
+sendMessage("cross-session pending");
+const crossId = sent.at(-1).client_id;
+const beforeCrossSession = sent.length;
+chat.handleHello({ id: "other-durable", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+const crossEntry = store.getState().chat.pendingUser.find((p) => p.clientId === crossId);
+const crossRow = liveRows().find((r) => r.dataset.clientId === crossId);
+out.crossSessionPending = {
+  state: crossEntry?.state, text: crossRow.children[0].children[0].textContent,
+  button: crossRow.children[0].children[3].children[0].textContent,
+  frames: sent.slice(beforeCrossSession),
+};
+chat.handleHello({ id: "other-durable", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-b", durableProject: "project-a" });
+out.otherPrincipalVisible = store.getState().chat.pendingUser.some((p) => p.clientId === crossId);
+location.pathname = "/other/";
+chat.handleHello({ id: "other-durable", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-b" });
+out.otherProjectVisible = store.getState().chat.pendingUser.some((p) => p.clientId === crossId);
+location.pathname = "/";
+const beforeReload = sent.length;
+chat.handleHello({ id: "new-session", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+const restoredDraft = store.getState().chat.pendingUser.find((p) => p.clientId === crossId);
+out.reloadedDraft = { state: restoredDraft?.state, blocks: restoredDraft?.blocks, frames: sent.slice(beforeReload) };
+store.dropChatUserTurn(crossId);
+const beforeNonDurable = sent.length;
+chat.handleHello({ id: "new-session", agent: "ready" }, { durableInputs: false, durablePrincipal: "user-a", durableProject: "project-a" });
+const nonDurableRow = liveRows().find((r) => r.dataset.clientId === crossId);
+out.nonDurableRecovery = { text: nonDurableRow.children[0].children[0].textContent,
+  button: nonDurableRow.children[0].children[3].children[0].textContent, frames: sent.slice(beforeNonDurable) };
+store.dropChatUserTurn(crossId);
+const beforeViewer = sent.length;
+chat.handleHello({ id: "viewer-only", agent: "ready" }, { durableInputs: false, durablePrincipal: "user-a", durableProject: "project-a" });
+const viewerRecoveryRow = liveRows().find((r) => r.dataset.clientId === crossId);
+out.viewerRecovery = { buttonDisabled: !!viewerRecoveryRow.children[0].children[3].children[0].disabled,
+  frames: sent.slice(beforeViewer) };
+chat.handleHello({ id: "new-session", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+const savedSetItem = sessionStorage.setItem;
+sessionStorage.setItem = () => { throw new Error("quota"); };
+input.value = "keep on quota";
+const beforeQuota = sent.length;
+el("chatSend").listeners.click[0]();
+out.quotaFailure = { text: input.value, frames: sent.slice(beforeQuota), toast: el("toast").textContent };
+sessionStorage.setItem = savedSetItem;
+chat.handleHello({ id: "handshake", agent: "ready" }, { durableInputs: false, durablePrincipal: "user-a", durableProject: "project-a" });
+canSendNow = false;
+input.value = "handshake draft";
+const beforeHandshake = sent.length;
+const beforeHandshakeStorage = JSON.stringify([...tabStorage]);
+el("chatSend").listeners.click[0]();
+el("chatSend").listeners.click[0](); // a double click cannot queue a second send
+out.handshakeGap = { text: input.value, frames: sent.slice(beforeHandshake),
+  unchangedStorage: beforeHandshakeStorage === JSON.stringify([...tabStorage]), toast: el("toast").textContent };
+chat.handleHello({ id: "handshake", agent: "ready" }, { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+canSendNow = true;
+chat.handleLive();
+out.handshakeAfterHello = { type: sent.at(-1).type, text: input.value,
+  saved: [...tabStorage.values()].some((value) => value.includes("handshake draft")) };
+chat.handleEvent({ kind: "user_turn", turn: 1, client_id: sent.at(-1).client_id,
+  blocks: [{ type: "text", text: "handshake draft" }], delivery: "pending" });
+canSendNow = false;
+input.value = "original draft";
+el("chatSend").listeners.click[0]();
+input.value = "edited programmatically";
+const beforeEditedLive = sent.length;
+canSendNow = true;
+chat.handleLive();
+out.editedDeferred = { text: input.value, frames: sent.slice(beforeEditedLive), toast: el("toast").textContent };
+canSendNow = false;
+input.value = "cancelled draft";
+el("chatSend").listeners.click[0]();
+const cancelDeferred = el("chatSend").inserted.find((node) => node.textContent === "Cancel pending send");
+cancelDeferred.listeners.click[0]();
+const beforeCancelledLive = sent.length;
+canSendNow = true;
+chat.handleLive();
+out.cancelledDeferred = { text: input.value, frames: sent.slice(beforeCancelledLive), hidden: cancelDeferred.hidden };
+out.deferredScopeChanges = [];
+for (const [name, nextSession, nextPrincipal, nextProject] of [
+  ["session", "other-session", "user-a", "project-a"],
+  ["principal", "scope-session", "user-b", "project-a"],
+  ["project", "scope-session", "user-a", "project-b"],
+  ["first", "scope-session", "user-a", "project-a"],
+]) {
+  chat.handleHello({ id: "scope-session", agent: "ready" }, name === "first" ? {}
+    : { durableInputs: true, durablePrincipal: "user-a", durableProject: "project-a" });
+  canSendNow = false;
+  input.value = name + " draft";
+  el("chatSend").listeners.click[0]();
+  const beforeScopeLive = sent.length;
+  chat.handleHello({ id: nextSession, agent: "ready" },
+    { durableInputs: true, durablePrincipal: nextPrincipal, durableProject: nextProject });
+  canSendNow = true;
+  chat.handleLive();
+  out.deferredScopeChanges.push({ name, text: input.value,
+    turns: sent.slice(beforeScopeLive).filter((frame) => frame.type === "turn"), toast: el("toast").textContent });
+}
+
 sent.length = 0;
 const modelLessRoot = {
   nodeType: 9,
@@ -977,6 +1275,122 @@ def observed(tmp_path_factory):
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
+
+
+def test_durable_delivery_replays_each_input_and_resend_requires_confirmation(observed):
+    assert observed["durableSteer"] == ["original", "steer", "Delivery uncertain", "Resend"]
+    assert observed["cancelledResend"] == 0
+    resend = observed["durableResend"]
+    assert "may already have run" in resend["warning"]
+    assert resend["frame"]["type"] == "resend"
+    assert resend["frame"]["client_id"] == "d2"
+    assert resend["frame"]["new_client_id"] != "d2"
+    assert observed["durableLatest"] == "local"
+    assert observed["interruptedResend"] == "Resend"
+    assert observed["acceptedLabel"] == "Accepted"
+    assert observed["withdrawFrame"] == {"type": "withdraw", "client_id": "d3"}
+    assert observed["failedLabel"] == "Failed: refused"
+    assert observed["restoredQueue"] == "draft"
+    assert observed["restoredBeforeCopy"] == {"text": "draft", "uploads": 0, "rows": 2}
+    assert observed["restoredOrder"] == ["text", "user", "restored", "restored"]
+    assert observed["restoredReplay"]["text"] == "again\n\ndraft"
+    assert observed["restoredReplay"]["uploads"] == [["image/png", [1, 2, 3]]]
+    assert observed["restoredReplay"]["attachments"] == [["done", "images/restored.png"]]
+    assert "may already have run" in observed["restoredReplay"]["warning"]
+    assert observed["restoredOtherTab"] == {"text": "other tab draft", "uploads": 1, "rows": 1}
+    assert "could not be copied" in observed["restoredFailure"]["toast"]
+    assert observed["restoredFailure"]["state"] == "error"
+    assert observed["partialRetry"] == {
+        "text": "partial\n\ndraft",
+        "attempts": 3,
+        "states": ["done", "done"],
+    }
+    assert observed["uncertainPending"] == "acceptance_uncertain"
+    assert observed["statusQuery"] == [{"type": "input_status", "client_id": "ack-uncertain"}]
+    assert observed["otherSessionQueries"] == []
+    assert observed["manualCancelled"] == "current draft"
+    assert observed["manualRecovery"]["text"] == "old\n\ncurrent draft"
+    assert "may already have run" in observed["manualRecovery"]["warning"]
+    assert observed["lostAckQuery"] == [
+        {"type": "input_status", "client_id": observed["lostAckId"]}
+    ]
+    assert observed["lostAckBeforeCopy"] == "untouched"
+    assert observed["lostAckState"] == "acceptance_uncertain"
+    assert observed["sameSessionUncertain"] == {
+        "text": "untouched",
+        "buttons": ["Copy to composer", "Dismiss"],
+    }
+    assert observed["crossSessionPending"] == {
+        "state": "acceptance_uncertain",
+        "text": "cross-session pending",
+        "button": "Copy to composer",
+        "frames": [],
+    }
+    assert observed["otherPrincipalVisible"] is False
+    assert observed["otherProjectVisible"] is False
+    assert observed["reloadedDraft"] == {
+        "state": "acceptance_uncertain",
+        "blocks": [
+            {"type": "image_path", "path": "images/kept.png"},
+            {"type": "text", "text": "cross-session pending"},
+        ],
+        "frames": [],
+    }
+    assert observed["nonDurableRecovery"] == {
+        "text": "cross-session pending",
+        "button": "Copy to composer",
+        "frames": [],
+    }
+    assert observed["viewerRecovery"] == {"buttonDisabled": False, "frames": []}
+    assert observed["quotaFailure"]["text"] == "keep on quota"
+    assert observed["quotaFailure"]["frames"] == []
+    assert "browser storage" in observed["quotaFailure"]["toast"]
+    assert observed["handshakeGap"]["text"] == "handshake draft"
+    assert observed["handshakeGap"]["frames"] == []
+    assert observed["handshakeGap"]["unchangedStorage"] is True
+    assert "will be sent when the connection is ready" in observed["handshakeGap"]["toast"]
+    assert observed["handshakeAfterHello"] == {"type": "turn", "text": "", "saved": True}
+    assert observed["editedDeferred"]["text"] == "edited programmatically"
+    assert observed["editedDeferred"]["frames"] == []
+    assert "draft changed" in observed["editedDeferred"]["toast"]
+    assert observed["cancelledDeferred"] == {
+        "text": "cancelled draft",
+        "frames": [],
+        "hidden": True,
+    }
+    for item in observed["deferredScopeChanges"]:
+        assert item["text"] == item["name"] + " draft"
+        assert item["turns"] == []
+        assert "review the draft and send again" in item["toast"]
+    assert observed["absenceBeforeCopy"] == {
+        "text": "draft after uncertainty",
+        "state": "Not accepted ",
+    }
+    assert observed["absenceAfterCopy"] == "maybe\n\ndraft after uncertainty"
+    assert [item[0] for item in observed["multipleRestored"]] == ["one", "two"]
+    assert "steering" in observed["multipleRestored"][0][1]
+    assert "follow-up" in observed["multipleRestored"][1][1]
+    assert all(
+        "images were omitted" in item[1] and "truncated" in item[1]
+        for item in observed["multipleRestored"]
+    )
+    assert "images were omitted" in observed["omittedOnly"][0]
+    assert observed["omittedOnly"][1] is True
+    assert observed["ackOnly"] == {
+        "pending": False,
+        "user": [{"type": "text", "text": "saved"}],
+    }
+    assert observed["unbound"] == {
+        "text": "steer",
+        "state": "Submitted",
+        "note": "Input with unknown run association.",
+        "associated": False,
+    }
+    assert observed["unboundResend"] == {"label": "Submitted; session lost", "button": "Resend"}
+    assert observed["lateSubmission"] == {
+        "label": "Submitted; interruption uncertain",
+        "button": "Resend",
+    }
 
 
 FEED_KINDS = ("user", "thinking", "text", "run", "card", "error")

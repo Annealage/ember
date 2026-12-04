@@ -268,6 +268,15 @@ def build_refused(reason: str, client_id: Optional[str] = None) -> dict:
     return frame
 
 
+def build_input_state(client_id, state, seq=None, reason=None):
+    frame = {"v": PROTOCOL_VERSION, "type": "input_state", "client_id": client_id, "state": state}
+    if seq is not None:
+        frame["seq"] = seq
+    if reason is not None:
+        frame["reason"] = reason
+    return frame
+
+
 def build_history_page(session_id, page, *, initial=False, requested_before=None) -> dict:
     frame = {
         "v": PROTOCOL_VERSION,
@@ -427,6 +436,17 @@ def _check_turn(frame: dict) -> Optional[str]:
     return None
 
 
+def _check_input_action(frame):
+    for key in ("client_id", "new_client_id"):
+        if key in frame and not (
+            isinstance(frame[key], str) and _CLIENT_ID_RE.fullmatch(frame[key])
+        ):
+            return "%s must be 1 to 64 letters, digits, '-' or '_'" % key
+    if frame.get("new_client_id") == frame["client_id"]:
+        return "resend requires a new client_id"
+    return None
+
+
 _PERMISSION_DECISIONS = {"allow", "allow_always", "deny"}
 
 
@@ -496,6 +516,11 @@ _INBOUND_SPECS = {
         {"session_id", "before", "limit"}, {"session_id", "before"}, _check_history
     ),
     "turn": FrameSpec({"blocks", "client_id"}, {"blocks"}, _check_turn),
+    "resend": FrameSpec(
+        {"client_id", "new_client_id"}, {"client_id", "new_client_id"}, _check_input_action
+    ),
+    "withdraw": FrameSpec({"client_id"}, {"client_id"}, _check_input_action),
+    "input_status": FrameSpec({"client_id"}, {"client_id"}, _check_input_action),
     "permission": FrameSpec(
         {"request_id", "decision", "message"}, {"request_id", "decision"}, _check_permission
     ),

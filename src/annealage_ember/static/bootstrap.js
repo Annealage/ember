@@ -90,13 +90,9 @@ export function bootstrapAgentPage({
   moreMenu(root, byId(root, "chatMore"));
 
   let socket = null;
-  // A hosted worker that finishes its turn is shut down on purpose, so a
-  // socket that closes with every turn answered is an idle session, not a
-  // failure. `idle` is that state; a message sent into it is held in
-  // `resuming` while the session is admitted again, then goes out once the
-  // socket is live, or goes back into the composer if that does not happen.
+  // A completed hosted worker is idle. A send starts admission but stays in
+  // the composer until the new socket's authenticated hello has arrived.
   let idle = false;
-  let resuming = null;
   // Idle means the last turn really succeeded (answered, no error on it, not
   // rejected or lost to an exiting backend) and the server says the worker
   // ended: GET agent/session answers 503 job_ended. A failed start, a failed
@@ -129,24 +125,18 @@ export function bootstrapAgentPage({
   }
   const send = (frame) => {
     if (hosted && idle && !live && frame.type === "turn") {
-      if (resuming) return false;
-      resuming = frame;
       connect();
-      return true;
+      return false;
     }
     return socket && socket.send(frame);
   };
-  function settleResume(reason) {
-    const frame = resuming;
-    resuming = null;
-    if (!frame) return;
-    if (reason) chat.handleRefused(reason, frame.client_id);
-    else {
-      chat.adoptSent(frame.client_id);
-      socket.send(frame);
-    }
-  }
-  const chat = initChat({ root, send, ...chatOptions });
+  const chat = initChat({
+    root, send, ...chatOptions,
+    canSend: () => {
+      if (!live && hosted && idle) connect();
+      return live && !!socket && socket.isReady();
+    },
+  });
   const pause = initPause({ send, button: byId(root, "pauseBtn") });
   const review = reviewOptions === false ? null : initReview({
     onChange: () => {},
@@ -184,7 +174,7 @@ export function bootstrapAgentPage({
         idle = false;
         clearTimeout(liveTimer);
         store.setStarting(false);
-        settleResume(null);
+        chat.handleLive();
         if (review) review.onLive();
         setButton(restartLabel, { hidden: true });
         if (hooks.onLive) hooks.onLive();
@@ -195,7 +185,6 @@ export function bootstrapAgentPage({
         if (review) review.onFallback();
         // A finite worker that ended looks like a lost connection: offer the
         // way back, which admits a new one if there is none.
-        settleResume("The session could not be resumed");
         if (hosted) {
           setButton("Resume session");
           idle = false;
@@ -267,7 +256,6 @@ export function bootstrapAgentPage({
         store.setStarting(false);
         setButton(restartLabel, { hidden: true });
         idle = false;
-        settleResume(null);
       } else {
         setButton("Starting…", { disabled: true });
         clearTimeout(liveTimer);
@@ -275,7 +263,6 @@ export function bootstrapAgentPage({
           if (live) return;
           store.setStarting(false);
           setButton(restartLabel);
-          settleResume("The session did not come back in time");
         }, liveWaitMs);
       }
     } catch (failure) {
@@ -284,7 +271,6 @@ export function bootstrapAgentPage({
       store.setStarting(false);
       if (hosted) store.setHostedJob({ state: "failed", reason: message, at: Date.now() });
       setButton("Resume connection");
-      settleResume("The session could not be resumed");
     } finally {
       connecting = false;
     }

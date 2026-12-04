@@ -374,7 +374,7 @@ export function agentActivity(state, starts = null) {
     }
     // A message on its way with no turn open yet: the agent is about to work
     // on it, so neither idle nor "Finished" (the previous turn's end) is true.
-    if (chat.pendingUser.some((p) => p.state !== "failed")) return { ...none, state: "working" };
+    if (chat.pendingUser.some((p) => !["failed", "not_accepted"].includes(p.state))) return { ...none, state: "working" };
     // "Connecting" is the agent starting only once something has said so; the
     // store's default before any hello is no news (signed out, refused, or the
     // socket not up yet), shown neutrally.
@@ -650,7 +650,7 @@ function renderCompaction(details, event) {
  * `contextMenu` adds message actions; `dispose()` unregisters its provider.
  */
 export function initChat({
-  send, root = document, ids = {}, agentTitles = {}, modelControl = true,
+  send, canSend = () => true, root = document, ids = {}, agentTitles = {}, modelControl = true,
   onContextClick = () => {}, onContexts = () => {}, contextMenu = null,
 }) {
   const idMap = { ...DEFAULT_IDS, ...ids };
@@ -768,6 +768,94 @@ export function initChat({
   // Whether a message sent while a turn runs redirects it (the hello's
   // `steers`, the omp backend), which is what the Send button then says.
   let steers = false;
+  let durableInputs = false;
+  let deferredSend = null;
+  const cancelDeferredBtn = document.createElement("button");
+  cancelDeferredBtn.type = "button";
+  cancelDeferredBtn.textContent = "Cancel pending send";
+  cancelDeferredBtn.hidden = true;
+  cancelDeferredBtn.addEventListener("click", () => {
+    deferredSend = null;
+    renderSendButton(store.getState().chat);
+  });
+  chatSendBtn.after(cancelDeferredBtn);
+  let draftPrincipal = null;
+  let draftProject = null;
+  let draftWriteFailed = false;
+
+  function draftPrefix(principal) {
+    return "ember:pending:" + JSON.stringify([draftProject, principal]) + ":";
+  }
+
+  function draftKey(principal, session) {
+    if (!principal || !draftProject || !session) return null;
+    return draftPrefix(principal) + JSON.stringify(session);
+  }
+
+  function readDrafts(key) {
+    const value = JSON.parse(sessionStorage.getItem(key) || "{}");
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid pending drafts");
+    return value;
+  }
+
+  // Persist before a durable frame leaves the page; an unavailable or full
+  // session store leaves the composer untouched instead of risking text loss.
+  function saveInputDraft(clientId, blocks) {
+    draftWriteFailed = false;
+    if (!canSend()) {
+      draftWriteFailed = true;
+      toast("Connecting; the message was not sent. Send again when connected.", false);
+      return false;
+    }
+    if (!durableInputs) return true;
+    const key = draftKey(draftPrincipal, sessionId);
+    try {
+      if (!key) throw new Error("Missing draft scope");
+      const drafts = readDrafts(key);
+      drafts[clientId] = blocks;
+      sessionStorage.setItem(key, JSON.stringify(drafts));
+      return true;
+    } catch (err) {
+      draftWriteFailed = true;
+      toast("Cannot save this message in the browser; it was not sent. Check browser storage.", false);
+      return false;
+    }
+  }
+
+  function clearInputDraft(clientId, session = sessionId) {
+    const key = draftKey(draftPrincipal, session);
+    if (!key) return;
+    try {
+      const drafts = readDrafts(key);
+      if (!Object.hasOwn(drafts, clientId)) return;
+      delete drafts[clientId];
+      if (Object.keys(drafts).length) sessionStorage.setItem(key, JSON.stringify(drafts));
+      else sessionStorage.removeItem(key);
+    } catch (err) {
+      toast("Could not clear the saved browser draft; it may reappear after reload.", false);
+    }
+  }
+
+  function loadInputDrafts() {
+    if (!draftPrincipal || !draftProject) return;
+    try {
+      const prefix = draftPrefix(draftPrincipal);
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (!key || !key.startsWith(prefix)) continue;
+        const sourceSession = JSON.parse(key.slice(prefix.length));
+        if (typeof sourceSession !== "string" || !sourceSession) continue;
+        const drafts = readDrafts(key);
+        for (const [id, blocks] of Object.entries(drafts)) {
+          if (!Array.isArray(blocks) || store.getState().chat.pendingUser.some((p) => p.clientId === id)) continue;
+          store.queueChatUserTurn(id, blocks, sourceSession, true);
+          store.markPendingAcceptanceUncertain(id, "Check whether this message was accepted.", sourceSession);
+        }
+      }
+    } catch (err) {
+      toast("Could not read saved browser drafts. Check browser storage.", false);
+    }
+  }
   initAttention(root);
   const usageEl = usageChip(agentStatusEl);
   const compactionEl = compactionChip(chatLogEl);
@@ -1182,6 +1270,9 @@ export function initChat({
     userEl.appendChild(userAttachmentsEl);
     userEl.appendChild(userContextsEl);
     userEl.appendChild(automatic);
+    const userDelivery = document.createElement("div");
+    userDelivery.className = "sendmark";
+    userEl.appendChild(userDelivery);
 
     const assistantEl = document.createElement("div");
     assistantEl.className = "msg assistant";
@@ -1203,12 +1294,12 @@ export function initChat({
     userEl.appendChild(userTime);
 
     return {
-      row, userEl, userAuthor, userText, userAttachmentsEl, userContextsEl, segmentsEl, userTime,
+      row, userEl, userAuthor, userText, userAttachmentsEl, userContextsEl, segmentsEl, userTime, userDelivery,
       automatic, automaticSummary, automaticText, automaticAttachments, automaticContexts, errorsEl, feedStatus, segments: [],
     };
   }
 
-  function updateTurnRow(rec, t) {
+  function updateTurnRow(rec, t, chat) {
     const feedState = feedStates.get(t.turn);
     rec.feedStatus.hidden = !feedState;
     if (feedState) {
@@ -1242,18 +1333,36 @@ export function initChat({
       renderUserAttachments(attachments, t.user);
       renderUserContexts(contexts, t.user, (block) => pickContext(block, t.turn));
       setFeedTime(rec.userTime, t.startedAt);
+      renderDelivery(rec.userDelivery, t.clientId, t.user, chat.inputStates[t.clientId], t.stopReason);
     }
+    else rec.userEl.hidden = true;
     // Segment slots never move: adjacent text extends its text node, adjacent
     // calls extend their inline run, and late results update the original card.
     t.segments.forEach((segment, index) => {
       let segmentRec = rec.segments[index];
       if (!segmentRec) {
-        const el = document.createElement(segment.kind === "text" ? "div" : "details");
+        const el = document.createElement(["text", "user", "restored"].includes(segment.kind) ? "div" : "details");
         el.className = segment.kind === "text" ? "text"
-          : segment.kind === "thinking" ? "thinking" : "toolgroup";
+          : segment.kind === "user" ? "msg user"
+            : segment.kind === "restored" ? "restoredinput"
+              : segment.kind === "thinking" ? "thinking" : "toolgroup";
         if (contextMenu && segment.kind === "text") el.tabIndex = 0;
         segmentRec = { el, tools: new Map() };
         if (segment.kind === "text") segmentRec.time = buildFeedTime();
+        if (segment.kind === "user") {
+          segmentRec.text = document.createElement("span");
+          segmentRec.text.className = "text";
+          segmentRec.text.dataset.nativeTouchSelection = "";
+          if (contextMenu) el.tabIndex = 0;
+          segmentRec.attachments = document.createElement("div");
+          segmentRec.attachments.className = "attachthumbs";
+          segmentRec.contexts = document.createElement("div");
+          segmentRec.contexts.className = "contextchips";
+          segmentRec.delivery = document.createElement("div");
+          segmentRec.delivery.className = "sendmark";
+          segmentRec.time = buildFeedTime();
+          el.append(segmentRec.text, segmentRec.attachments, segmentRec.contexts, segmentRec.delivery, segmentRec.time);
+        }
         if (segment.kind === "thinking") {
           // Closed by default; `textContent` only, since this is model output.
           const summary = document.createElement("summary");
@@ -1280,6 +1389,18 @@ export function initChat({
         }
         rec.segments[index] = segmentRec;
         rec.segmentsEl.appendChild(el);
+      }
+      if (segment.kind === "restored") {
+        showRestoredInput(segment.seq, segment.blocks, segmentRec.el, segment.details || {});
+        return;
+      }
+      if (segment.kind === "user") {
+        segmentRec.text.textContent = blocksToText(segment.blocks);
+        renderUserAttachments(segmentRec.attachments, segment.blocks);
+        renderUserContexts(segmentRec.contexts, segment.blocks, (block) => pickContext(block, t.turn));
+        setFeedTime(segmentRec.time, segment.at);
+        renderDelivery(segmentRec.delivery, segment.clientId, segment.blocks, chat.inputStates[segment.clientId], t.stopReason);
+        return;
       }
       if (segmentRec.value === segment) return;
       segmentRec.value = segment;
@@ -1323,10 +1444,53 @@ export function initChat({
 
   }
 
+  function renderDelivery(el, clientId, blocks, delivery, stopReason) {
+    if (el.deliveryId === clientId && el.deliveryValue === delivery && el.deliveryStop === stopReason) return;
+    el.deliveryId = clientId;
+    el.deliveryValue = delivery;
+    el.deliveryStop = stopReason;
+    el.replaceChildren();
+    if (!clientId || !delivery) return;
+    const labels = {
+      accepted: "Accepted", submitted: "Submitted", local: "Handled locally",
+      failed: "Failed", delivery_uncertain: "Delivery uncertain", withdrawn: "Withdrawn",
+      resend_available: "Submitted; session lost", interrupt_uncertain: "Submitted; interruption uncertain",
+    };
+    el.textContent = labels[delivery.state] || delivery.state;
+    if (delivery.detail) el.textContent += ": " + delivery.detail;
+    const withdrawing = delivery.state === "accepted";
+    const interrupted = delivery.state === "submitted" && ["interrupted", "aborted"].includes(stopReason);
+    if (!withdrawing && !["delivery_uncertain", "interrupt_uncertain", "resend_available"].includes(delivery.state) && !interrupted) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "retry";
+    button.textContent = withdrawing ? "Withdraw" : "Resend";
+    gate(button, viewerOnly ? titles.viewer_only : "");
+    button.addEventListener("click", () => {
+      if (viewerOnly) return;
+      if (withdrawing) {
+        if (!send({ type: "withdraw", client_id: clientId })) {
+          toast("Not connected, so the message was not withdrawn", false);
+        }
+        return;
+      }
+      if (!window.confirm("The original message may already have run. Resending may run it again. Resend?")) return;
+      const nextId = makeClientId();
+      if (!saveInputDraft(nextId, blocks)) return;
+      if (!send({ type: "resend", client_id: clientId, new_client_id: nextId })) {
+        clearInputDraft(nextId);
+        toast("Not connected, so the message was not sent", false);
+        return;
+      }
+      store.queueChatUserTurn(nextId, blocks, sessionId, durableInputs);
+    });
+    el.appendChild(button);
+  }
+
   // Whether the pane reads as busy: a message on its way, or a turn open. A
   // message that failed (handed back to the composer) is neither.
   function isBusy(chat) {
-    return chat.pendingUser.some((p) => p.state !== "failed") || chat.turns.some((t) => !t.complete);
+    return chat.pendingUser.some((p) => !["failed", "not_accepted"].includes(p.state)) || chat.turns.some((t) => !t.complete);
   }
 
   // The messages this tab has sent that the server has not logged, as "You"
@@ -1335,6 +1499,93 @@ export function initChat({
   // retires the entry in the same change that adds the turn, so the confirmed
   // row replaces this one in the same draw, in the same place.
   const pendingRows = new Map();
+  const restoredRows = new Map();
+
+  function showRestoredInput(seq, blocks, container, details) {
+    const existing = restoredRows.get(seq);
+    if (existing) {
+      if (existing.container !== container) {
+        container.appendChild(existing.row);
+        existing.container = container;
+      }
+      return;
+    }
+    const row = document.createElement("div");
+    row.className = "turn restoredturn";
+    const message = document.createElement("div");
+    message.className = "msg user";
+    const text = document.createElement("span");
+    text.className = "text";
+    text.dataset.nativeTouchSelection = "";
+    text.textContent = blocksToText(blocks);
+    const note = document.createElement("div");
+    note.className = "sendmark";
+    const images = blocks.filter((b) => b.type === "image" || b.type === "image_path").length;
+    const omissions = (details.images_dropped ? " Some images were omitted." : "")
+      + (details.truncated ? " Some queued content was truncated." : "");
+    const queue = details.queue === "steering" ? " steering" : details.queue === "follow_up" ? " follow-up" : "";
+    note.textContent = "Restored" + queue + " queued input. The original may have run."
+      + (images ? " Images: " + images + "." : "") + omissions;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "retry";
+    button.textContent = "Copy to composer";
+    button.hidden = blocks.length === 0;
+    gate(button, viewerOnly ? titles.viewer_only : "");
+    let textCopied = false;
+    const copiedImages = new Set();
+    const failedImages = new Map();
+    button.addEventListener("click", async () => {
+      if (viewerOnly || !window.confirm("The original message may already have run. Copying it for resending may run it again. Continue?")) return;
+      button.disabled = true;
+      button.textContent = "Copying…";
+      if (!textCopied) {
+        restoreToComposer(blocks.filter((b) => b.type !== "image" && b.type !== "image_path"));
+        textCopied = true;
+      }
+      for (const [index, image] of blocks.entries()) {
+        if (!["image", "image_path"].includes(image.type) || copiedImages.has(index)) continue;
+        if (failedImages.has(index)) {
+          store.dropChatAttachment(failedImages.get(index));
+          failedImages.delete(index);
+        }
+        if (image.type === "image_path") {
+          if (restoreToComposer([image])) copiedImages.add(index);
+          continue;
+        }
+        const before = new Set(store.getState().chat.attachments.map((a) => a.id));
+        try {
+          if (!ACCEPTED_IMAGE_TYPES.includes(image.mimeType) || typeof image.data !== "string") throw new Error("Invalid image");
+          const data = atob(image.data);
+          if (data.length > MAX_ATTACHMENT_BYTES) throw new Error("Image too large");
+          const bytes = Uint8Array.from(data, (c) => c.charCodeAt(0));
+          const uploaded = await uploadImage(new Blob([bytes], { type: image.mimeType }), "upload");
+          if (uploaded) copiedImages.add(index);
+          else {
+            const failed = store.getState().chat.attachments.find((a) => !before.has(a.id) && a.state === "error");
+            if (failed) failedImages.set(index, failed.id);
+          }
+        } catch (err) {
+          // The source remains in the transcript for another attempt.
+        }
+      }
+      const complete = copiedImages.size === images;
+      button.disabled = complete;
+      button.textContent = complete ? "Copied to composer" : "Retry remaining images";
+      note.textContent = (complete ? "Copied to composer. The original may have run."
+        : "Some images could not be copied. Retry the remaining images.") + omissions;
+      toast(complete ? "Queued input copied to the composer" : "Some images could not be copied; check the attachments", complete);
+    });
+    message.append(text, note, button);
+    row.appendChild(message);
+    restoredRows.set(seq, { row, container });
+    container.appendChild(row);
+  }
+
+  function clearRestoredInputs() {
+    for (const { row } of restoredRows.values()) row.remove();
+    restoredRows.clear();
+  }
 
   function buildPendingRow(entry) {
     const row = document.createElement("div");
@@ -1363,14 +1614,65 @@ export function initChat({
   }
 
   function updatePendingRow(rec, entry) {
-    if (rec.state === entry.state && rec.reason === entry.reason) return;
+    const manualUncertain = entry.state === "acceptance_uncertain";
+    if (rec.state === entry.state && rec.reason === entry.reason && rec.manualUncertain === manualUncertain) return;
     rec.state = entry.state;
     rec.reason = entry.reason;
+    rec.manualUncertain = manualUncertain;
     const failed = entry.state === "failed";
     rec.userEl.className = "msg user " + (failed ? "notsent" : "sending");
     rec.markEl.title = failed ? entry.reason || "" : "";
+    rec.markEl.replaceChildren();
+    if (entry.state === "not_accepted" || manualUncertain) {
+      rec.userEl.className = "msg user notsent";
+      rec.markEl.textContent = manualUncertain ? "Acceptance uncertain; the original may have run. " : "Not accepted ";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "retry";
+      button.textContent = "Copy to composer";
+      // Copy and dismissal are local browser operations, even for a viewer.
+      if (rec.copyComplete) {
+        button.disabled = true;
+        button.textContent = "Copied to composer";
+      }
+      rec.copiedImages ||= new Set();
+      button.addEventListener("click", () => {
+        if (manualUncertain && !window.confirm("The original message may already have run. Copying it for resending may run it again. Continue?")) return;
+        if (!rec.copiedText) {
+          restoreToComposer(entry.blocks.filter((b) => b.type !== "image_path"));
+          rec.copiedText = true;
+        }
+        const images = entry.blocks.filter((b) => b.type === "image_path");
+        images.forEach((image, i) => {
+          if (!rec.copiedImages.has(i) && restoreToComposer([image])) rec.copiedImages.add(i);
+        });
+        if (rec.copiedImages.size === images.length) {
+          rec.copyComplete = true;
+          button.disabled = true;
+          button.textContent = "Copied to composer";
+          toast("Input copied to the composer; dismiss the saved draft when it is no longer needed.", true);
+        } else {
+          button.textContent = "Retry remaining images";
+          toast("Some images could not be copied; check the attachments", false);
+        }
+      });
+      rec.markEl.appendChild(button);
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "retry";
+      dismiss.textContent = "Dismiss";
+      dismiss.addEventListener("click", () => {
+        if (!manualUncertain || window.confirm("The original may already have run. Dismiss this saved message?")) {
+          clearInputDraft(entry.clientId, entry.sessionId);
+          store.dropChatUserTurn(entry.clientId);
+        }
+      });
+      rec.markEl.appendChild(dismiss);
+      return;
+    }
     if (!failed) {
-      rec.markEl.textContent = "Sending";
+      rec.markEl.textContent = entry.state === "accepted" ? "Accepted"
+        : entry.state === "acceptance_uncertain" ? "Acceptance uncertain; reconnect to reconcile before resending" : "Sending";
       return;
     }
     rec.markEl.textContent = "Not sent ";
@@ -1383,7 +1685,10 @@ export function initChat({
     dismissBtn.type = "button";
     dismissBtn.className = "retry";
     dismissBtn.textContent = "Dismiss";
-    dismissBtn.addEventListener("click", () => store.dropChatUserTurn(entry.clientId));
+    dismissBtn.addEventListener("click", () => {
+      clearInputDraft(entry.clientId, entry.sessionId);
+      store.dropChatUserTurn(entry.clientId);
+    });
     rec.markEl.append(retryBtn, dismissBtn);
   }
 
@@ -1393,14 +1698,17 @@ export function initChat({
     const entry = store.getState().chat.pendingUser.find((p) => p.clientId === clientId);
     if (!entry || entry.state !== "failed") return;
     const nextId = makeClientId();
+    if (!saveInputDraft(nextId, entry.blocks)) return;
     diag("msg_send", { client_id: nextId });
     if (!send({ type: "turn", blocks: entry.blocks, client_id: nextId })) {
+      clearInputDraft(nextId);
       toast("Not connected, so the message was not sent", false);
       return;
     }
     store.batch(() => {
+      clearInputDraft(clientId, entry.sessionId);
       store.dropChatUserTurn(clientId);
-      store.queueChatUserTurn(nextId, entry.blocks);
+      store.queueChatUserTurn(nextId, entry.blocks, sessionId, durableInputs);
     });
   }
 
@@ -1442,6 +1750,31 @@ export function initChat({
     keepPendingAtEnd();
   }
 
+  const unboundRows = new Map();
+  function renderUnboundInputs(chat) {
+    for (const [id, rec] of unboundRows) {
+      if (!chat.unboundInputs[id]?.blocks) {
+        rec.row.remove();
+        unboundRows.delete(id);
+      }
+    }
+    for (const input of Object.values(chat.unboundInputs)) {
+      if (!input.blocks) continue;
+      let rec = unboundRows.get(input.clientId);
+      if (!rec) {
+        rec = buildPendingRow({ ...input, sentAt: input.at });
+        rec.row.className = "turn unboundturn";
+        rec.userEl.className = "msg user";
+        const note = document.createElement("div");
+        note.textContent = "Input with unknown run association.";
+        rec.userEl.appendChild(note);
+        unboundRows.set(input.clientId, rec);
+        chatLogEl.appendChild(rec.row);
+      }
+      renderDelivery(rec.markEl, input.clientId, input.blocks, chat.inputStates[input.clientId], null);
+    }
+  }
+
   function renderTurns(chat) {
     const following = stickToBottom;
     const scrollTop = chatLogEl.scrollTop;
@@ -1462,6 +1795,13 @@ export function initChat({
     chat.turns.forEach((t, index) => {
       seen.add(t.turn);
       let rec = turnEls.get(t.turn);
+      if (rec && rec.segments.length > t.segments.length) {
+        const old = rec.row;
+        rec = buildTurnRow(t.turn);
+        old.before(rec.row);
+        old.remove();
+        turnEls.set(t.turn, rec);
+      }
       if (!rec) {
         rec = buildTurnRow(t.turn);
         turnEls.set(t.turn, rec);
@@ -1469,9 +1809,10 @@ export function initChat({
         if (next) turnEls.get(next.turn).row.before(rec.row);
         else chatLogEl.appendChild(rec.row);
       }
-      if (rec.value !== t) {
-        updateTurnRow(rec, t);
+      if (rec.value !== t || rec.inputStates !== chat.inputStates) {
+        updateTurnRow(rec, t, chat);
         rec.value = t;
+        rec.inputStates = chat.inputStates;
       }
     });
     for (const [turn, rec] of turnEls) {
@@ -1480,6 +1821,7 @@ export function initChat({
         turnEls.delete(turn);
       }
     }
+    renderUnboundInputs(chat);
     renderPendingRows(chat);
     if (following) chatLogEl.scrollTop = chatLogEl.scrollHeight;
     else if (anchor?.isConnected) {
@@ -1815,11 +2157,13 @@ export function initChat({
     const busy = isBusy(chat);
     const steering = steers && busy && ready;
     const queueing = !steers && busy && ready;
-    gate(chatInputEl, viewerOnly ? titles.viewer_only : "");
-    gate(chatAttachBtn, viewerOnly ? titles.viewer_only : "");
-    chatSendBtn.disabled = uploading || viewerOnly;
-    chatSendBtn.textContent = steering ? "Steer" : (queueing ? "Queue" : "Send");
-    chatSendBtn.title = viewerOnly ? titles.viewer_only : uploading
+    const waiting = !!deferredSend;
+    cancelDeferredBtn.hidden = !waiting;
+    gate(chatInputEl, viewerOnly ? titles.viewer_only : waiting ? "Waiting for connection" : "");
+    gate(chatAttachBtn, viewerOnly ? titles.viewer_only : waiting ? "Waiting for connection" : "");
+    chatSendBtn.disabled = uploading || viewerOnly || waiting;
+    chatSendBtn.textContent = waiting ? "Waiting for connection…" : steering ? "Steer" : (queueing ? "Queue" : "Send");
+    chatSendBtn.title = waiting ? "Your message will be sent after the connection is ready" : viewerOnly ? titles.viewer_only : uploading
       ? "Waiting for an attachment to finish uploading"
       : (!ready ? titles[chat.agentStatus] || ""
         : (steering
@@ -1938,14 +2282,22 @@ export function initChat({
   let turnsFrame = null;
   let drawnTurns = null;
   let drawnPending = null;
+  let drawnInputStates = null;
+  let drawnUnbound = null;
+  let drawnConnection = null;
   function scheduleTurns(chat) {
-    if ((chat.turns === drawnTurns && chat.pendingUser === drawnPending) || turnsFrame !== null) return;
+    if ((chat.turns === drawnTurns && chat.pendingUser === drawnPending
+        && chat.inputStates === drawnInputStates && chat.unboundInputs === drawnUnbound
+        && store.getState().connection === drawnConnection) || turnsFrame !== null) return;
     const draw = () => {
       turnsFrame = null;
       const current = store.getState().chat;
       renderTurns(current);
       drawnTurns = current.turns;
       drawnPending = current.pendingUser;
+      drawnInputStates = current.inputStates;
+      drawnUnbound = current.unboundInputs;
+      drawnConnection = store.getState().connection;
     };
     if (typeof requestAnimationFrame === "function") {
       turnsFrame = requestAnimationFrame(draw);
@@ -1964,6 +2316,10 @@ export function initChat({
     chat.turns.forEach((t) => {
       (t.user || []).filter((b) => b.type === "context")
         .forEach((b) => list.push({ turn: t.turn, label: b.label, data: b.data }));
+      t.segments.filter((s) => s.kind === "user").forEach((s) => {
+        (s.blocks || []).filter((b) => b.type === "context")
+          .forEach((b) => list.push({ turn: t.turn, label: b.label, data: b.data }));
+      });
     });
     const signature = JSON.stringify(list);
     if (signature === reportedContexts) return;
@@ -1990,7 +2346,7 @@ export function initChat({
 
   store.subscribe("chat", render);
   // The status line and the banner read more than the chat slice.
-  for (const key of ["hostedJob", "starting", "paused", "connectionFailure"]) {
+  for (const key of ["hostedJob", "starting", "paused", "connectionFailure", "connection"]) {
     store.subscribe(key, render);
   }
   render();
@@ -2000,11 +2356,15 @@ export function initChat({
   function sendBlocks(blocks) {
     const clientId = makeClientId();
     diag("msg_send", { client_id: clientId });
-    if (!send({ type: "turn", blocks, client_id: clientId })) return false;
+    if (!saveInputDraft(clientId, blocks)) return false;
+    if (!send({ type: "turn", blocks, client_id: clientId })) {
+      clearInputDraft(clientId);
+      return false;
+    }
     // Held as pending, and drawn at once as a "You" row marked sending: the
     // server's `user_turn` for it, which every tab receives, replaces that row
     // with the logged message.
-    store.queueChatUserTurn(clientId, blocks);
+    store.queueChatUserTurn(clientId, blocks, sessionId, durableInputs);
     return true;
   }
 
@@ -2014,6 +2374,7 @@ export function initChat({
   }
 
   function doSend() {
+    if (deferredSend || viewerOnly) return;
     const text = chatInputEl.value.trim();
     const chat = store.getState().chat;
     const attachments = chat.attachments;
@@ -2032,10 +2393,19 @@ export function initChat({
     // attachment with no typed message is a case this composer allows.
     if (text) blocks.push({ type: "text", text });
     ready.filter((a) => a.kind === "context").forEach((a) => blocks.push(contextBlock(a)));
+    if (!canSend()) {
+      deferredSend = { blocks, text: chatInputEl.value, attachments,
+        principal: draftPrincipal, project: draftProject, session: sessionId };
+      renderSendButton(chat);
+      toast(draftPrincipal && draftProject && sessionId
+        ? "Connecting; your message will be sent when the connection is ready."
+        : "Connecting; review and send your message after the session is identified.", true);
+      return;
+    }
     if (!sendBlocks(blocks)) {
       // Nothing went out, so nothing will answer it: the message stays in
       // the composer to be sent again once the socket is back.
-      toast("Not connected, so the message was not sent", false);
+      if (!draftWriteFailed) toast("Not connected, so the message was not sent", false);
       return;
     }
     chatInputEl.value = "";
@@ -2052,7 +2422,7 @@ export function initChat({
     contexts.forEach((c) => blocks.push(contextBlock(c)));
     if (!blocks.length) return false;
     if (!sendBlocks(blocks)) {
-      toast("Not connected, so the message was not sent", false);
+      if (!draftWriteFailed) toast("Not connected, so the message was not sent", false);
       return false;
     }
     return true;
@@ -2166,7 +2536,7 @@ export function initChat({
     const lost = [];
     for (const clientId of unconfirmed) {
       const entry = store.getState().chat.pendingUser.find((p) => p.clientId === clientId);
-      if (!entry || entry.state === "failed") continue;
+      if (!entry || entry.state !== "sending") continue;
       // The replay shows the server never logged it. Sent once more on this
       // connection under the same client_id: the server drops a duplicate, so
       // a message that did arrive is not doubled. A second drop hands it back.
@@ -2184,10 +2554,22 @@ export function initChat({
   }
 
   function handleHello(session, snapshot = {}) {
+    const nextPrincipal = typeof snapshot.durablePrincipal === "string" ? snapshot.durablePrincipal : null;
+    const nextProject = typeof snapshot.durableProject === "string" ? snapshot.durableProject : null;
+    if (draftPrincipal !== nextPrincipal || draftProject !== nextProject) {
+      if (draftPrincipal !== null) {
+        for (const entry of store.getState().chat.pendingUser) {
+          if (entry.durable) store.dropChatUserTurn(entry.clientId);
+        }
+      }
+      draftPrincipal = nextPrincipal;
+      draftProject = nextProject;
+    }
     // Hosted snapshot viewers supply the same observation on their
     // session-like object, without a websocket hello frame.
     if (snapshot.compaction === undefined && session?.compaction !== undefined) {
       snapshot = {
+        ...snapshot,
         compaction: session.compaction,
         seq: session.compaction_seq ?? session.compaction?.seq ?? 0,
       };
@@ -2226,7 +2608,7 @@ export function initChat({
     // What this pane sent over an earlier connection is settled by the replay
     // that follows (see `unconfirmed`).
     unconfirmed = new Set(store.getState().chat.pendingUser
-      .filter((p) => p.state !== "failed" && !adopted.has(p.clientId)).map((p) => p.clientId));
+      .filter((p) => p.state === "sending" && !p.durable && !adopted.has(p.clientId)).map((p) => p.clientId));
     adopted.clear();
     clearTimeout(settleTimer);
     settleTimer = unconfirmed.size ? setTimeout(settleUnconfirmed, SETTLE_MS) : null;
@@ -2234,7 +2616,14 @@ export function initChat({
     // restarted into a new conversation): the turns on screen belong to
     // another conversation, and this one's history arrives in the replay.
     const nextSessionId = session && session.id ? session.id : null;
+    for (const entry of store.getState().chat.pendingUser) {
+      if (entry.durable && entry.state === "sending"
+          && (entry.sessionId !== nextSessionId || snapshot.durableInputs !== true)) {
+        store.markPendingAcceptanceUncertain(entry.clientId, "Acceptance cannot be checked in this session.", entry.sessionId);
+      }
+    }
     if (sessionId !== null && nextSessionId !== sessionId) {
+      clearRestoredInputs();
       compactionSeq = null;
       hasCompaction = false;
       renderCompaction(compactionEl, null);
@@ -2279,6 +2668,10 @@ export function initChat({
     // conversation to export, which the button reflects by staying disabled.
     sessionId = nextSessionId;
     viewerOnly = sessionId === "viewer-only";
+    durableInputs = snapshot.durableInputs === true;
+    if (draftPrincipal && draftProject) loadInputDrafts();
+    drawnPending = null;
+    scheduleTurns(store.getState().chat);
     steers = !!(session && session.steers);
     // The status line's tooltip depends on viewerOnly, set only now.
     renderPaneState(store.getState().chat);
@@ -2287,6 +2680,33 @@ export function initChat({
     renderInterrupt(store.getState().chat);
     renderExportButton();
   }
+  function handleLive() {
+    if (!viewerOnly && sessionId && durableInputs) {
+      for (const entry of store.getState().chat.pendingUser) {
+        if ((entry.state === "acceptance_uncertain" || (entry.state === "sending" && entry.durable))
+            && entry.sessionId === sessionId) {
+          send({ type: "input_status", client_id: entry.clientId });
+        }
+      }
+    }
+    if (deferredSend) {
+      const pending = deferredSend;
+      deferredSend = null;
+      if (!pending.principal || !pending.project || !pending.session
+          || pending.principal !== draftPrincipal || pending.project !== draftProject || pending.session !== sessionId) {
+        toast("The session or account changed while connecting; review the draft and send again.", false);
+      } else if (viewerOnly || chatInputEl.value !== pending.text || store.getState().chat.attachments !== pending.attachments) {
+        toast("The draft changed while connecting; review it and send again.", false);
+      } else if (sendBlocks(pending.blocks)) {
+        chatInputEl.value = "";
+        store.clearChatAttachments();
+      } else if (!draftWriteFailed) {
+        toast("The message was not sent; it remains in the composer.", false);
+      }
+      renderSendButton(store.getState().chat);
+    }
+  }
+
 
   // `meta.replayed` marks the history a connection opens with. It builds the
   // conversation like any live event, but state the hello already reported
@@ -2405,10 +2825,14 @@ export function initChat({
         }
         break;
       case "user_turn":
+        if (event.client_id) clearInputDraft(event.client_id);
         store.setChatUserTurn(
           event.turn, event.blocks, event.client_id || null, event.automation_source || null,
-          event.redelivery_of ?? null, event.at ?? null,
+          event.redelivery_of ?? null, event.at ?? null, event.delivery ?? null,
         );
+        if (event.delivery === "pending" || event.delivery === "steer") {
+          store.setChatDelivery(event.client_id, "accepted", null, meta.seq ?? null);
+        }
         if (loggedClientId) diag("msg_logged", { client_id: loggedClientId });
         // Only a human answering can clear an attention prompt.
         if (!meta.history && !event.automation_source) {
@@ -2417,7 +2841,59 @@ export function initChat({
         }
         break;
       case "input_state":
-        store.setChatInputState(event.turn, event.state, event.detail || null);
+        if (event.client_id) {
+          if (!["not_accepted", "acceptance_uncertain"].includes(event.state)
+              && Number.isInteger(event.turn) && Array.isArray(event.blocks)) {
+            if (event.unbound === true) store.unbindChatInput(event.client_id);
+            clearInputDraft(event.client_id);
+            store.setChatUserTurn(event.turn, event.blocks, event.client_id, null, null, null, "pending");
+          } else if (event.state === "accepted") {
+            store.acceptPendingChatUserTurn(event.client_id);
+          }
+          if (event.state === "acceptance_uncertain") {
+            store.markPendingAcceptanceUncertain(event.client_id, event.reason || null, sessionId);
+          }
+          if (event.state === "not_accepted") {
+            store.markPendingNotAccepted(event.client_id, event.reason || null);
+          }
+          const deliveryState = event.interrupt_uncertain ? "interrupt_uncertain"
+            : event.resend_available ? "resend_available" : event.state;
+          store.setChatDelivery(event.client_id, deliveryState, event.reason || event.detail || null, event.seq ?? meta.seq ?? null);
+        } else if (event.turn != null) {
+          store.setChatInputState(event.turn, event.state, event.detail || null);
+        }
+        break;
+      case "input_restored":
+        {
+          const entries = Array.isArray(event.entries) ? event.entries
+            : Array.isArray(event.blocks) ? [{ blocks: event.blocks }] : [];
+          const visible = entries.length ? entries : (event.images_dropped || event.truncated ? [{ blocks: [] }] : []);
+          visible.forEach((entry, index) => {
+            if (!Array.isArray(entry.blocks)) return;
+            const key = Number.isInteger(meta.seq) ? `${meta.seq}:${index}` : Symbol();
+            store.addChatRestoredInput(Number.isInteger(event.turn) ? event.turn : trackedTurn,
+              key, entry.blocks, { queue: entry.queue, images_dropped: event.images_dropped, truncated: event.truncated });
+          });
+        }
+        break;
+      case "input_interrupt_uncertain":
+        store.setChatDelivery(event.client_id, "interrupt_uncertain", event.reason || null, meta.seq ?? null);
+        break;
+      case "input_resend_available":
+        store.setChatDelivery(event.client_id, "resend_available", null, meta.seq ?? null);
+        break;
+      case "input_unbound":
+        store.unbindChatInput(event.client_id);
+        break;
+      case "input_turn":
+        store.assignChatInputTurn(event.client_id, event.turn);
+        break;
+      case "input_submitted":
+      case "input_local":
+      case "input_failed":
+      case "input_delivery_uncertain":
+      case "input_withdrawn":
+        store.setChatDelivery(event.client_id, event.kind.slice(6), event.reason || null, meta.seq ?? null);
         break;
       case "text_delta":
         store.appendChatTextDelta(event.turn, event.text, event.at ?? null);
@@ -2436,7 +2912,7 @@ export function initChat({
       case "turn_interrupted":
         // A task-loss record closes the active UI turn without inventing a turn_end.
         if (meta.hostedFeed && meta.durable && !meta.provisional && event.turn != null) {
-          store.completeChatHistory(new Set([event.turn]));
+          store.completeChatHistory(new Set([event.turn]), true);
         }
         break;
       case "turn_end":
@@ -2532,6 +3008,7 @@ export function initChat({
           renderCompaction(compactionEl, null);
         }
         if (meta.history) break;
+        clearRestoredInputs();
         resetHistory();
         feedStates.clear();
         feedToolTurns.clear();
@@ -2679,7 +3156,7 @@ export function initChat({
   }
 
   return {
-    handleHello, handleEvent, handleRefused, adoptSent,
+    handleHello, handleLive, handleEvent, handleRefused, adoptSent,
     setContext, removeContext, sendMessage, showTurn,
     dispose: () => unregisterMenu?.(),
   };

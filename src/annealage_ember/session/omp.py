@@ -890,6 +890,89 @@ class OmpSession:
                 self._automation_completion = None
                 self._automation_attempt_id = None
 
+    def durable_input_ready(self):
+        return not (
+            self._client is None
+            or self._status != AGENT_READY
+            or self._closing
+            or self._profile_pending is not None
+            or self._profile_task is not None
+            or self._compact_task is not None
+            or self._automation_attempt_id is not None
+        )
+
+    async def submit_durable_input(self, blocks, turn, before_send, *, on_written=None):
+        """Submit one durable input, returning its confirmed RPC outcome."""
+        if not self.durable_input_ready():
+            return None
+        loop = asyncio.get_running_loop()
+        expanded = await loop.run_in_executor(
+            None, turn_images.expand_turn_blocks, blocks, self.cwd
+        )
+        message, images = _to_omp_prompt(expanded)
+        # A user message beginning with a slash must not invoke an omp command.
+        if message.startswith("/"):
+            message = "\\" + message
+        bound_turn = await before_send()
+        if isinstance(bound_turn, tuple):
+            turn, prefix = bound_turn
+            if prefix:
+                prefix_text, _ = _to_omp_prompt(prefix)
+                message = prefix_text + "\n\n" + message
+        elif bound_turn is not None:
+            turn = bound_turn
+        started = not self._running
+        if started:
+            self._turn = turn
+            self._next_input_turn = max(self._next_input_turn, turn)
+            self._turn_started = time.monotonic()
+            self._cancel_idle_compaction()
+            self._running = True
+        client = self._client
+
+        def send():
+            request_id = client._next_request_id()
+            if on_written is None:
+                invoked = client._submit_prompt(
+                    "prompt",
+                    request_id,
+                    message=message,
+                    images=images,
+                    streamingBehavior="steer",
+                )
+            else:
+                with client.observe_write(on_written):
+                    invoked = client._submit_prompt(
+                        "prompt",
+                        request_id,
+                        message=message,
+                        images=images,
+                        streamingBehavior="steer",
+                    )
+            return "submitted" if invoked else "local"
+
+        try:
+            state = await self._run_blocking(send)
+            if started and state == "local":
+                self._running = False
+                self._emit(TurnEnd(turn=turn, stop_reason="end_turn", cost_usd=None))
+            return state, None
+        except (SendRefused, RpcCommandError) as exc:
+            if started:
+                self._running = False
+                self._emit(TurnEnd(turn=turn, stop_reason="rejected", cost_usd=None))
+            return "failed", str(exc)
+        except Exception as exc:
+            if _process_gone(exc):
+                end_untracked = self._running and self._active_input_id is None
+                self._fail(exc)
+                if end_untracked:
+                    self._running = False
+                    self._emit(
+                        TurnEnd(turn=self._turn, stop_reason="backend_exited", cost_usd=None)
+                    )
+            return "delivery_uncertain", str(exc)
+
     async def submit_turn(
         self, blocks: list, viewer: Optional[str] = None, *, send_check=None, on_send_refused=None
     ) -> None:
@@ -1112,8 +1195,8 @@ class OmpSession:
                 "warning: permission decision %s was not applied: %r\n" % (request_id, exc)
             )
 
-    async def interrupt(self) -> None:
-        await self._interrupt()
+    async def interrupt(self):
+        return await self._interrupt(restore=getattr(self, "durable_input_mode", False))
 
     async def stop_for_revocation(
         self, deadline: float = 3.0, settle: float = 5.0, kill_deadline: float = 3.0
@@ -1172,7 +1255,7 @@ class OmpSession:
         self._timeout_interrupt_turn = self._turn if self._running else None
         return await self._interrupt()
 
-    async def _interrupt(self) -> bool:
+    async def _interrupt(self, restore=False):
         """Deny every pending permission request before sending `omp`'s own
         ``abort``, not after -- the same ordering ``CodexSession.interrupt``
         uses and for the identical reason: a pending write-class approval or
@@ -1199,8 +1282,9 @@ class OmpSession:
                     pass
         self._aborted_turn = self._turn
         try:
-            await asyncio.get_running_loop().run_in_executor(
-                self._abort_executor, self._client.abort
+            result = await asyncio.get_running_loop().run_in_executor(
+                self._abort_executor,
+                self._client.abort_and_restore_queue if restore else self._client.abort,
             )
         except Exception as exc:
             # Best-effort, like the other two backends: the turn is either
@@ -1214,7 +1298,7 @@ class OmpSession:
                 return False
             sys.stderr.write("warning: interrupt failed: %r\n" % (exc,))
             return False
-        return True
+        return result if restore else True
 
     @property
     def model_profile_status(self):
@@ -1460,6 +1544,9 @@ class OmpSession:
             elif instructions:
                 client_kwargs["append_system_prompt"] = instructions
             settings = {key: dict(value) for key, value in _BASE_SETTINGS.items()}
+            if getattr(self, "durable_input_mode", False):
+                settings["steeringMode"] = "all"
+                settings["interruptMode"] = "immediate"
             if self._compaction_threshold_tokens:
                 settings["compaction"] = {
                     "thresholdTokens": self._compaction_threshold_tokens,

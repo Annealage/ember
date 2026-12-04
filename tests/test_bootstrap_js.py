@@ -134,7 +134,7 @@ globalThis.jobEnded = true;
 const serverFetcher = async () => ({ status: globalThis.jobEnded ? 503 : 200, json: async () => ({ error: { type: "job_ended" } }) });
 const stubs = {
   chat: noTurns,
-  initChat: (o) => { log.chat++; log.chatSend = o.send; return { handleHello() {}, handleEvent() {}, handleRefused: (r, id) => log.refused.push([r, id]), adoptSent() {} }; },
+  initChat: (o) => { log.chat++; log.chatSend = o.send; return { handleHello() {}, handleLive() {}, handleEvent() {}, handleRefused: (r, id) => log.refused.push([r, id]), adoptSent() {} }; },
   initPause: () => ({ setPausedFromServer() {} }),
   initReview: () => ({ onEvent: {}, onLive() {}, onFallback() {} }),
   initSettings: () => ({ load() {} }),
@@ -173,7 +173,7 @@ stubs.fail = "refused";
 handlersOf.onFallback(); elements.sessionStart.click(); await flush();
 results.hostedRefused = { ...snap(), ws: log.ws };
 
-// a finished turn then a closed relay is idle, not unavailable; a send resumes
+// A finished turn then a closed relay is idle; a send starts admission.
 stubs.fail = null; stubs.chat = { ...noTurns, turns: [ok] };
 const turn = { type: "turn", blocks: [], client_id: "c1" };
 async function idleSession() {
@@ -191,12 +191,12 @@ await flush();
 results.idleSendHeld = { admitted: log.admissions.length - before, sent: log.sent.length };
 handlersOf.onLive();
 results.idleSendSent = { sent: log.sent.map((f) => f.client_id), refused: log.refused.length };
-// a resume that never comes back puts the message back in the composer
+// A resume timeout cannot claim that the original frame was sent.
 await idleSession();
 log.chatSend(turn); await flush();
 await new Promise((r) => setTimeout(r, 150));
 results.idleSendTimedOut = { sent: log.sent.length, refused: log.refused.map((r) => r[1]) };
-// a failed admission does too
+// A failed admission also leaves the original frame unsent.
 await idleSession();
 stubs.fail = "refused"; log.chatSend(turn); await flush();
 results.idleSendFailed = { sent: log.sent.length, refused: log.refused.map((r) => r[1]) };
@@ -412,15 +412,15 @@ def test_a_failed_start_stays_an_explicit_error_with_the_reason_and_a_retry(resu
     )
 
 
-def test_a_message_sent_while_idle_resumes_the_session_and_goes_out_once_live(results):
-    assert results["idleSendReturned"] is True
+def test_a_message_sent_while_idle_stays_in_composer_until_hello(results):
+    assert results["idleSendReturned"] is False
     assert results["idleSendHeld"] == {"admitted": 1, "sent": 0}
-    assert results["idleSendSent"] == {"sent": ["c1"], "refused": 0}
+    assert results["idleSendSent"] == {"sent": [], "refused": 0}
 
 
-def test_a_message_that_could_not_resume_the_session_goes_back_to_the_composer(results):
-    assert results["idleSendTimedOut"] == {"sent": 0, "refused": ["c1"]}
-    assert results["idleSendFailed"] == {"sent": 0, "refused": ["c1"]}
+def test_an_unsent_message_needs_no_refusal_if_resume_fails(results):
+    assert results["idleSendTimedOut"] == {"sent": 0, "refused": []}
+    assert results["idleSendFailed"] == {"sent": 0, "refused": []}
 
 
 def test_a_busy_admission_is_asked_again_a_couple_of_times_and_then_reported(results):
