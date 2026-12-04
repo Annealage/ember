@@ -567,7 +567,7 @@ class _HostedVerifier:
         self.error = error
         self.calls = []
 
-    def verify(self, token, requested_operation):
+    def verify(self, token, requested_operation, *, viewer=False):
         self.calls.append((token, requested_operation))
         if self.error:
             raise self.error
@@ -701,7 +701,7 @@ async def test_hosted_resident_http_and_ws_reject_each_others_grants(served_dir,
             super().__init__()
             self.token = token
 
-        def verify(self, token, operation):
+        def verify(self, token, operation, *, viewer=False):
             if token != self.token:
                 raise ValueError("wrong audience")
             return super().verify(token, operation)
@@ -725,6 +725,74 @@ async def test_hosted_resident_http_and_ws_reject_each_others_grants(served_dir,
     assert denied.status_code == 403
     accepted, _ = await _converse(app, [HELLO], headers=headers("ws-grant"))
     assert accepted is Response.already_handled
+
+
+async def test_hosted_resident_classifies_each_dispatched_http_and_ws_route(served_dir, tmp_path):
+    from microdot import Microdot
+
+    from annealage_ember import settings
+
+    calls = []
+
+    class Verifier:
+        def verify(self, token, operation, *, viewer):
+            calls.append((token, operation, viewer))
+            claims = _HostedClaims()
+            claims.view = token
+            return claims
+
+    def viewer_route(app, req):
+        assert req.app is app
+        assert req.route is not None
+        return req.path.endswith(("/whoami", "/ws"))
+
+    verifier = Verifier()
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        hosted_verifier=verifier,
+        hosted_ws_verifier=verifier,
+        hosted_viewer_route=viewer_route,
+        settings=settings.resolve(tmp_path),
+    )
+    headers = {"Authorization": "Bearer files", "Origin": ORIGIN}
+    client = make_test_client(app)
+    assert (await client.get("/whoami", headers=headers)).status_code == 200
+    assert (await client.get("/settings", headers=headers)).status_code == 403
+    response, _ = await _converse(app, [HELLO], headers=headers)
+    assert response is Response.already_handled
+    assert calls == [
+        ("files", "project.read", True),
+        ("files", "project.read", False),
+        ("files", "project.read", True),
+    ]
+
+    root = Microdot()
+    root.mount(app, url_prefix="/project")
+    client = make_test_client(root)
+    assert (await client.get("/project/whoami", headers=headers)).status_code == 200
+    assert (await client.get("/project/settings", headers=headers)).status_code == 403
+    full_headers = {**headers, "Authorization": "Bearer full"}
+    assert (await client.get("/project/settings", headers=full_headers)).status_code == 200
+
+
+async def test_hosted_resident_files_view_fails_closed_without_a_resolver(served_dir, tmp_path):
+    from annealage_ember import settings
+
+    claims = _HostedClaims()
+    claims.view = "files"
+    verifier = _HostedVerifier(claims)
+    app = create_toy_app(
+        served_dir,
+        auth="hosted",
+        hosted_verifier=verifier,
+        hosted_ws_verifier=verifier,
+        settings=settings.resolve(tmp_path),
+    )
+    headers = {"Authorization": "Bearer signed-token", "Origin": ORIGIN}
+    assert (await make_test_client(app).get("/whoami", headers=headers)).status_code == 403
+    response, _ = await _converse(app, [HELLO], headers=headers)
+    assert response.status_code == 403
 
 
 async def test_hosted_ws_expiry_before_hello_does_not_replay(served_dir, tmp_path, monkeypatch):
@@ -762,12 +830,8 @@ async def test_hosted_ws_expiry_before_hello_does_not_replay(served_dir, tmp_pat
     assert b"private-history-marker" not in b"".join(captured[0].written)
 
 
-async def test_files_view_ws_hides_conversation_but_replays_project_changes(served_dir, tmp_path):
+async def test_files_view_ws_hides_conversation_and_refuses_turns(served_dir, tmp_path):
     from annealage_ember import settings
-
-    class ProjectChange:
-        def to_wire(self):
-            return {"kind": "build_changed", "marker": "visible-build-marker"}
 
     claims = _HostedClaims()
     claims.view = "files"
@@ -779,12 +843,12 @@ async def test_files_view_ws_hides_conversation_but_replays_project_changes(serv
         runtime="resident",
         hosted_verifier=verifier,
         hosted_ws_verifier=verifier,
+        hosted_viewer_route=lambda app, req: req.path == "/ws",
         settings=settings.resolve(tmp_path),
     )
     app.agent_event_log.append(
         UserTurn(turn=1, blocks=[{"type": "text", "text": "private-conversation-marker"}])
     )
-    app.agent_event_log.append(ProjectChange())
     captured = []
     result, _ = await _converse(
         app,
@@ -794,7 +858,6 @@ async def test_files_view_ws_hides_conversation_but_replays_project_changes(serv
     )
     wire = b"".join(captured[0].written)
     assert result is Response.already_handled
-    assert b"visible-build-marker" in wire
     assert b"private-conversation-marker" not in wire
     assert b'"model"' not in wire
     assert not _logged(app, "user_turn")[-1]["blocks"][0]["text"] == "not-allowed"

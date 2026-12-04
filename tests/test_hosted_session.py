@@ -33,7 +33,7 @@ class _Verifier:
         self.ops = ops
         self.sub = sub
 
-    def verify(self, token, operation):
+    def verify(self, token, operation, *, viewer=False):
         if token != "delegation":
             raise ValueError("invalid delegation")
         return SimpleNamespace(

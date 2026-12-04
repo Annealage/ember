@@ -26,7 +26,7 @@ class _Verifier:
         self.expiry = expiry
         self.ops = ops
 
-    def verify(self, token, operation):
+    def verify(self, token, operation, *, viewer=False):
         subs = {"alice": PRINCIPAL, "bob": OTHER}
         if token not in subs:
             raise ValueError("invalid delegation")

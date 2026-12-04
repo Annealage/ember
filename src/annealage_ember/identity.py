@@ -23,7 +23,7 @@ import unicodedata
 from email.errors import HeaderParseError
 from email.header import decode_header, make_header
 from pathlib import Path
-from typing import FrozenSet, Iterable, Optional, Protocol
+from typing import FrozenSet, Iterable, Optional, Protocol, Union
 
 from .app_config import validate_auth
 from .http.ws import _origin_is_allowed, _token_is_allowed
@@ -45,6 +45,12 @@ class HostedVerifier(Protocol):
     """Verify a hosted delegation token for the operation being attempted."""
 
     def verify(self, token: str, requested_operation: str) -> HostedClaims: ...
+
+
+class HostedResidentVerifier(Protocol):
+    """Verify a resident delegation against the dispatched route's visibility."""
+
+    def verify(self, token: str, requested_operation: str, *, viewer: bool) -> HostedClaims: ...
 
 
 DELEGATION_HEADER = "Authorization"
@@ -236,9 +242,10 @@ class BrowserAuth:
         *,
         allowed_origins: Iterable[str] = (),
         auth: str = "local",
-        hosted_verifier: Optional[HostedVerifier] = None,
-        hosted_ws_verifier: Optional[HostedVerifier] = None,
+        hosted_verifier: Optional[Union[HostedVerifier, HostedResidentVerifier]] = None,
+        hosted_ws_verifier: Optional[Union[HostedVerifier, HostedResidentVerifier]] = None,
         require_hosted_view: bool = False,
+        hosted_viewer_route=None,
     ):
         validate_auth(auth)
         if auth == "hosted" and hosted_verifier is None:
@@ -252,6 +259,7 @@ class BrowserAuth:
             hosted_ws_verifier if hosted_ws_verifier is not None else hosted_verifier
         )
         self._require_hosted_view = require_hosted_view
+        self._hosted_viewer_route = hosted_viewer_route
 
     def expired(self, human: Human) -> bool:
         """Whether a hosted delegation attached to ``human`` has expired."""
@@ -288,10 +296,20 @@ class BrowserAuth:
                 return None
             try:
                 verifier = self._hosted_ws_verifier if websocket else self._hosted_verifier
-                claims = verifier.verify(token, requested_operation)
+                if self._require_hosted_view:
+                    viewer = (
+                        self._hosted_viewer_route(req.app, req) is True
+                        if self._hosted_viewer_route is not None
+                        else False
+                    )
+                    claims = verifier.verify(token, requested_operation, viewer=viewer)
+                else:
+                    claims = verifier.verify(token, requested_operation)
             except Exception:
                 return None
             if self._require_hosted_view and getattr(claims, "view", None) not in ("full", "files"):
+                return None
+            if self._require_hosted_view and claims.view == "files" and not viewer:
                 return None
             if requested_operation not in claims.ops:
                 return None
@@ -372,6 +390,7 @@ __all__ = [
     "PRINCIPAL_DISPLAY_HEADER",
     "BrowserAuth",
     "HostedClaims",
+    "HostedResidentVerifier",
     "HostedVerifier",
     "Human",
     "TailscaleIdentity",

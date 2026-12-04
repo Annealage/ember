@@ -74,7 +74,7 @@ def _put(client, changes, *, token=TOKEN, body=None):
 
 
 class _HostedVerifier:
-    def verify(self, token, operation):
+    def verify(self, token, operation, *, viewer=False):
         if token != "delegation":
             raise ValueError("invalid delegation")
         return SimpleNamespace(

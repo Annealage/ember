@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from microdot import Microdot, Request
 
@@ -73,7 +73,13 @@ from .http.ws import (
     submit_internal_turn,
     withdraw_durable,
 )
-from .identity import HOSTED_OPERATIONS, BrowserAuth, HostedVerifier, check_bind
+from .identity import (
+    HOSTED_OPERATIONS,
+    BrowserAuth,
+    HostedResidentVerifier,
+    HostedVerifier,
+    check_bind,
+)
 from .review.watcher import ReviewWatcher
 from .session import secret_paths
 from .session.base import (
@@ -288,8 +294,9 @@ def create_app(
     upload_actions=(),
     auth="local",
     runtime="resident",
-    hosted_verifier: Optional[HostedVerifier] = None,
-    hosted_ws_verifier: Optional[HostedVerifier] = None,
+    hosted_verifier: Optional[Union[HostedVerifier, HostedResidentVerifier]] = None,
+    hosted_ws_verifier: Optional[Union[HostedVerifier, HostedResidentVerifier]] = None,
+    hosted_viewer_route=None,
     hosted_worker_claims=None,
     hosted_state_dir=None,
     hosted_upload_dir=None,
@@ -354,6 +361,8 @@ def create_app(
     by ``hosted_verifier``. Hosted resident apps must also supply
     ``hosted_ws_verifier`` for the distinct WebSocket token audience; jobs
     use the request verifier for both unless an alternative is provided.
+    Resident verifiers receive a per-request ``viewer`` flag from
+    ``hosted_viewer_route(app, request)``. Without a resolver the flag is false.
     ``runtime`` selects a resident process or a job; local authentication is
     supported only with the resident runtime.
 
@@ -562,6 +571,7 @@ def create_app(
         auth=auth,
         hosted_verifier=hosted_verifier,
         hosted_ws_verifier=hosted_ws_verifier,
+        hosted_viewer_route=hosted_viewer_route,
         require_hosted_view=auth == "hosted" and runtime == "resident",
     )
     agent_mode = session_id is not None or external_agents
