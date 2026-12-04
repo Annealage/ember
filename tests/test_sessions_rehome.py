@@ -163,6 +163,22 @@ def test_hosted_import_refuses_mismatched_evidence_without_changing_files(tmp_pa
     assert source.read_bytes() == before_source
 
 
+@pytest.mark.parametrize("overlap", ["state", "native"])
+def test_hosted_import_refuses_to_mutate_source_paths(tmp_path, overlap):
+    sid, source, _events, _stage, _final, _native, binding = _hosted_import(tmp_path)
+    source_meta = sessions.meta_path(binding["old_state_root"], sid)
+    before_meta, before_native = source_meta.read_bytes(), source.read_bytes()
+    if overlap == "state":
+        binding["staged_state_root"] = binding["old_state_root"]
+    else:
+        binding["staged_native_dir"] = binding["old_native_dir"]
+        binding["staged_native_file"] = binding["old_native_file"]
+    with pytest.raises(ValueError, match="source"):
+        sessions.rehome_import_session(sid, **binding)
+    assert source_meta.read_bytes() == before_meta
+    assert source.read_bytes() == before_native
+
+
 @pytest.mark.asyncio
 async def test_hosted_import_keeps_pending_and_ambiguous_input_recovery(tmp_path):
     from annealage_ember.session.base import UserTurn

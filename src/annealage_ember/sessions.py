@@ -466,6 +466,10 @@ def rehome_import_session(
     staged_state_root = _import_path(staged_state_root, "staged_state_root", local=True)
     final_state_root = _import_path(final_state_root, "final_state_root", local=True)
     old_state_root = _import_path(old_state_root, "old_state_root")
+    if Path(staged_state_root).is_relative_to(old_state_root) or Path(
+        old_state_root
+    ).is_relative_to(staged_state_root):
+        raise ValueError("the staged state root must not overlap the source state root")
     path = meta_path(staged_state_root, session_id)
     if path.is_symlink() or not path.is_file() or path.resolve() != path:
         raise ValueError("the staged session metadata must be a regular file without symlinks")
@@ -501,6 +505,10 @@ def rehome_import_session(
         old_native_file = _import_path(old_native_file, "old_native_file")
         staged_native_file = _import_path(staged_native_file, "staged_native_file", local=True)
         final_native_file = _import_path(final_native_file, "final_native_file", local=True)
+        if Path(staged_native_file).is_relative_to(old_native_dir):
+            raise ValueError(
+                "the staged native file must not be inside the source native directory"
+            )
         _import_file_in(old_native_file, old_native_dir, "old_native_file")
         staged_relative = _import_file_in(
             staged_native_file, staged_native_dir, "staged_native_file"
