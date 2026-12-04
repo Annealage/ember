@@ -27,6 +27,11 @@ refuses to resume or list a session recorded against a different one.
 Resuming the wrong conversation under an id that looks right is worse than
 reporting it as unknown.
 
+``rehome_import_session`` rebinds one offline staged session using separately
+verified source state, working-directory and native-file evidence. It writes
+final paths into staged metadata, leaving journals and pending markers intact.
+The importer publishes only after every required binding succeeds.
+
 Turn count and cost are derived from ``events.jsonl`` rather than kept a
 second time in ``meta.json``: ``EventLog`` is already the one writer of
 that file, and a count kept separately in ``meta.json`` would need someone
@@ -406,6 +411,118 @@ def rehome(old_dir, new_dir) -> dict:
         if _rehome_omp_file(path, old, new):
             done["omp_files"] += 1
     return done
+
+
+def _import_path(value, name, *, local=False):
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError("%s must be an absolute canonical path" % name)
+    path = os.fspath(value)
+    if not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path:
+        raise ValueError("%s must be an absolute canonical path" % name)
+    if local and os.path.realpath(path) != path:
+        raise ValueError("%s must not contain symlinks" % name)
+    return path
+
+
+def _import_file_in(path, directory, name):
+    try:
+        relative = Path(path).relative_to(directory)
+    except ValueError:
+        raise ValueError("%s must be inside its native directory" % name) from None
+    if not relative.parts:
+        raise ValueError("%s must name a native file" % name)
+    return relative
+
+
+def rehome_import_session(
+    session_id,
+    *,
+    staged_state_root,
+    final_state_root,
+    old_state_root,
+    old_cwd=None,
+    final_cwd=None,
+    old_native_dir=None,
+    staged_native_dir=None,
+    final_native_dir=None,
+    old_native_file=None,
+    staged_native_file=None,
+    final_native_file=None,
+    native_sha256=None,
+):
+    """Rebind one offline staged session using independently established source paths.
+
+    The caller supplies trusted provenance and holds the staging tree exclusively.
+    Native files must already be staged. A failure leaves the source untouched;
+    the caller must discard the staging tree rather than publish it.
+    """
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id in (".", "..")
+        or Path(session_id).name != session_id
+    ):
+        raise ValueError("session_id must be one path segment")
+    staged_state_root = _import_path(staged_state_root, "staged_state_root", local=True)
+    final_state_root = _import_path(final_state_root, "final_state_root", local=True)
+    old_state_root = _import_path(old_state_root, "old_state_root")
+    path = meta_path(staged_state_root, session_id)
+    if path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise ValueError("the staged session metadata must be a regular file without symlinks")
+    meta = _read_json(path)
+    old_key = hashlib.sha256(old_state_root.encode("utf-8")).hexdigest()[:16]
+    if not isinstance(meta, dict) or meta.get("session_id") != session_id:
+        raise ValueError("the staged session metadata does not match the session")
+    if meta.get("project_key") != old_key:
+        raise ValueError("the session project key does not match the source state root")
+
+    binding = (
+        old_native_dir,
+        staged_native_dir,
+        final_native_dir,
+        old_native_file,
+        staged_native_file,
+        final_native_file,
+        native_sha256,
+    )
+    recorded = meta.get("omp_session_file")
+    if recorded is not None and not isinstance(recorded, str):
+        raise ValueError("the recorded native file is invalid")
+    if recorded:
+        old_cwd = _import_path(old_cwd, "old_cwd")
+        final_cwd = _import_path(final_cwd, "final_cwd", local=True)
+        if old_cwd == "/annealage/recovered":
+            raise ValueError("the source cwd is a recovery placeholder")
+        if any(value is None for value in binding):
+            raise ValueError("the session requires a complete native file binding")
+        old_native_dir = _import_path(old_native_dir, "old_native_dir")
+        staged_native_dir = _import_path(staged_native_dir, "staged_native_dir", local=True)
+        final_native_dir = _import_path(final_native_dir, "final_native_dir", local=True)
+        old_native_file = _import_path(old_native_file, "old_native_file")
+        staged_native_file = _import_path(staged_native_file, "staged_native_file", local=True)
+        final_native_file = _import_path(final_native_file, "final_native_file", local=True)
+        _import_file_in(old_native_file, old_native_dir, "old_native_file")
+        staged_relative = _import_file_in(
+            staged_native_file, staged_native_dir, "staged_native_file"
+        )
+        final_relative = _import_file_in(final_native_file, final_native_dir, "final_native_file")
+        if staged_relative != final_relative:
+            raise ValueError("the staged and final native files must have the same relative path")
+        if recorded != old_native_file:
+            raise ValueError("the recorded native file does not match the source binding")
+        from .session.omp_session_file import relocate_session_file
+
+        relocate_session_file(
+            staged_native_file,
+            final_cwd,
+            expected_cwd=old_cwd,
+            expected_sha256=native_sha256,
+        )
+        meta["omp_session_file"] = final_native_file
+    elif any(value is not None for value in binding):
+        raise ValueError("a session without a native file must not have a native binding")
+    meta["project_key"] = hashlib.sha256(final_state_root.encode("utf-8")).hexdigest()[:16]
+    _write_json_atomic(path, meta)
 
 
 def resolve_continue(project_dir) -> Optional[str]:

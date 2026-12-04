@@ -932,6 +932,8 @@ Hosted resident upload responses use project-relative asset URLs, and front-door
 
 Files-view WebSockets receive a redacted hello and public change events, not conversation history. On each connection the page refetches its current state; the server catches up changes after the hello from its bounded event ring before registering the viewer. If that gap exceeds the ring, the server closes the socket so the page reconnects and refetches.
 
+`sessions.rehome_import_session` prepares one session in an offline staged import. The importer supplies the verified source state root and, for a native conversation, its original cwd, source file path and SHA-256, plus separate staged and final paths. Ember checks the session project key, native binding, digest and cwd before rewriting the staged metadata and native header. Journals and pending markers are unchanged. The importer must retain the source and discard the staging tree on failure; unknown source paths do not establish a resumable session.
+
 ### Observability
 
 `annealage_ember.observability` is the one metrics module for every product in a process: one `prometheus_client` registry (`registry()`, with process CPU/memory/fds, GC and thread counts), get-or-create `counter`/`gauge`/`histogram` that refuse a conflicting redefinition and any label named like an identity, path or payload (`session`, `project`, `path`, `model`, `user`, ...), `bounded(value, allowed)` to keep a label's values to a fixed set, and `add_collector` for gauges computed at scrape time. Metric names start `annealage_`.

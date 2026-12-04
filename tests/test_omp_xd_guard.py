@@ -256,6 +256,91 @@ async def test_a_conversation_an_earlier_version_recorded_resumes_with_its_histo
     assert len({json.dumps(r.get("prompt_cache_key")) for r in model.requests}) == 1
 
 
+async def test_hosted_legacy_session_import_resumes_with_stock_omp(loopback, tmp_path):
+    import asyncio
+    import hashlib
+
+    from annealage_ember import sessions
+    from annealage_ember.session.base import TurnEnd
+    from annealage_ember.session.omp import OmpSession
+    from annealage_ember.session.permissions import PermissionBroker
+
+    model, agent_dir = loopback([("text", "first answer"), ("text", "second answer")])
+    old_state = tmp_path / "legacy" / "scratch" / "state"
+    old_cwd = tmp_path / "legacy" / "scratch" / "project" / "design"
+    old_native = tmp_path / "legacy" / "usage"
+    old_cwd.mkdir(parents=True)
+    first = await run_prompt(
+        "remember the word kestrel",
+        **make_args(
+            old_cwd, model=MODEL, omp_agent_dir=agent_dir, state_dir=old_native, timeout=60
+        ),
+    )
+    assert first.error is None
+    old_file = _conversation_file(old_native)
+    _set_header_cwd(old_file, old_cwd)
+    before = old_file.read_bytes()
+    sid = sessions.create_session(old_state)
+    sessions.set_omp_session_file(old_state, sid, str(old_file))
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    shutil.copytree(sessions.state_dir(old_state), sessions.state_dir(stage))
+    staged_native = sessions.state_dir(stage) / "omp"
+    staged_native.mkdir()
+    staged_file = staged_native / "conversation.jsonl"
+    shutil.copyfile(old_file, staged_file)
+    final = tmp_path / "projects" / "project" / "design"
+    final_native = sessions.state_dir(final) / "omp"
+    final_file = final_native / "conversation.jsonl"
+    sessions.rehome_import_session(
+        sid,
+        staged_state_root=stage,
+        final_state_root=final,
+        old_state_root=old_state,
+        old_cwd=old_cwd,
+        final_cwd=final,
+        old_native_dir=old_file.parent,
+        staged_native_dir=staged_native,
+        final_native_dir=final_native,
+        old_native_file=old_file,
+        staged_native_file=staged_file,
+        final_native_file=final_file,
+        native_sha256=hashlib.sha256(before).hexdigest(),
+    )
+    final.parent.mkdir(parents=True)
+    stage.rename(final)
+    assert sessions.get_session_info(final, sid).omp_session_file == str(final_file)
+    events = []
+    ended = asyncio.Event()
+
+    def on_event(event):
+        events.append(event)
+        if isinstance(event, TurnEnd):
+            ended.set()
+
+    session = OmpSession(
+        on_event,
+        cwd=str(final),
+        session_id=sid,
+        broker=PermissionBroker(events.append, timeout=5),
+        model=MODEL,
+        agent_dir=agent_dir,
+        session_dir=final_native,
+        resume=str(final_file),
+        strict_resume=True,
+    )
+    try:
+        await session.start()
+        await session.submit_turn([{"type": "text", "text": "what was the word"}])
+        await asyncio.wait_for(ended.wait(), 30)
+    finally:
+        await session.close()
+    assert old_file.read_bytes() == before
+    assert "kestrel" in json.dumps(model.requests[-1])
+    assert any("second answer" in repr(event) for event in events)
+
+
 async def test_a_conversation_file_that_cannot_be_moved_stops_a_strict_resume_and_is_untouched(
     loopback, tmp_path
 ):

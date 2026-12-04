@@ -44,6 +44,8 @@ cache identity), so ``relocate_session_file`` does it to the file, with these gu
 * **It can be undone.** ``rollback`` puts the pre-migration bytes back from that migration's
   own backup, under the same locks, but only while the migrated file is still exactly the one
   written, so a conversation omp has since appended to is never rolled back over.
+* **Import evidence is checked under the lock.** When an importer supplies an expected
+  source cwd and SHA-256, both must match before the native file is changed.
 
 What it cannot cover: the gate is keyed by the path string, so a writer that reaches the file
 by another spelling of its path (a symlinked directory) does not meet it; and an omp that
@@ -533,23 +535,42 @@ def _write_backup(path: str) -> str:
     return backup
 
 
-def relocate_session_file(path: os.PathLike, cwd: os.PathLike) -> Optional[Migration]:
-    """Record ``cwd`` as the conversation's working directory; None when it already is.
+def relocate_session_file(
+    path: os.PathLike,
+    cwd: os.PathLike,
+    *,
+    expected_cwd: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+) -> Optional[Migration]:
+    """Record ``cwd`` in a conversation, optionally checking its source identity.
 
-    Raises ``SessionFileError`` and leaves the file unchanged when it cannot be done safely."""
+    The expected cwd and digest must be supplied together. Both are checked
+    under the publish lock before the file is changed.
+    """
     path = os.path.abspath(os.fspath(path))
     target = os.path.realpath(os.fspath(cwd))
+    if (expected_cwd is None) != (expected_sha256 is None):
+        raise ValueError("expected_cwd and expected_sha256 must be supplied together")
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+    ):
+        raise ValueError("expected_sha256 must be a lowercase SHA-256 digest")
     _check_file(path)
     # A conversation already in place needs nothing, and must not wait for, or be refused by, a
     # lock that is none of its business (omp deals with its own).
-    with open(path, "rb") as handle:
-        if os.path.normpath(_validate(_header(handle)[2])) == target:
-            return None
+    if expected_cwd is None:
+        with open(path, "rb") as handle:
+            if os.path.normpath(_validate(_header(handle)[2])) == target:
+                return None
     with _locked(path):
         before = _check_file(path)
         with open(path, "rb") as handle:
             offset, raw, header = _header(handle)
             recorded = _validate(header)
+            if expected_cwd is not None and recorded != expected_cwd:
+                raise SessionFileError("the conversation cwd does not match its source binding")
+            if expected_sha256 is not None and _digest(path) != expected_sha256:
+                raise SessionFileError("the conversation digest does not match its source binding")
             if os.path.normpath(recorded) == target:
                 return None
             header_end = handle.tell()
