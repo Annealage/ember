@@ -3,8 +3,10 @@
 Legacy workers mount ``ANNEALAGE_OMP_AUTH_FILE``. Gateway workers instead set
 ``ANNEALAGE_OMP_GATEWAY_URL`` and ``ANNEALAGE_OMP_GATEWAY_TOKEN_FILE``.
 Both use ``ANNEALAGE_USAGE_DIR`` and may supply ``ANNEALAGE_OMP_MODELS_FILE``.
-The models file must be operator-owned and mounted read-only. Its other
-provider entries are trusted configuration and are not restricted by Ember.
+The models file must be operator-owned and mounted read-only. Gateway
+providers retain model definitions and capability overrides, while their
+endpoints, credentials, headers and remote compaction overrides are removed.
+Other provider entries are trusted and are not restricted by Ember.
 The resulting paths are passed as ``omp_agent_dir`` and ``omp_session_dir``
 to Ember's session or headless interfaces.
 """
@@ -238,11 +240,53 @@ def _gateway_models(models: Optional[Path], url: str, token: Path) -> dict:
         raise HostedProfileError(f"{MODELS_FILE_ENV} must contain a providers mapping")
     providers = data.setdefault("providers", {})
     for name in ("anthropic", "openai-codex"):
-        providers[name] = {
-            "transport": "pi-native",
-            "baseUrl": url,
-            "apiKey": f"!cat {shlex.quote(str(token))}",
+        source = providers.get(name)
+        if source is None:
+            source = {}
+        if not isinstance(source, dict):
+            raise HostedProfileError(f"{MODELS_FILE_ENV}: provider {name} must be a mapping")
+        provider = {
+            key: source[key] for key in ("api", "compat", "disableStrictTools") if key in source
         }
+        if "models" in source:
+            if not isinstance(source["models"], list) or any(
+                not isinstance(model, dict) for model in source["models"]
+            ):
+                raise HostedProfileError(
+                    f"{MODELS_FILE_ENV}: provider {name} models must be a list"
+                )
+            provider["models"] = [
+                {
+                    key: value
+                    for key, value in model.items()
+                    if key not in ("baseUrl", "headers", "remoteCompaction")
+                }
+                for model in source["models"]
+            ]
+        if "modelOverrides" in source:
+            overrides = source["modelOverrides"]
+            if not isinstance(overrides, dict) or any(
+                not isinstance(override, dict) for override in overrides.values()
+            ):
+                raise HostedProfileError(
+                    f"{MODELS_FILE_ENV}: provider {name} modelOverrides must be a mapping"
+                )
+            provider["modelOverrides"] = {
+                model: {
+                    key: value
+                    for key, value in override.items()
+                    if key not in ("headers", "remoteCompaction")
+                }
+                for model, override in overrides.items()
+            }
+        provider.update(
+            {
+                "transport": "pi-native",
+                "baseUrl": url,
+                "apiKey": f"!cat {shlex.quote(str(token))}",
+            }
+        )
+        providers[name] = provider
     return data
 
 
