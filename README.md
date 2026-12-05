@@ -934,6 +934,8 @@ Files-view WebSockets receive a redacted hello and public change events, not con
 
 `Inbox.receipt(client_id, terminal_seq=None)` syncs the session journal and returns the recorded input events through that barrier. A requested `turn_end` must match the input's bound turn. The receipt includes the session ID and journal sequence numbers; it does not authenticate the caller or establish an input's authority.
 
+`Inbox.suppress_replay(client_id, decision_ref)` records an uncertain input's owner decision without changing its previous journal events. Recovery does not queue that input again. The caller must first authenticate the decision, prove the previous runtime has stopped and been fenced, and hold exclusive access to the journal. Ember does not provide that handoff or an external endpoint.
+
 `sessions.rehome_import_session` prepares one session in an offline staged import. The importer supplies the verified source state root and, for a native conversation, its original cwd, source file path and SHA-256, plus separate staged and final paths. Ember checks the session project key, native binding, digest and cwd before rewriting the staged metadata and native header. The staged state must not overlap the source state, and the staged native file must be outside the source native directory. Journals and pending markers are unchanged. The importer must retain the source and discard the staging tree on failure; unknown source paths do not establish a resumable session.
 
 ### Observability

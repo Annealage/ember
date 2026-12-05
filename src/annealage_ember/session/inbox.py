@@ -22,6 +22,7 @@ _OUTCOMES = {
     "input_delivery_uncertain",
     "input_withdrawn",
 }
+_REPLAY_SUPPRESSED = "input_replay_suppressed"
 
 _RECOVERY_INITIAL_DELAY = 0.25
 _RECOVERY_MAX_DELAY = 5.0
@@ -246,7 +247,7 @@ class Inbox:
         elif client_id in inputs and kind == "input_sent":
             inputs[client_id][2] = "sent"
             inputs[client_id][3:5] = [seq, event]
-        elif client_id in inputs and kind in _OUTCOMES:
+        elif client_id in inputs and (kind in _OUTCOMES or kind == _REPLAY_SUPPRESSED):
             inputs[client_id][2] = kind.removeprefix("input_")
             inputs[client_id][3:5] = [seq, event]
 
@@ -370,12 +371,52 @@ class Inbox:
                 raise ValueError("invalid input state for outcome")
             return await self._outcome_locked(client_id, kind, reason)
 
+    async def suppress_replay(self, client_id, decision_ref):
+        """Suppress replay after the caller has fenced the previous runtime."""
+        marker = self._marker(client_id)
+        _validate_id(decision_ref)
+        async with self._lock:
+            await self._sync()
+            records = await self._records()
+            if (
+                sum(
+                    record["event"].get("kind") == "user_turn"
+                    and record["event"].get("client_id") == client_id
+                    for record in records
+                )
+                != 1
+            ):
+                raise ValueError("input does not have exactly one user turn")
+            entry = self._index(records).get(client_id)
+            if not entry:
+                raise ValueError("input not found")
+            if entry[2] == "replay_suppressed":
+                if entry[4].get("decision_ref") != decision_ref:
+                    raise ValueError("input has a different resolution")
+                await self._sync()
+                await _worker(_marker_remove, marker)
+                return entry[3]
+            if entry[2] not in ("pending", "sent", "delivery_uncertain", "submitted"):
+                raise ValueError("input cannot be resolved as uncertain")
+            event = {
+                "kind": _REPLAY_SUPPRESSED,
+                "client_id": client_id,
+                "decision_ref": decision_ref,
+                "prior_state": entry[2],
+            }
+            seq = self.log.append(_WireEvent(event), durable=True)
+            await self._sync()
+            await _worker(_marker_remove, marker)
+            return seq
+
     async def settle(self, client_id):
         """Retry the durability barrier and marker removal for a terminal input."""
         marker = self._marker(client_id)
         async with self._lock:
             entry = (await self._get_index()).get(client_id)
-            if not entry or "input_" + entry[2] not in _OUTCOMES:
+            if not entry or (
+                "input_" + entry[2] not in _OUTCOMES and "input_" + entry[2] != _REPLAY_SUPPRESSED
+            ):
                 raise ValueError("input has no terminal outcome")
             await self._sync()
             await _worker(_marker_remove, marker)

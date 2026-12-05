@@ -90,6 +90,86 @@ async def test_receipt_reads_synced_input_and_matching_terminal(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["pending", "sent", "delivery_uncertain", "submitted"])
+async def test_suppressed_input_never_replays_after_restart(tmp_path, state):
+    log, inbox = setup_store(tmp_path)
+    await inbox.accept(turn("first"))
+    if state != "pending":
+        await inbox.sent("first")
+    if state in ("delivery_uncertain", "submitted"):
+        await inbox.outcome("first", "input_" + state)
+    seq = await inbox.suppress_replay("first", "decision_1")
+    assert await inbox.suppress_replay("first", "decision_1") == seq
+    with pytest.raises(ValueError, match="different resolution"):
+        await inbox.suppress_replay("first", "decision_2")
+    log.close()
+
+    log, inbox = setup_store(tmp_path)
+    assert await inbox.recover() == []
+    event, current = await inbox.lookup("first")
+    assert current == "replay_suppressed"
+    assert event["blocks"] == [{"type": "text", "text": "first"}]
+    receipt = await inbox.receipt("first")
+    assert receipt["records"][-1]["event"] == {
+        "kind": "input_replay_suppressed",
+        "client_id": "first",
+        "decision_ref": "decision_1",
+        "prior_state": state,
+    }
+    with pytest.raises(ValueError):
+        await inbox.sent("first")
+    log.close()
+
+
+@pytest.mark.asyncio
+async def test_suppression_sync_failure_keeps_marker_until_recovery(tmp_path, monkeypatch):
+    log, inbox = setup_store(tmp_path)
+    await inbox.accept(turn("first"))
+    sync = storage._sync_log
+    calls = 0
+
+    def fail(*args):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise OSError("disk failure")
+        return sync(*args)
+
+    monkeypatch.setattr(storage, "_sync_log", fail)
+    with pytest.raises(OSError, match="disk failure"):
+        await inbox.suppress_replay("first", "decision_1")
+    assert inbox._marker("first").exists()
+    with pytest.raises(OSError, match="disk failure"):
+        await inbox.recover()
+    monkeypatch.setattr(storage, "_sync_log", sync)
+    assert await inbox.recover() == []
+    assert not inbox._marker("first").exists()
+    log.close()
+
+
+@pytest.mark.asyncio
+async def test_suppression_survives_unlink_failure(tmp_path, monkeypatch):
+    log, inbox = setup_store(tmp_path)
+    await inbox.accept(turn("first"))
+    remove = storage._marker_remove
+
+    def fail(path):
+        raise OSError("unlink failed")
+
+    monkeypatch.setattr(storage, "_marker_remove", fail)
+    with pytest.raises(OSError, match="unlink failed"):
+        await inbox.suppress_replay("first", "decision_1")
+    assert inbox._marker("first").exists()
+    log.close()
+    monkeypatch.setattr(storage, "_marker_remove", remove)
+    log, inbox = setup_store(tmp_path)
+    assert await inbox.recover() == []
+    assert not inbox._marker("first").exists()
+    assert (await inbox.lookup("first"))[1] == "replay_suppressed"
+    log.close()
+
+
+@pytest.mark.asyncio
 async def test_recovery_crash_windows_and_queue_order(tmp_path):
     log, inbox = setup_store(tmp_path)
     await storage._worker(storage._marker_create, inbox._marker("orphan"), "one", "orphan")
