@@ -932,6 +932,8 @@ Hosted resident upload responses use project-relative asset URLs, and front-door
 
 Files-view WebSockets receive a redacted hello and public change events, not conversation history. On each connection the page refetches its current state; the server catches up changes after the hello from its bounded event ring before registering the viewer. If that gap exceeds the ring, the server closes the socket so the page reconnects and refetches.
 
+`Inbox.receipt(client_id, terminal_seq=None)` syncs the session journal and returns the recorded input events through that barrier. A requested `turn_end` must match the input's bound turn. The receipt includes the session ID and journal sequence numbers; it does not authenticate the caller or establish an input's authority.
+
 `sessions.rehome_import_session` prepares one session in an offline staged import. The importer supplies the verified source state root and, for a native conversation, its original cwd, source file path and SHA-256, plus separate staged and final paths. Ember checks the session project key, native binding, digest and cwd before rewriting the staged metadata and native header. The staged state must not overlap the source state, and the staged native file must be outside the source native directory. Journals and pending markers are unchanged. The importer must retain the source and discard the staging tree on failure; unknown source paths do not establish a resumable session.
 
 ### Observability

@@ -396,6 +396,51 @@ class Inbox:
             entry = (await self._get_index()).get(client_id)
             return (entry[1], entry[2]) if entry else None
 
+    async def receipt(self, client_id, *, terminal_seq=None):
+        """Return synced journal records for one input and optional turn end."""
+        self._marker(client_id)
+        if terminal_seq is not None and (type(terminal_seq) is not int or terminal_seq < 1):
+            raise ValueError("invalid terminal sequence")
+        async with self._lock:
+            through = self.log._seq
+            await self._sync()
+            records = [record for record in await self._records() if record["seq"] <= through]
+            previous = 0
+            selected = []
+            terminal = None
+            for record in records:
+                seq = record["seq"]
+                if seq <= previous:
+                    raise ValueError("event log sequence is not strictly increasing")
+                previous = seq
+                event = record["event"]
+                if event.get("client_id") == client_id and (
+                    event.get("kind") == "user_turn"
+                    or str(event.get("kind", "")).startswith("input_")
+                ):
+                    selected.append(record)
+                if seq == terminal_seq:
+                    terminal = record
+            roots = [record for record in selected if record["event"].get("kind") == "user_turn"]
+            if len(roots) != 1 or selected[0] is not roots[0]:
+                raise ValueError("input does not have exactly one user turn")
+            if terminal_seq is not None:
+                bindings = [
+                    record for record in selected if record["event"].get("kind") == "input_turn"
+                ]
+                if (
+                    not bindings
+                    or terminal is None
+                    or terminal["event"].get("kind") != "turn_end"
+                    or type(bindings[-1]["event"].get("turn")) is not int
+                    or terminal["event"].get("turn") != bindings[-1]["event"]["turn"]
+                    or terminal_seq <= bindings[-1]["seq"]
+                ):
+                    raise ValueError("terminal event does not match the input turn")
+                selected.append(terminal)
+                selected.sort(key=lambda record: record["seq"])
+            return {"session_id": self.session_id, "records": selected}
+
     async def status(self, client_id):
         """Return durable input, state, turn binding, reason and state seq."""
         self._marker(client_id)

@@ -57,6 +57,39 @@ async def test_ack_intent_outcome_order_and_off_loop_fsync(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_receipt_reads_synced_input_and_matching_terminal(tmp_path, monkeypatch):
+    log, inbox = setup_store(tmp_path)
+    await inbox.accept(turn("first"))
+    await inbox.bind_turn("first", 1)
+    await inbox.sent("first")
+    await inbox.outcome("first", "input_submitted")
+    await inbox.accept(turn("other", 2))
+    end = log.append(storage._WireEvent({"kind": "turn_end", "turn": 1, "stop_reason": "end"}))
+    receipt = await inbox.receipt("first", terminal_seq=end)
+    assert receipt["session_id"] == "one"
+    assert [record["event"]["kind"] for record in receipt["records"]] == [
+        "user_turn",
+        "input_turn",
+        "input_sent",
+        "input_submitted",
+        "turn_end",
+    ]
+    assert [record["seq"] for record in receipt["records"]] == [1, 2, 3, 4, end]
+    with pytest.raises(ValueError, match="terminal event"):
+        await inbox.receipt("other", terminal_seq=end)
+    with pytest.raises(ValueError, match="exactly one"):
+        await inbox.receipt("missing")
+
+    def fail(*args):
+        raise OSError("disk failure")
+
+    monkeypatch.setattr(storage, "_sync_log", fail)
+    with pytest.raises(OSError, match="disk failure"):
+        await inbox.receipt("first")
+    log.close()
+
+
+@pytest.mark.asyncio
 async def test_recovery_crash_windows_and_queue_order(tmp_path):
     log, inbox = setup_store(tmp_path)
     await storage._worker(storage._marker_create, inbox._marker("orphan"), "one", "orphan")
