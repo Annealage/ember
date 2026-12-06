@@ -280,7 +280,11 @@ def register_ws(
         # Host is enforced for every route by app.py's before_request hook and
         # so has already passed by here. The upgrade is not a plain read, so a
         # tailnet login counts only with an Origin this server serves.
-        human = auth.authenticate(req, "project.read", websocket=True)
+        # A plain GET (the page's refusal probe, static/ws.js) is authenticated
+        # as the read it is, so the credential the page holds for reads decides
+        # 403 (refused) from 400 (accepted, but no upgrade asked for).
+        upgrade = "websocket" in req.headers.get("Upgrade", "").lower()
+        human = auth.authenticate(req, "project.read", websocket=upgrade)
         if human is None:
             return refusal()
 

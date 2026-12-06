@@ -1263,3 +1263,24 @@ async def test_backpressured_rejection_cannot_block_later_job_turn(
         if stopper is not None:
             await stopper.close()
         await app.agent_stop()
+
+
+class _ReplyOnly(_Verifier):
+    """A socket verifier that takes no read token, as the resident host's does."""
+
+    def verify(self, token, operation, *, viewer=False):
+        raise ValueError("a read token is not a socket token")
+
+
+async def test_a_plain_get_ws_probe_is_checked_as_a_read_not_as_a_socket(
+    served_dir, tmp_path_factory
+):
+    hosted = _build(
+        served_dir, tmp_path_factory, verifier=_Verifier(), hosted_ws_verifier=_ReplyOnly()
+    )
+    client = make_test_client(hosted.app)
+    assert (await client.get("/ws", headers=_as("alice"))).status_code == 400
+    assert (await client.get("/ws", headers=_as("nobody"))).status_code == 403
+    assert (await client.get("/ws")).status_code == 403
+    # An upgrade is still held to the socket verifier.
+    assert (await client.get("/ws", headers={**UPGRADE, **_as("alice")})).status_code == 403
