@@ -75,7 +75,7 @@ export function initReview({ onChange = () => {}, onError = () => {}, pollMs = P
         onError(
           body && typeof body.error === "string"
             ? body.error
-            : "the review could not be read (" + res.status + ")",
+            : "The review could not be read.",
         );
         return;
       }
@@ -123,23 +123,19 @@ export function initReview({ onChange = () => {}, onError = () => {}, pollMs = P
       if (!(err instanceof TypeError || err instanceof SyntaxError)) throw err;
     }
     if (!res || !res.ok || !body || body.ok !== true) {
-      const status = res ? res.status : "no answer";
-      return {
-        ok: false,
-        error: (body && body.error) || what + " (" + status + ")",
-      };
+      return { ok: false, error: (body && body.error) || what };
     }
     refetch();
     return { ok: true, comment: body.comment };
   }
 
   function add(anchor, text) {
-    return post(reviewUrl(), { anchor, text }, "the comment was not saved");
+    return post(reviewUrl(), { anchor, text }, "The comment was not saved. Try again.");
   }
 
   function setStatus(id, status) {
     const url = withToken(appUrl("review/" + encodeURIComponent(id)));
-    return post(url, { status }, "the comment's status was not changed");
+    return post(url, { status }, "The comment's status was not changed. Try again.");
   }
 
   // Unconditional, so the first paint of the review never waits for the

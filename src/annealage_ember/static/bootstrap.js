@@ -205,13 +205,12 @@ export function bootstrapAgentPage({
             }
             const c = store.getState().chat;
             if (c.agentStatus === "unavailable") {
-              const why = c.banner && c.banner.text ? ": " + c.banner.text : "";
               store.setStarting(false);
               store.setHostedJob({
-                state: "failed", reason: (c.banner && c.banner.text) || "the session could not start",
+                state: "failed", reason: "the session could not start",
                 at: Date.now(),
               });
-              showError("Could not start the session" + why + ". Use Resume session to retry.");
+              showError("The session could not start. Use Resume session to retry.");
             }
           });
         }
@@ -266,7 +265,8 @@ export function bootstrapAgentPage({
         }, liveWaitMs);
       }
     } catch (failure) {
-      const message = failure instanceof Error ? failure.message : String(failure);
+      // The failure's own text is never shown to the owner.
+      const message = "The session could not be started. Try again.";
       showError(message);
       store.setStarting(false);
       if (hosted) store.setHostedJob({ state: "failed", reason: message, at: Date.now() });

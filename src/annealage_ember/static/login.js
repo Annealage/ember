@@ -160,7 +160,7 @@ export async function providerLoginSection() {
       await reload();
     } else if (flow.state === "failed") {
       renderFlow(null);
-      say("Sign-in failed: " + (flow.error || "no reason was given") + ".");
+      say("Sign-in did not complete. Try again.");
     } else {
       say("");
       renderFlow(flow);

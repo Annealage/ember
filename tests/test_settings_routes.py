@@ -326,7 +326,7 @@ async def test_put_refuses_a_body_that_is_not_json(make_client):
         "/settings?t=%s" % TOKEN, headers=json_headers(), body="{not json"
     )
     assert res.status_code == 400
-    assert "invalid JSON" in body_of(res)["error"]
+    assert body_of(res)["error"] == "The request could not be read."
 
 
 async def test_put_refuses_a_body_with_no_declared_length(make_client):

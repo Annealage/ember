@@ -176,7 +176,7 @@ async def test_upload_over_its_own_image_cap_refused_by_the_route_itself(
     res = await client.post(_upload_url(), headers={"Content-Length": "1000"}, body=_png_bytes())
     assert res.status_code == 413
     assert res.json["ok"] is False
-    assert "byte image limit" in res.json["error"]
+    assert res.json["error"] == "The image is too large."
     assert not (served_dir / "images").exists()
 
 
@@ -190,7 +190,7 @@ async def test_upload_with_lying_content_length_refused_by_the_counter(make_clie
     res = await client.post(_upload_url(), headers={"Content-Length": "1000"}, body=body)
     assert res.status_code == 400
     assert res.json["ok"] is False
-    assert "%d of 1000 bytes" % len(body) in res.json["error"]
+    assert res.json["error"] == "The upload could not be saved. Try again."
     images_dir = served_dir / "images"
     assert not images_dir.exists() or list(images_dir.iterdir()) == []
 
@@ -291,9 +291,7 @@ async def test_upload_refuses_a_symlinked_images_directory(
     res = await client.post(_upload_url(), body=_png_bytes())
     assert res.status_code == 500
     assert res.json["ok"] is False
-    assert res.json["error"] == (
-        "refusing to write: images/ must be a real directory this process can create a file in"
-    )
+    assert res.json["error"] == "The upload could not be saved. Try again."
     assert list(real_images.iterdir()) == []
 
 
@@ -515,6 +513,6 @@ async def test_a_directory_that_cannot_be_written_answers_json(make_client, serv
         res = await client.post(_upload_url(), body=_png_bytes())
         assert res.status_code == 500
         assert res.json["ok"] is False
-        assert "could not create the file" in res.json["error"]
+        assert res.json["error"] == "The upload could not be saved. Try again."
     finally:
         images.chmod(0o700)

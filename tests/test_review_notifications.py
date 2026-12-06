@@ -14,6 +14,9 @@ from annealage_ember.identity import TailscaleIdentity
 from annealage_ember.session.base import InputState, TurnEnd, UserTurn
 from annealage_ember.session.fake import FakeSession
 
+# The page reads this, never the ledger's or the store's own words.
+NOTIFICATION_NOT_SENT = "The comment was saved, but its notification could not be sent."
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -245,7 +248,8 @@ async def test_failed_or_uncertain_dispatch_is_not_replayed(running_app, monkeyp
 
     monkeypatch.setattr(app.agent_session, "submit_turn", fail)
     response = await _notify(app, [comment_id])
-    assert response.status_code == 409 and "uncertain" in _body(response)["error"]
+    assert response.status_code == 409
+    assert _body(response)["error"] == NOTIFICATION_NOT_SENT
     assert app.agent_review_store.get_comment(comment_id).text == "Please check this"
     await app.agent_review_notifications.deliver()
     assert (await _notify(app, [comment_id])).status_code == 409
@@ -278,7 +282,7 @@ async def test_crash_between_dispatch_fence_and_handoff_stays_uncertain(running_
     assert app.agent_session.submitted_turns == []
     response = await _notify(app, [comment_id])
     assert response.status_code == 409
-    assert "uncertain" in _body(response)["error"]
+    assert _body(response)["error"] == NOTIFICATION_NOT_SENT
 
 
 async def test_synchronous_provider_rejection_is_not_reported_as_sent(running_app, monkeypatch):
@@ -310,7 +314,7 @@ async def test_pause_host_recovery_and_manual_admission_do_not_consume_notes(
     app.agent_bus.set_paused(False)
     app.agent_bus.review_notification_refusal = lambda: "Operator reconciliation is required"
     response = await _notify(app, [comment_id])
-    assert response.status_code == 409 and "reconciliation" in _body(response)["error"]
+    assert response.status_code == 409 and _body(response)["error"] == NOTIFICATION_NOT_SENT
     app.agent_bus.review_notification_refusal = lambda: None
     monkeypatch.setattr(
         app.agent_session, "turn_refusal", lambda: "input queue is full", raising=False
@@ -389,7 +393,7 @@ async def test_definitive_preadmission_refusal_is_actionable_and_explicitly_retr
     monkeypatch.setattr(ws, "turn_refusal", refusal)
     response = await _notify(app, [comment_id])
     assert response.status_code == 409
-    assert "No idle slot" in _body(response)["error"]
+    assert _body(response)["error"] == NOTIFICATION_NOT_SENT
     assert app.agent_bus.turn == 0 and app.agent_session.submitted_turns == []
     await app.agent_review_notifications.deliver()
     assert app.agent_session.submitted_turns == []
@@ -409,7 +413,7 @@ async def test_corrupt_ledger_returns_actionable_failure_instead_of_resetting_id
     path.write_text(json.dumps(data))
     response = await _notify(app, [comment_id])
     assert response.status_code == 409
-    assert "invalid record" in _body(response)["error"]
+    assert _body(response)["error"] == NOTIFICATION_NOT_SENT
     assert json.loads(path.read_text()) == data
     assert app.agent_session.submitted_turns == []
 

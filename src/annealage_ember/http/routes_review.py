@@ -45,12 +45,15 @@ because the review is the human's, which is also why the human needs none.
 
 import asyncio
 import functools
+import logging
 
 from .. import product
 from ..hosted_state import StateRecorder
 from ..review.model import HUMAN, OPEN, RESOLVED, ReviewError
 from . import read_json_body
 from .ws import refusal
+
+logger = logging.getLogger(__name__)
 
 
 def register_review_routes(app, *, store, auth, recorder=None):
@@ -81,22 +84,24 @@ def register_review_routes(app, *, store, auth, recorder=None):
         except ReviewError as exc:
             # The file is there and unreadable: a fault the human fixes by
             # hand, reported as such rather than as an empty review, which a
-            # page would render as "no comments" over the top of theirs.
-            return {"ok": False, "error": str(exc)}, 409
+            # page would render as "no comments" over the top of theirs. The
+            # cause goes to the log; the page gets a plain sentence.
+            logger.warning("review could not be read: %s", exc)
+            return {"ok": False, "error": "The review could not be read."}, 409
         delivery = {}
         notifications = getattr(app, "agent_review_notifications", None)
         if notifications is not None:
             try:
                 delivery = await loop.run_in_executor(None, notifications.annotations)
             except (ReviewError, OSError) as exc:
+                logger.warning("review notification status unavailable: %s", exc)
                 # Notification state is secondary. A bad outbox must never hide
                 # the saved human review or turn it into an empty collection.
                 delivery = {
                     comment.id: {
                         "id": notifications.ledger.identity(comment.id),
                         "status": "error",
-                        "error": "Notification status unavailable; saved comment is intact. "
-                        + str(exc),
+                        "error": "Notification status is not available. The saved comment is intact.",
                     }
                     for comment in listing.comments
                     if comment.author == HUMAN and comment.id is not None
@@ -148,7 +153,11 @@ def register_review_routes(app, *, store, auth, recorder=None):
         try:
             return await notifications.notify(sorted(ids), human), 200
         except (ReviewError, OSError) as exc:
-            return {"ok": False, "error": str(exc)}, 409
+            logger.warning("review notification failed: %s", exc)
+            return {
+                "ok": False,
+                "error": "The comment was saved, but its notification could not be sent.",
+            }, 409
 
     # A review whose page adds no comments (``human_adds_via_api`` off) has
     # none to deliver, so the route does not exist for it.
@@ -193,7 +202,8 @@ def register_review_routes(app, *, store, auth, recorder=None):
         try:
             written = await loop.run_in_executor(None, add)
         except ReviewError as exc:
-            return {"ok": False, "error": str(exc)}, 400
+            logger.warning("review comment not saved: %s", exc)
+            return {"ok": False, "error": "The comment was not saved. Try again."}, 400
         return {"ok": True, "comment": written.comment.to_wire()}, 200
 
     @app.post("/review/<int:comment_id>")
@@ -233,5 +243,9 @@ def register_review_routes(app, *, store, auth, recorder=None):
         try:
             written = await loop.run_in_executor(None, set_status)
         except ReviewError as exc:
-            return {"ok": False, "error": str(exc)}, 400
+            logger.warning("review comment status not changed: %s", exc)
+            return {
+                "ok": False,
+                "error": "The comment's status was not changed. Try again.",
+            }, 400
         return {"ok": True, "comment": written.comment.to_wire()}, 200

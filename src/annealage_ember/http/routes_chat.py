@@ -62,15 +62,22 @@ active content on this origin.
 import asyncio
 import functools
 import hashlib
+import logging
 import os
 import re
-import sys
 from urllib.parse import unquote
 
 from .. import files, product, sessions
 from ..session import events
 from . import CHUNK_SIZE, file_response, read_json_body
 from .ws import refusal
+
+logger = logging.getLogger(__name__)
+
+# What the owner reads when a file cannot be stored: the cause, an operating
+# system error or a directory, goes to the log.
+UPLOAD_NOT_SAVED = "The upload could not be saved. Try again."
+TRANSCRIPT_NOT_SAVED = "The transcript could not be saved. Try again."
 
 
 class _Refused(Exception):
@@ -84,6 +91,12 @@ class _Refused(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def _write_refused(exc):
+    """The refusal for a failed write, with the operating system's error logged."""
+    logger.warning("upload write failed: %s", exc)
+    return _Refused(500, UPLOAD_NOT_SAVED)
 
 
 # The kind every product accepts: an image the human attached in the
@@ -231,16 +244,16 @@ async def _receive(req, loop, fd, first, content_length, hasher=None):
     try:
         await loop.run_in_executor(None, _write_all, fd, first)
     except OSError as exc:
-        raise _Refused(500, "write failed: %s" % exc) from exc
+        raise _write_refused(exc) from exc
 
     while total < content_length:
         chunk = await req.stream.read(min(CHUNK_SIZE, content_length - total))
         if not chunk:
-            raise _Refused(400, "body ended after %d of %d bytes" % (total, content_length))
+            raise _Refused(400, UPLOAD_NOT_SAVED)
         try:
             await loop.run_in_executor(None, _write_all, fd, chunk)
         except OSError as exc:
-            raise _Refused(500, "write failed: %s" % exc) from exc
+            raise _write_refused(exc) from exc
         total += len(chunk)
         if hasher is not None:
             hasher.update(chunk)
@@ -248,7 +261,7 @@ async def _receive(req, loop, fd, first, content_length, hasher=None):
     try:
         await loop.run_in_executor(None, _finish, fd)
     except OSError as exc:
-        raise _Refused(500, "write failed: %s" % exc) from exc
+        raise _write_refused(exc) from exc
     return total
 
 
@@ -335,11 +348,7 @@ def register_chat_routes(
             (files.MAX_DOCUMENT_BYTES, "document") if document else (files.MAX_IMAGE_BYTES, "image")
         )
         if content_length > limit:
-            return {
-                "ok": False,
-                "error": "body is %d bytes, over the %d byte %s limit"
-                % (content_length, limit, what),
-            }, 413
+            return {"ok": False, "error": "The %s is too large." % what}, 413
 
         loop = asyncio.get_running_loop()
 
@@ -379,23 +388,22 @@ def register_chat_routes(
         try:
             created = await loop.run_in_executor(None, create)
         except FileExistsError:
-            return {
-                "ok": False,
-                "error": "could not find a free name in "
-                "%s after %d attempts" % (where, files.UNIQUE_IMAGE_NAME_ATTEMPTS),
-            }, 500
+            logger.warning(
+                "upload: no free name in %s after %d attempts",
+                where,
+                files.UNIQUE_IMAGE_NAME_ATTEMPTS,
+            )
+            return {"ok": False, "error": UPLOAD_NOT_SAVED}, 500
         except OSError as exc:
             # A directory this process cannot write into, a full filesystem, a
             # quota. Answered in the same shape as every other refusal here,
             # because a caller parsing JSON gets nothing it can show a human
             # out of microdot's plain-text 500.
-            return {"ok": False, "error": "could not create the file: %s" % exc}, 500
+            logger.warning("upload: could not create the file in %s: %s", where, exc)
+            return {"ok": False, "error": UPLOAD_NOT_SAVED}, 500
         if created is None:
-            return {
-                "ok": False,
-                "error": "refusing to write: %s must be a "
-                "real directory this process can create a file in" % where,
-            }, 500
+            logger.warning("upload: %s is not a real directory this process can write in", where)
+            return {"ok": False, "error": UPLOAD_NOT_SAVED}, 500
         fd, target = created
 
         # One exit for everything past the open. The stream reads inside
@@ -487,10 +495,10 @@ def register_chat_routes(
             )
         except OSError as exc:
             # A review/ that is a symlink or a regular file, a full disk, a
-            # directory this process cannot write into. The reason reaches the
-            # human, since they are the only one who can fix any of them.
-            sys.stderr.write("error: could not export transcript: %s\n" % exc)
-            return {"ok": False, "error": "could not write the transcript: %s" % exc}, 500
+            # directory this process cannot write into. The cause is logged;
+            # the human is told only that it was not saved.
+            logger.warning("could not export transcript: %s", exc)
+            return {"ok": False, "error": TRANSCRIPT_NOT_SAVED}, 500
 
         written = await loop.run_in_executor(None, target.stat)
         return {

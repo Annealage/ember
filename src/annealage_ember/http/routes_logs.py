@@ -28,11 +28,18 @@ run with no session (viewer-only) lists nothing.
 """
 
 import asyncio
+import logging
 import sys
 from urllib.parse import unquote
 
 from ..session import logfiles
 from .ws import refusal
+
+logger = logging.getLogger(__name__)
+
+# The only words the page gets for a log it cannot show: which file, and why,
+# go to the server's own log.
+RECORD_UNAVAILABLE = "The requested record is not available."
 
 
 def register_log_routes(app, *, current_session, auth):
@@ -81,15 +88,13 @@ def register_log_routes(app, *, current_session, auth):
         name = unquote(name)
         entry = next((entry for entry in await _entries() if entry.name == name), None)
         if entry is None:
-            return {"ok": False, "error": "there is no agent log called %r" % name}, 404
+            return {"ok": False, "error": RECORD_UNAVAILABLE}, 404
         loop = asyncio.get_running_loop()
         try:
             tail = await loop.run_in_executor(None, logfiles.read_tail, entry)
         except OSError as exc:
-            return {
-                "ok": False,
-                "error": "%s could not be read: %s" % (entry.name, exc.strerror or exc),
-            }, 404
+            logger.warning("agent log %s could not be read: %s", entry.name, exc.strerror or exc)
+            return {"ok": False, "error": RECORD_UNAVAILABLE}, 404
         body = entry.to_wire()
         body.update(tail)
         body["ok"] = True

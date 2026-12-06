@@ -159,21 +159,21 @@ const cases = {
     await assert.rejects(client.restore("t", "v1"), (e) => e instanceof P.ConflictError && e.currentEtag === "v9" && e.message === "stale");
     await assert.rejects(client.restore("t", "v1"), (e) => e instanceof P.BusyError && !(e instanceof P.ConflictError));
     await assert.rejects(client.history(), (e) => e.message === P.REFUSED);
-    await assert.rejects(client.history(), (e) => e.status === 500 && /failed \(500\)/.test(e.message));
+    await assert.rejects(client.history(), (e) => e.status === 500 && e.message === "The request did not go through. Try again.");
     await assert.rejects(client.create({ id: "x" }), (e) => e.constructor === P.ProjectError && e.message === "bad id");
   },
 
   async client_preserves_structured_error_messages_and_metadata() {
     for (const [status, data, ErrorType, message, code, type] of [
-      [404, { error: { type: "not_found" } }, P.ProjectError, "api/history failed (404): not_found", "not_found", "not_found"],
+      [404, { error: { type: "not_found" } }, P.ProjectError, "The request did not go through. Try again.", "not_found", "not_found"],
       [400, { error: { code: "invalid_id", type: "invalid", message: "Choose another project id." } }, P.ProjectError, "Choose another project id.", "invalid_id", "invalid"],
-      [500, { error: { detail: { internal: "not a display message" } } }, P.ProjectError, "api/history failed (500)", null, null],
-      [400, { error: { code: "bad_request", message: { unexpected: "object" } } }, P.ProjectError, "api/history failed (400): bad_request", "bad_request", null],
+      [500, { error: { detail: { internal: "not a display message" } } }, P.ProjectError, "The request did not go through. Try again.", null, null],
+      [400, { error: { code: "bad_request", message: { unexpected: "object" } } }, P.ProjectError, "The request did not go through. Try again.", "bad_request", null],
       [200, { error: { type: "failed", message: "The read failed." } }, P.ProjectError, "The read failed.", "failed", "failed"],
       [403, { forbidden: true, error: { type: "forbidden", message: "Viewers cannot change this project." } }, P.ForbiddenError, "Viewers cannot change this project.", "forbidden", "forbidden"],
       [403, { error: { type: "forbidden" } }, P.ProjectError, P.REFUSED, "forbidden", "forbidden"],
       [409, { conflict: true, current_etag: "v9", error: { code: "stale", message: "The project changed." } }, P.ConflictError, "The project changed.", "stale", null],
-      [409, { busy: true, error: { type: "busy" } }, P.BusyError, "api/history failed (409): busy", "busy", "busy"],
+      [409, { busy: true, error: { type: "busy" } }, P.BusyError, "The request did not go through. Try again.", "busy", "busy"],
     ]) {
       const client = P.createProjectClient({ request: async () => ({ status, data }) });
       await assert.rejects(client.history(), (e) => {
@@ -205,7 +205,7 @@ const cases = {
       const model = P.createLineageModel(ctx);
       await model.refresh();
       assert.equal(model.state.available, null, "an ambiguous hosted 404 is not a capability opt-out");
-      assert.equal(model.state.error, "api/lineage failed (404): not_found");
+      assert.equal(model.state.error, "The request did not go through. Try again.");
       assert.equal(model.state.loading, false);
       assert.deepEqual(calls, [{ url: "/w/workspace/p/camera/api/lineage", init: { cache: "no-store" } }]);
     } finally {
@@ -395,7 +395,7 @@ const cases = {
     await model.toggleDiff("c6");
     assert.equal(reads(), 1);
     assert.equal(st.open.has("c6"), true);
-    assert.match(st.diffs.get("c6"), /could not be read: no route/); // the fake serves no diffs
+    assert.equal(st.diffs.get("c6"), "The diff could not be read."); // the fake serves no diffs
     await model.toggleDiff("c6");
     await model.toggleDiff("c6");
     assert.equal(reads(), 1);
@@ -518,7 +518,7 @@ const cases = {
     // Store failures and the hosted access-masking envelope are not opt-outs.
     for (const [answer, message] of [
       [{ status: 404, data: { ok: false, error: "there is no project camera" } }, "there is no project camera"],
-      [{ status: 404, data: { error: { type: "not_found" } } }, "api/lineage failed (404): not_found"],
+      [{ status: 404, data: { error: { type: "not_found" } } }, "The request did not go through. Try again."],
       [{ status: 404, data: { error: { type: "project_not_found", message: "The project was removed." } } }, "The project was removed."],
       [{ status: 500, data: { unsupported: true, error: "The store failed." } }, "The store failed."],
       [{ status: 403, data: { forbidden: true, error: { message: "You cannot read this project." } } }, "You cannot read this project."],

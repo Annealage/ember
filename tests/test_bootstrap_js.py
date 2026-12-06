@@ -347,7 +347,8 @@ def test_a_finite_worker_ending_offers_resume_on_the_same_websocket_controller(r
 
 def test_a_refused_resume_shows_why_and_keeps_one_controller(results):
     r = results["hostedRefused"]
-    assert r["err"] == "refused" and r["text"] == "Resume connection" and r["ws"] == 1
+    assert r["err"] == "The session could not be started. Try again."
+    assert r["text"] == "Resume connection" and r["ws"] == 1
 
 
 def test_standalone_connects_at_once_with_no_admission(results):
@@ -406,10 +407,8 @@ def test_the_workers_own_unavailable_on_exit_after_a_good_turn_is_still_idle(res
 def test_a_failed_start_stays_an_explicit_error_with_the_reason_and_a_retry(results):
     r = results["zeroTurns"]
     assert r["status"] == [] and r["conn"] == []
-    assert r["job"] == ["none", "failed:RuntimeError: shapes changed"]
-    assert r["err"] == (
-        "Could not start the session: RuntimeError: shapes changed. Use Resume session to retry."
-    )
+    assert r["job"] == ["none", "failed:the session could not start"]
+    assert r["err"] == "The session could not start. Use Resume session to retry."
 
 
 def test_a_message_sent_while_idle_stays_in_composer_until_hello(results):

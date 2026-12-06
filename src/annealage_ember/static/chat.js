@@ -83,6 +83,12 @@ function localAttachmentRefusal(file, pdfTaken) {
   return null;
 }
 
+// What the owner reads when the agent cannot start, or a message is not
+// delivered: fixed words, never the backend's or the server's own text.
+const AGENT_START_FAILED_REASON = "the agent could not start";
+const AGENT_START_FAILED = "The agent could not start. Try again.";
+const DELIVERY_FAILED = "The message was not delivered. Try again.";
+
 // How an upload action ended, as its row in the conversation says it.
 const ACTION_OUTCOME = Object.freeze({
   done: "sent",
@@ -117,7 +123,7 @@ const OUTCOME_TEXT = Object.freeze({
   // per-argument, so a card showing one file's contents grants that tool for
   // any path. This string is the only description the human necessarily
   // reads at the moment they decide, so it says what the grant actually does.
-  allow_always: "will be allowed from now on, for that tool, in this project",
+  allow_always: "will be allowed from now on, for that kind of action, in this project",
   deny: "was denied",
   timeout: "expired before it was answered",
   no_viewer: "was cancelled when every view disconnected",
@@ -150,48 +156,40 @@ function setNativeTouchText(element, text) {
   markNativeTouchText(element);
 }
 
-// Ordinary Claude Code tools (Bash, Edit, Write, ...) keep their plain
-// name; an in-process MCP tool arrives as `mcp__<server>__<tool>` and is
-// shown as `<server>: <tool>` instead of the wire form.
-function shortToolName(name) {
-  const m = /^mcp__([^_]+)__(.+)$/.exec(name);
-  return m ? m[1] + ": " + m[2] : name;
+// The owner never sees a tool's name, its arguments or its result: a call
+// shows as a neutral "Agent action". A product that knows better passes
+// `describeTool(name)` to `initChat`; it returns `{label, detail}`, both owner
+// text, and `detail` (when given) is all a card or approval shows of the call.
+const NEUTRAL_TOOL_LABEL = "Agent action";
+const NEUTRAL_TOOL = Object.freeze({ label: NEUTRAL_TOOL_LABEL, detail: "" });
+
+function defaultDescribeTool() {
+  return NEUTRAL_TOOL;
 }
 
-function safeJson(value) {
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch (err) {
-    return String(value);
-  }
+// Tools that change the project, by name: the approval card says so in plain
+// words and says nothing else about the call.
+const CHANGE_TOOL = /^(write|edit|multiedit|notebookedit|apply_patch)$|(^|_)(write|edit|create|add|update|delete|remove|set|apply|patch|place|move|rename|import|build)(_|$)/i;
+
+function isChangeTool(name) {
+  const bare = /^mcp__[^_]+__(.+)$/.exec(name || "");
+  return CHANGE_TOOL.test(bare ? bare[1] : String(name || ""));
 }
 
-// A tool's arguments, laid out to be read rather than parsed. JSON alone is the
-// wrong shape for the arguments that matter most here: a Bash command is a
-// script, and stringifying it turns every line break into a literal \n, so the
-// one field the human most needs to inspect before approving it arrives as a
-// single unreadable line. String values are therefore printed as themselves,
-// with their newlines intact; anything else falls back to JSON.
-//
-// The result is always assigned with textContent, never innerHTML: these values
-// come from the model.
-function formatToolInput(input) {
-  if (input === null || input === undefined) return "";
-  if (typeof input !== "object") return String(input);
-  const keys = Object.keys(input);
-  if (!keys.length) return "";
-  // The overwhelmingly common shape, and the one where a key label adds
-  // nothing: one string argument, such as a command or a path.
-  if (keys.length === 1 && typeof input[keys[0]] === "string") {
-    return input[keys[0]];
-  }
-  return keys
-    .map((key) => {
-      const value = input[key];
-      const shown = typeof value === "string" ? value : safeJson(value);
-      return shown.includes("\n") ? key + ":\n" + shown : key + ": " + shown;
-    })
-    .join("\n");
+function toolLabelOf(describeTool, name) {
+  const described = describeTool(name) || NEUTRAL_TOOL;
+  return typeof described.label === "string" && described.label ? described.label : NEUTRAL_TOOL_LABEL;
+}
+
+function toolDetailOf(describeTool, name) {
+  const described = describeTool(name) || NEUTRAL_TOOL;
+  return typeof described.detail === "string" ? described.detail : "";
+}
+
+// What an approval card says the agent asks for.
+function permissionText(describeTool, name) {
+  return toolDetailOf(describeTool, name)
+    || (isChangeTool(name) ? "The agent asks to change the project." : "The agent asks to run an action.");
 }
 
 // Joins the text blocks of a turn's composer blocks for the bubble's text;
@@ -306,13 +304,13 @@ const CLOSE_FAILURE = Object.freeze({
 });
 
 // The tool the open turn is waiting on, for the status line's detail.
-function runningDetail(openTurns) {
+function runningDetail(openTurns, describeTool) {
   for (let i = openTurns.length - 1; i >= 0; i--) {
     const segments = openTurns[i].segments;
     for (let j = segments.length - 1; j >= 0; j--) {
       if (segments[j].kind !== "tools") continue;
       const tool = segments[j].tools.find((t) => !t.result);
-      if (tool) return shortToolName(tool.name);
+      if (tool) return toolLabelOf(describeTool, tool.name);
     }
   }
   return null;
@@ -330,7 +328,7 @@ function runningDetail(openTurns) {
  * A hosted job that has ended is never working, whatever turn the transcript
  * still holds open: the history that closes it is still being read.
  */
-export function agentActivity(state, starts = null) {
+export function agentActivity(state, starts = null, describeTool = defaultDescribeTool) {
   const chat = state.chat;
   const job = state.hostedJob || { state: "none", reason: null, at: null };
   const none = { startedAt: null, finishedAt: null, detail: null, reason: null };
@@ -351,11 +349,11 @@ export function agentActivity(state, starts = null) {
     if (chat.closed && Object.hasOwn(CLOSE_FAILURE, chat.closed.reason)) {
       return {
         ...none, state: "stopped", finishedAt: chat.closed.at,
-        reason: chat.closed.detail || CLOSE_FAILURE[chat.closed.reason],
+        reason: CLOSE_FAILURE[chat.closed.reason],
       };
     }
     if (chat.agentStatus === "unavailable" && chat.banner && chat.banner.source === "agent") {
-      return { ...none, state: "stopped", finishedAt: lastEnd, reason: chat.banner.text || null };
+      return { ...none, state: "stopped", finishedAt: lastEnd, reason: AGENT_START_FAILED_REASON };
     }
   }
   if (!jobEnded) {
@@ -370,7 +368,7 @@ export function agentActivity(state, starts = null) {
         const at = starts && starts.has(t.turn) ? starts.get(t.turn) : t.startedAt;
         if (typeof at === "number" && (startedAt === null || at < startedAt)) startedAt = at;
       }
-      return { ...none, state: "working", startedAt, detail: runningDetail(open) };
+      return { ...none, state: "working", startedAt, detail: runningDetail(open, describeTool) };
     }
     // A message on its way with no turn open yet: the agent is about to work
     // on it, so neither idle nor "Finished" (the previous turn's end) is true.
@@ -478,22 +476,6 @@ const OPTIONAL_ELEMENTS = new Set(["exportButton"]);
 function findById(root, id) {
   if (root.nodeType === Node.ELEMENT_NODE && root.id === id) return root;
   return root.querySelector("#" + CSS.escape(id));
-}
-
-// The block under the banner's message that holds the backend's own text (an
-// agent_error's stderr): collapsible, and capped in height by agent.css. Built
-// here rather than asked of the page's markup, so every product's banner has
-// it; reused if this banner already has one.
-function bannerDetail(bannerEl) {
-  const existing = bannerEl.querySelector(":scope > details.chatbannerdetail");
-  if (existing) return existing;
-  const details = document.createElement("details");
-  details.className = "chatbannerdetail";
-  details.hidden = true;
-  const summary = document.createElement("summary");
-  summary.textContent = "What the agent backend said";
-  details.append(summary, document.createElement("pre"));
-  return bannerEl.appendChild(details);
 }
 
 // Who is signed in, at the head of the header's chips (before `firstChip`),
@@ -628,7 +610,9 @@ function renderCompaction(details, event) {
 /**
  * Mounts the pane. `send` is ws.js's frame sender; `root` is where the pane's
  * elements are looked up (default: the document); `ids` overrides any of
- * `DEFAULT_IDS`; `agentTitles` overrides any of the agent status tooltips.
+ * `DEFAULT_IDS`; `agentTitles` overrides any of the agent status tooltips;
+ * `describeTool(name)` returns `{label, detail}` owner text for a tool call
+ * (default: the neutral label "Agent action", no detail).
  * `modelControl` defaults to true; false lets a product omit the model picker
  * entirely. A required element that is missing is an error here, at mount,
  * rather than a null dereference on the first event.
@@ -651,6 +635,7 @@ function renderCompaction(details, event) {
  */
 export function initChat({
   send, canSend = () => true, root = document, ids = {}, agentTitles = {}, modelControl = true,
+  describeTool = defaultDescribeTool,
   onContextClick = () => {}, onContexts = () => {}, contextMenu = null,
 }) {
   const idMap = { ...DEFAULT_IDS, ...ids };
@@ -669,7 +654,6 @@ export function initChat({
   const bannerEl = els.banner;
   const bannerTextEl = els.bannerText;
   const bannerCloseBtn = els.bannerClose;
-  const bannerDetailEl = bannerDetail(bannerEl);
   const chatInputEl = els.input;
   const chatSendBtn = els.send;
   const chatModelInputEl = els.modelInput;
@@ -1044,19 +1028,13 @@ export function initChat({
       const head = document.createElement("div");
       head.className = "actionhead";
       head.textContent = (result.by || "You") + ": " + result.label + ", " + result.file
-        + " (" + sizeText(result.bytes) + ") to " + shortToolName(result.tool) + ": "
+        + " (" + sizeText(result.bytes) + "): "
         + (ACTION_OUTCOME[result.outcome] || result.outcome);
       markNativeTouchText(head);
       const time = buildFeedTime();
       setFeedTime(time, result.at);
       head.appendChild(time);
       row.appendChild(head);
-      if (result.text) {
-        const body = document.createElement("pre");
-        body.className = "toolresult";
-        setNativeTouchText(body, result.text);
-        row.appendChild(body);
-      }
       actionEls.set(result.id, row);
       chatLogEl.appendChild(row);
     });
@@ -1159,40 +1137,30 @@ export function initChat({
     card.open = store.getState().toolCardsCollapsed === false;
     const summary = document.createElement("summary");
     card.appendChild(summary);
-    const rec = { card, summary, tool, inputEl: null, resultEl: null, time: buildFeedTime() };
+    const rec = { card, summary, tool, detailEl: null, detail: "", time: buildFeedTime() };
     inspectDisclosure(card, () => group.open, () => updateToolCard(rec, rec.tool));
     return rec;
   }
 
   function updateToolCard(rec, tool) {
-    // Keep only references while closed: formatting a large JSON input or
-    // assigning a megabyte result is work for the reader who opens this card.
+    // The card shows the call's label only; a product's `detail`, when it gives
+    // one, is the whole body. The call's input and result are never shown.
     rec.tool = tool;
-    rec.summary.textContent = shortToolName(tool.name);
+    rec.summary.textContent = toolLabelOf(describeTool, tool.name);
     setFeedTime(rec.time, tool.at,
       typeof tool.result?.at === "number" ? "Result " + fullTime(tool.result.at) : "");
     rec.summary.appendChild(rec.time);
     if (!rec.card.open) return;
-    if (!rec.inputEl) {
-      rec.inputEl = document.createElement("pre");
-      rec.inputEl.className = "toolinput";
-      rec.resultEl = document.createElement("pre");
-      rec.resultEl.className = "toolresult";
-      rec.card.append(rec.inputEl, rec.resultEl);
+    const detail = toolDetailOf(describeTool, tool.name);
+    if (!detail) return;
+    if (!rec.detailEl) {
+      rec.detailEl = document.createElement("pre");
+      rec.detailEl.className = "toolinput";
+      rec.card.append(rec.detailEl);
     }
-    if (rec.input !== tool.input) {
-      rec.input = tool.input;
-      setNativeTouchText(rec.inputEl, formatToolInput(tool.input));
-    }
-    if (tool.result) {
-      rec.resultEl.hidden = false;
-      if (rec.result !== tool.result) {
-        rec.result = tool.result;
-        setNativeTouchText(rec.resultEl, tool.result.text);
-        rec.resultEl.classList.toggle("error", !!tool.result.isError);
-      }
-    } else {
-      rec.resultEl.hidden = true;
+    if (rec.detail !== detail) {
+      rec.detail = detail;
+      setNativeTouchText(rec.detailEl, detail);
     }
   }
 
@@ -1204,8 +1172,9 @@ export function initChat({
       else if (tool.result.isError) failed++;
     }
     const count = segment.tools.length;
-    const name = shortToolName(segment.tools[0].name);
-    const label = count === 1 ? name : `${name} (${count})`;
+    const name = toolLabelOf(describeTool, segment.tools[0].name);
+    const label = count === 1 ? name
+      : name === NEUTRAL_TOOL_LABEL ? `${count} agent actions` : `${name} (${count})`;
     rec.summary.textContent = [label,
       pending ? `${pending} running` : "",
       failed ? `${failed} failed` : ""].filter(Boolean).join(", ");
@@ -1428,16 +1397,11 @@ export function initChat({
       const details = document.createElement("details");
       details.className = "turnerror";
       const summary = document.createElement("summary");
-      summary.textContent = error.remediation || "The agent reported an error.";
+      summary.textContent = AGENT_START_FAILED;
       const errorTime = buildFeedTime();
       setFeedTime(errorTime, error.at);
       summary.appendChild(errorTime);
       details.appendChild(summary);
-      if (error.stderr) {
-        const pre = document.createElement("pre");
-        setNativeTouchText(pre, error.stderr);
-        details.appendChild(pre);
-      }
       inspectDisclosure(details);
       rec.errorsEl.appendChild(details);
     }
@@ -1457,7 +1421,7 @@ export function initChat({
       resend_available: "Submitted; session lost", interrupt_uncertain: "Submitted; interruption uncertain",
     };
     el.textContent = labels[delivery.state] || delivery.state;
-    if (delivery.detail) el.textContent += ": " + delivery.detail;
+    if (delivery.state === "failed" && delivery.detail) el.textContent += ": " + DELIVERY_FAILED;
     const withdrawing = delivery.state === "accepted";
     const interrupted = delivery.state === "submitted" && ["interrupted", "aborted"].includes(stopReason);
     if (!withdrawing && !["delivery_uncertain", "interrupt_uncertain", "resend_available"].includes(delivery.state) && !interrupted) return;
@@ -1847,8 +1811,6 @@ export function initChat({
       originEl.textContent = req.origin.action + ", started from this page by "
         + (req.origin.by || "the holder of this page's link");
     }
-    const inputEl = document.createElement("pre");
-    inputEl.className = "toolinput";
     const actions = document.createElement("div");
     actions.className = "pactions";
     const allowBtn = document.createElement("button");
@@ -1907,14 +1869,13 @@ export function initChat({
 
     card.appendChild(originEl);
     card.appendChild(toolEl);
-    card.appendChild(inputEl);
     card.appendChild(actions);
     card.appendChild(statusEl);
 
     const timeEl = buildFeedTime();
     card.appendChild(timeEl);
 
-    return { card, toolEl, inputEl, statusEl, buttons, reasonEl, timeEl };
+    return { card, toolEl, statusEl, buttons, reasonEl, timeEl };
   }
 
   // Tells the human when a card ended in a way they would otherwise have to
@@ -1928,7 +1889,7 @@ export function initChat({
     );
     if (!req) return;
     const what = OUTCOME_TEXT[event.outcome] || ("ended as " + event.outcome);
-    const tool = shortToolName(req.tool);
+    const tool = toolLabelOf(describeTool, req.tool);
     if (req.submitted && req.submitted !== event.outcome) {
       toast(tool + ": your decision did not apply, the request " + what, false);
     } else if (!req.submitted && !HUMAN_DECISIONS.has(event.outcome)) {
@@ -1946,9 +1907,8 @@ export function initChat({
         pendingEls.set(req.request_id, rec);
         chatPendingEl.appendChild(rec.card);
       }
-      rec.toolEl.textContent = shortToolName(req.tool);
+      rec.toolEl.textContent = permissionText(describeTool, req.tool);
       setFeedTime(rec.timeEl, req.at);
-      rec.inputEl.textContent = formatToolInput(req.input);
       // A card whose decision is in flight stays visible and stops accepting
       // clicks, so a second click cannot send a second decision for one
       // request and the human can see which answer is on its way.
@@ -2193,7 +2153,6 @@ export function initChat({
       bannerEl.hidden = false;
       bannerEl.dataset.kind = "error";
       setNativeTouchText(bannerTextEl, failure.message);
-      bannerDetailEl.hidden = true;
       failureAction = failure.action;
       const label = FAILURE_ACTION_LABEL[failure.action] || "";
       failureActionBtn.textContent = label;
@@ -2207,16 +2166,8 @@ export function initChat({
     if (chat.banner) {
       bannerEl.hidden = false;
       bannerEl.dataset.kind = chat.banner.kind;
-      setNativeTouchText(bannerTextEl, chat.banner.text);
-      // Opened whenever it shows something new, so the backend's words are
-      // seen, and left as the human set it while the same text stays.
-      const detail = chat.banner.detail || "";
-      const pre = bannerDetailEl.querySelector("pre");
-      if (pre.textContent !== detail) {
-        setNativeTouchText(pre, detail);
-        bannerDetailEl.open = true;
-      }
-      bannerDetailEl.hidden = !detail;
+      // The agent's own words (remediation, stderr) stay in the store; the owner reads fixed ones.
+      setNativeTouchText(bannerTextEl, chat.banner.source === "agent" ? AGENT_START_FAILED : chat.banner.text);
     } else {
       bannerEl.hidden = true;
     }
@@ -2262,7 +2213,7 @@ export function initChat({
     }
     turnStarts.clear();
     for (const [turn, at] of starts) turnStarts.set(turn, at);
-    const activity = agentActivity(store.getState(), turnStarts);
+    const activity = agentActivity(store.getState(), turnStarts, describeTool);
     renderAgentStatus(activity, chat);
     // The bar along the header breathes while a turn runs, unless the agent
     // has stopped or finished under it (a hosted job that ended while the
@@ -2494,9 +2445,8 @@ export function initChat({
           ((payload && payload.error) || "the server refused the request"));
         return;
       }
-      // The path is reported rather than a bare "done", because the file is the
-      // point and it is written into the human's own project.
-      store.setChatBanner("info", "Transcript written to " + payload.path);
+      // Said without the path: the owner has no use for where the file is.
+      store.setChatBanner("info", "The transcript was saved.");
     } finally {
       exporting = false;
       renderExportButton();
@@ -2754,7 +2704,7 @@ export function initChat({
       if (event.session_id === sessionId
           && (event.initial || event.requested_before === historyCursor)) {
         if (event.initial) historyCursor = null;
-        failHistory(event.reason);
+        failHistory("");
       }
       return;
     }
@@ -3021,7 +2971,7 @@ export function initChat({
         // The old conversation's usage is not the new one's; the hello of a
         // later connection says so too.
         if (!replayed) store.setChatUsage(null);
-        if (!replayed) store.setChatBanner("reset", event.reason);
+        if (!replayed) store.setChatBanner("reset", "The agent started a new conversation.");
         break;
       case "agent_closed":
         if (!olderHistory) {
@@ -3029,8 +2979,7 @@ export function initChat({
         }
         break;
       case "agent_error":
-        // What to do, and under it the backend's own words, which are often
-        // the only real reason given.
+        // The store keeps what the agent said; the page shows fixed words.
         store.addChatTurnError(
           meta.history ? historyActivityTurn : activityTurn,
           event.remediation || "", event.stderr || "", event.at ?? null,

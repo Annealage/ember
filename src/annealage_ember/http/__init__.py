@@ -26,6 +26,9 @@ from microdot import Response
 
 from .. import files
 
+# What the page reads when a request body cannot be used, whatever the cause.
+UNREADABLE_BODY = "The request could not be read."
+
 # Read chunk size for file responses. Large enough that a multi-megabyte
 # file needs only a few dozen executor round trips rather than thousands, and
 # small enough that no single in-flight response holds more than a quarter
@@ -60,16 +63,12 @@ async def read_json_body(req, *, max_bytes=MAX_JSON_BODY, allow_empty=False):
         if allow_empty and content_length == 0:
             return {}, None
         return None, (
-            {"ok": False, "error": "Content-Length is required and must be greater than zero"},
+            {"ok": False, "error": UNREADABLE_BODY},
             411,
         )
     if content_length > max_bytes:
         return None, (
-            {
-                "ok": False,
-                "error": "body is %d bytes, over the %d byte "
-                "limit for a JSON request" % (content_length, max_bytes),
-            },
+            {"ok": False, "error": UNREADABLE_BODY},
             413,
         )
     chunks = []
@@ -78,15 +77,15 @@ async def read_json_body(req, *, max_bytes=MAX_JSON_BODY, allow_empty=False):
         chunk = await req.stream.read(min(CHUNK_SIZE, content_length - total))
         if not chunk:
             return None, (
-                {"ok": False, "error": "body ended after %d of %d bytes" % (total, content_length)},
+                {"ok": False, "error": UNREADABLE_BODY},
                 400,
             )
         chunks.append(chunk)
         total += len(chunk)
     try:
         return json.loads(b"".join(chunks).decode("utf-8")), None
-    except (ValueError, UnicodeDecodeError) as exc:
-        return None, ({"ok": False, "error": "invalid JSON: %s" % exc}, 400)
+    except (ValueError, UnicodeDecodeError):
+        return None, ({"ok": False, "error": UNREADABLE_BODY}, 400)
 
 
 async def _iter_file_chunks(fh, total, chunk_size=CHUNK_SIZE):

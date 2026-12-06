@@ -84,6 +84,6 @@ console.log(JSON.stringify({ idle, started, ended, failed,
     assert data["ended"]["calls"] > data["idle"]["calls"]
     assert data["failed"] == {
         "sockets": 1,
-        "message": "Live connection unavailable: Status permission denied",
+        "message": "The live connection is not available. Try again.",
     }
     assert data["recovered"] == {"sockets": 2, "message": "", "display": "none"}

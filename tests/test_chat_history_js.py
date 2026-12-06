@@ -109,7 +109,6 @@ const group = row(21).children[1].children[0].children[1];
 group.open = true; group.listeners.toggle[0]();
 const card = group.children[1].children[0];
 card.open = true; card.listeners.toggle[0]();
-card.children[2].scrollTop = 37;
 log.scrollTop = 50; log.listeners.scroll[0]();
 out.scrollRequest = socket.sent.at(-1);
 socket.deliver(event(101,text(23,"live")));
@@ -125,7 +124,7 @@ out.prepend = {
   turns:store.getState().chat.turns.map((t) => t.turn),
   rows:rows().map((r) => Number(r.dataset.turn)),scrollTop:log.scrollTop,
   sameGroup:row(21).children[1].children[0].children[1] === group,
-  inspector:[group.open,card.open,card.children[2].scrollTop],
+  inspector:[group.open,card.open,card.children.length],
   pending:store.getState().chat.pending.map((p) => p.request_id),
   banner:store.getState().chat.banner,
   running:store.getState().chat.turns.filter((t) => !t.complete).map((t) => t.turn),
@@ -195,16 +194,16 @@ out.lazyRunOpen = {cards:lazyTools.children.length,formatted,
   order:lazyTools.children.map((c) => c.dataset.toolId)};
 const lazyCard = lazyTools.children[0];
 lazyCard.open = true; lazyCard.listeners.toggle[0]();
-out.lazyCardOpen = {formatted,children:lazyCard.children.length,resultLength:lazyCard.children[2].textContent.length};
-lazyTools.scrollTop = 77; lazyCard.children[2].scrollTop = 31; log.scrollTop = 75;
+out.lazyCardOpen = {formatted,children:lazyCard.children.length,text:lazyCard.children.map((c) => c.textContent)};
+lazyTools.scrollTop = 77; log.scrollTop = 75;
 socket.deliver(event(++seq,{kind:"tool_result",tool_use_id:"lazy-0",text:"live result"})); flush();
 out.lazyLiveResult = {sameCard:lazyTools.children[0] === lazyCard,open:lazyCard.open,formatted,
-  result:lazyCard.children[2].textContent,scroll:[lazyTools.scrollTop,lazyCard.children[2].scrollTop,log.scrollTop]};
+  children:lazyCard.children.length,scroll:[lazyTools.scrollTop,log.scrollTop]};
 lazyCard.open = false; lazyCard.listeners.toggle[0]();
 socket.deliver(event(++seq,{kind:"tool_result",tool_use_id:"lazy-0",text:"deferred result"})); flush();
-out.lazyClosedResult = lazyCard.children[2].textContent;
+out.lazyClosedResult = lazyCard.children.length;
 lazyCard.open = true; lazyCard.listeners.toggle[0]();
-out.lazyReopenedResult = lazyCard.children[2].textContent;
+out.lazyReopenedResult = lazyCard.children.length;
 lazyRun.open = false; lazyRun.listeners.toggle[0]();
 socket.deliver(event(++seq,{kind:"tool_use",turn:10,tool_use_id:"lazy-300",name:"read",input:{payload:{new:true}}})); flush();
 out.lazyClosedRunUpdate = {cards:lazyTools.children.length,summary:lazyRun.children[0].textContent};
@@ -247,7 +246,7 @@ def test_scrolling_loads_full_older_turns_and_preserves_reader_inspectors(observ
         "rows": [18, 19, 20, 21, 22, 23],
         "scrollTop": 350,
         "sameGroup": True,
-        "inspector": [True, True, 37],
+        "inspector": [True, True, 1],
         "pending": ["pending"],
         "banner": None,
         "running": [23],
@@ -257,7 +256,9 @@ def test_scrolling_loads_full_older_turns_and_preserves_reader_inspectors(observ
 
 
 def test_history_failure_has_an_explicit_retry_and_exhaustion_state(observed):
-    assert "Disk busy." in observed["retry"]["text"]
+    # The server's own reason stays out of the page.
+    assert "Disk busy." not in observed["retry"]["text"]
+    assert "Could not load older messages." in observed["retry"]["text"]
     assert "Retry" in observed["retry"]["text"]
     assert observed["retry"]["disabled"] is False
     assert observed["retryFrame"]["before"] == 58
@@ -289,7 +290,7 @@ def test_long_collapsed_runs_do_not_materialize_cards_or_format_payloads(observe
     assert observed["lazyCollapsed"] == {
         "cards": 0,
         "formatted": 0,
-        "summary": "read (300), 1 failed",
+        "summary": "300 agent actions, 1 failed",
     }
     assert observed["lazyRunOpen"] == {
         "cards": 300,
@@ -297,31 +298,28 @@ def test_long_collapsed_runs_do_not_materialize_cards_or_format_payloads(observe
         "summariesOnly": True,
         "order": [f"lazy-{i}" for i in range(300)],
     }
-    assert observed["lazyCardOpen"] == {
-        "formatted": 1,
-        "children": 3,
-        "resultLength": 100000,
-    }
+    # A card carries its label only: no input or result is ever formatted or shown.
+    assert observed["lazyCardOpen"] == {"formatted": 0, "children": 1, "text": ["Agent action"]}
 
 
-def test_lazy_disclosures_keep_identity_live_results_and_reading_state(observed):
+def test_lazy_disclosures_keep_identity_and_never_show_results(observed):
     assert observed["lazyLiveResult"] == {
         "sameCard": True,
         "open": True,
-        "formatted": 1,
-        "result": "live result",
-        "scroll": [77, 31, 75],
+        "formatted": 0,
+        "children": 1,
+        "scroll": [77, 75],
     }
-    assert observed["lazyClosedResult"] == "live result"
-    assert observed["lazyReopenedResult"] == "deferred result"
+    assert observed["lazyClosedResult"] == 1
+    assert observed["lazyReopenedResult"] == 1
     assert observed["lazyClosedRunUpdate"] == {
         "cards": 300,
-        "summary": "read (301), 1 running, 1 failed",
+        "summary": "301 agent actions, 1 running, 1 failed",
     }
     assert observed["lazyReopenedRun"] == {
         "cards": 301,
         "sameCard": True,
         "open": True,
         "last": "lazy-300",
-        "formatted": 1,
+        "formatted": 0,
     }

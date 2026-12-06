@@ -5,7 +5,7 @@
    [hidden] attribute still works. */
 
 /* chat.js shows and hides these with the hidden attribute. */
-.chatusage[hidden], .chatcompaction[hidden], .porigin[hidden], .chatbanner[hidden], .chatbannerdetail[hidden],
+.chatusage[hidden], .chatcompaction[hidden], .porigin[hidden], .chatbanner[hidden],
 .chathistory[hidden], .attachstrip[hidden], .attachremove[hidden], .modal[hidden],
 .feedtime[hidden], .feedstatus[hidden] { display: none; }
 

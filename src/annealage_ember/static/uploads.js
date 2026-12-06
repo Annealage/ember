@@ -71,9 +71,8 @@ export async function uploadImage(blob, kind) {
     // "not `data`" below is there to catch the one case that does not.
   }
   if (!res.ok || !data || !data.ok) {
-    const message = (data && data.error) || UPLOAD_FAILED_MESSAGE;
     store.failChatAttachment(id, "Upload failed");
-    toast(message, false);
+    toast(UPLOAD_FAILED_MESSAGE, false);
     return null;
   }
   store.completeChatAttachment(id, {
@@ -105,9 +104,8 @@ export async function uploadDocument(file) {
     // A network failure, or the text/plain refusal (see uploadImage).
   }
   if (!res || !res.ok || !data || !data.ok) {
-    const message = (data && data.error) || UPLOAD_FAILED_MESSAGE;
     store.updateChatDocument(id, { state: "error", message: "Upload failed" });
-    toast(message, false);
+    toast(UPLOAD_FAILED_MESSAGE, false);
     return null;
   }
   store.updateChatDocument(id, {

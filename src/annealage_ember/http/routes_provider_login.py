@@ -17,10 +17,16 @@ log line or error.
 """
 
 import asyncio
+import logging
 
 from ..provider_login import LoginError
 from . import read_json_body
 from .ws import refusal
+
+logger = logging.getLogger(__name__)
+
+# The provider's own error text goes to the log, never to the page.
+LOGIN_FAILED = "Sign-in could not be completed. Try again."
 
 
 def register_provider_login_routes(app, *, login, auth):
@@ -29,7 +35,8 @@ def register_provider_login_routes(app, *, login, auth):
         try:
             return await loop.run_in_executor(None, func, *args), None
         except LoginError as exc:
-            return None, ({"ok": False, "error": str(exc)}, 502)
+            logger.warning("provider login failed: %s", exc)
+            return None, ({"ok": False, "error": LOGIN_FAILED}, 502)
 
     async def _body(req):
         data, error = await read_json_body(req)

@@ -188,5 +188,5 @@ async def test_export_refuses_a_symlinked_review_directory(client, project, tmp_
     (served_dir / files.REVIEW_DIRNAME).symlink_to(outside, target_is_directory=True)
     res = await _export(client, sid)
     assert res.status_code == 500
-    assert "could not write the transcript" in body_of(res)["error"]
+    assert body_of(res)["error"] == "The transcript could not be saved. Try again."
     assert list(outside.iterdir()) == []

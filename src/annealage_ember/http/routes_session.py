@@ -57,7 +57,7 @@ def register_session_routes(app, *, auth, holder, events=None, runtime="resident
             # A factory that raises is reported on stderr; the front retries.
             return {
                 "ok": False,
-                "error": "the agent session could not be opened; see the worker's output",
+                "error": "The session could not be started. Try again.",
                 "session": holder.report(),
             }, 503
         return {"ok": True, "launched": launched, "session": holder.report()}, 200

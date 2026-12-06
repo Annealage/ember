@@ -282,3 +282,12 @@ async def test_logout_names_each_stored_credential(served_dir):
     assert ("logout", {"providerId": "anthropic", "credentialId": "cred-1"}) in [
         c for client_, _ in made for c in client_.commands
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_login_failure_reaches_the_page_as_plain_words(served_dir):
+    login, _made = _login()
+    client = make_test_client(_app(served_dir, login))
+    res = await client.post("/agent/login/submit?t=" + TOKEN, body='{"code": "x"}', headers=JSON())
+    assert res.status_code == 502
+    assert res.json["error"] == "Sign-in could not be completed. Try again."

@@ -143,6 +143,7 @@ store.setConnection("connecting");
 chat.handleHello({ id: "s", agent: "unavailable",
                    agent_error: { remediation: "log omp in", stderr: "401 no credentials" } });
 out.bannerFromHello = store.getState().chat.banner;
+out.bannerRendered = el("chatBannerText").textContent;
 out.sendDisabledWhileDown = el("chatSend").disabled;
 
 // A viewer-only run: nothing can be sent, and every disabled control says why.
@@ -329,7 +330,7 @@ out.uploadActionRequest = actionRequest;
 
 // Permission cards across connections.
 const pendingOf = () => store.getState().chat.pending.map((p) => [p.request_id, p.submitted || null]);
-const allowOn = (index) => el("chatPending").children[index].children[3].children[0].listeners.click[0]();
+const allowOn = (index) => el("chatPending").children[index].children[2].children[0].listeners.click[0]();
 chat.handleEvent({ kind: "permission_request", request_id: "pr_a_1", tool: "t", input: {} }, { replayed: false });
 online = false;
 allowOn(0);
@@ -489,9 +490,9 @@ const recoveryRow = (n) => [...el("chatLog").children].reverse().find((r) => r.d
 out.errorHistoryVisible = recoveryRow(1).children[1].children[1].children[0].children.map((n) => n.textContent);
 const errorDetails = recoveryRow(1).children[1].children[1].children[0];
 out.errorNativeSelection = {
-  text: errorDetails.children[1].childNodes[0].dataset.nativeTouchSelection === "",
   summary: errorDetails.children[0].childNodes[0].nodeType === 3,
   card: "nativeTouchSelection" in errorDetails.dataset,
+  body: errorDetails.children.length,
 };
 
 out.activityRecovery = [];
@@ -544,18 +545,14 @@ const firstCard = tools.children[0];
 firstCard.open = true;
 firstCard.listeners.toggle[0]();
 out.toolNativeSelection = {
-  input: firstCard.children[1].childNodes[0].dataset.nativeTouchSelection === "",
-  result: firstCard.children[2].childNodes[0].dataset.nativeTouchSelection === "",
+  body: firstCard.children.length,
   summary: firstCard.children[0].childNodes[0].nodeType === 3,
   card: "nativeTouchSelection" in firstCard.dataset,
 };
-firstCard.children[2].scrollTop = 37;
 const log = el("chatLog");
 log.scrollTop = 240; log.clientHeight = 200; log.scrollHeight = 2000;
 chat.handleEvent({ kind: "text_delta", turn: 2, text: " More prose." });
-out.inspectionPreserved = [
-  group.open, firstCard.open, tools.scrollTop, firstCard.children[2].scrollTop, log.scrollTop,
-];
+out.inspectionPreserved = [group.open, firstCard.open, tools.scrollTop, log.scrollTop];
 // A deterministic geometry change above a visible anchor is compensated.
 let anchorReads = 0;
 log.anchorNodes = [{
@@ -581,6 +578,41 @@ const stageReviewRow = [...el("chatLog").children].find((row) => row.dataset.tur
 out.singleToolSummary = stageReviewRow.children[1].children[0].children[0].children[0].textContent;
 out.followingScrollTop = log.scrollTop;
 
+// The owner sees neither a tool's name, its input nor its result: not in the
+// run, the card, the status line, the approval card or the toast.
+chat.handleEvent(user(13));
+chat.handleEvent({ kind: "tool_use", turn: 13, tool_use_id: "own1", name: "mcp__loom__board_build",
+  input: { path: "designs/src/main.ato", command: "kicad-cli pcb export" } });
+chat.handleEvent({ kind: "tool_result", tool_use_id: "own1", is_error: false,
+  text: "rsvg-convert wrote .loom/out.svg" });
+chat.handleEvent({ kind: "tool_use", turn: 13, tool_use_id: "own2", name: "mcp__loom__board_build",
+  input: { command: "kicad-cli pcb drc" } });
+const allText = (node) => [node.textContent, ...(node.children || []).map(allText)].join(" ");
+const ownerStatus = el("agentStatus").textContent;
+const ownerRun = [...el("chatLog").children].find((row) => row.dataset.turn === "13").children[1].children[0].children[0];
+ownerRun.open = true;
+ownerRun.listeners.toggle[0]();
+for (const card of ownerRun.children[1].children) {
+  card.open = true;
+  card.listeners.toggle[0]();
+}
+chat.handleEvent({ kind: "permission_request", request_id: "own-perm", tool: "mcp__loom__add_footprint",
+  input: { ref: "U1", file: "notes/import.json" } }, { replayed: false });
+chat.handleEvent({ kind: "permission_request", request_id: "own-perm-2", tool: "mcp__loom__board_check",
+  input: { command: "kicad-cli pcb drc" } }, { replayed: false });
+const permCard = (id) => el("chatPending").children.find((c) => c.dataset.requestId === id);
+out.ownerText = {
+  run: allText(ownerRun),
+  cards: ownerRun.children[1].children.map((c) => c.children.length),
+  status: ownerStatus,
+  changePermission: allText(permCard("own-perm")),
+  otherPermission: allText(permCard("own-perm-2")),
+  allowButtons: permCard("own-perm").children[2].children.map((b) => b.textContent),
+};
+chat.handleEvent({ kind: "permission_resolved", request_id: "own-perm", outcome: "timeout" }, { replayed: false });
+out.ownerText.toast = el("toast").textContent;
+chat.handleEvent({ kind: "permission_resolved", request_id: "own-perm-2", outcome: "deny" }, { replayed: false });
+
 // Two tool runs must stay BETWEEN their surrounding prose, not collected at
 // the bottom. Empty text and result events do not split adjacent calls.
 chat.handleHello({ id: "inline", agent: "ready", agent_error: null });
@@ -605,7 +637,6 @@ const cardA = runA.children[1].children[0];
 cardA.open = true;
 cardA.listeners.toggle[0]();
 runA.children[1].scrollTop = 42;
-cardA.children[2].scrollTop = 17;
 chat.handleEvent(user(10));
 chat.handleEvent({ kind: "tool_use", turn: 10, tool_use_id: "next", name: "read", input: {} });
 chat.handleEvent({ kind: "tool_result", tool_use_id: "a1", is_error: true, text: "late earlier result" });
@@ -621,10 +652,10 @@ out.inlineLateResult = {
   sameNodes: segmentContainer(9).children.length === orderedNodes.length
     && orderedNodes.every((n, i) => segmentContainer(9).children[i] === n),
   sameCard: runA.children[1].children[0] === cardA,
-  result: cardA.children[2].textContent,
+  body: cardA.children.length,
   summaryA: runA.children[0].textContent,
   summaryB: runB.children[0].textContent,
-  inspector: [runA.open, cardA.open, runA.children[1].scrollTop, cardA.children[2].scrollTop],
+  inspector: [runA.open, cardA.open, runA.children[1].scrollTop],
   nextTurn: segmentContainer(10).children[0].children[1].children.map((c) => c.dataset.toolId),
 };
 
@@ -664,7 +695,7 @@ replayCard.listeners.toggle[0]();
 out.inlineReplayOrder = segmentContainer(9).children.map((n) => n.className === "text"
   ? "text:" + n.innerHTML
   : "tools:" + n.children[1].children.map((c) => c.dataset.toolId).join(","));
-out.inlineReplayResult = segmentContainer(9).children[1].children[1].children[0].children[2].textContent;
+out.inlineReplayResult = segmentContainer(9).children[1].children[1].children[0].children.length;
 
 
 // Thinking: its own closed block in event order; textContent only; it is
@@ -760,7 +791,7 @@ store.setHostedJob({ state: "none", reason: null, at: null });
 // The agent closing: an error stops it, the ordinary reasons do not.
 chat.handleHello({ id: "st3", agent: "unavailable" });
 chat.handleEvent({ kind: "agent_closed", reason: "child_exited", detail: "exit code 1", at: T0 + 2000 }, fresh);
-out.statusClosedError = { ...status(), expected: "Stopped " + hhmm(T0 + 2000) + ": exit code 1" };
+out.statusClosedError = { ...status(), expected: "Stopped " + hhmm(T0 + 2000) + ": the agent process exited" };
 chat.handleEvent({ kind: "agent_closed", reason: "idle", detail: null, at: T0 + 3000 }, fresh);
 out.statusClosedNormal = status();
 chat.handleHello({ id: "viewer-only", agent: "unavailable" });
@@ -1291,7 +1322,7 @@ def test_durable_delivery_replays_each_input_and_resend_requires_confirmation(ob
     assert observed["interruptedResend"] == "Resend"
     assert observed["acceptedLabel"] == "Accepted"
     assert observed["withdrawFrame"] == {"type": "withdraw", "client_id": "d3"}
-    assert observed["failedLabel"] == "Failed: refused"
+    assert observed["failedLabel"] == "Failed: The message was not delivered. Try again."
     assert observed["restoredQueue"] == "draft"
     assert observed["restoredBeforeCopy"] == {"text": "draft", "uploads": 0, "rows": 2}
     assert observed["restoredOrder"] == ["text", "user", "restored", "restored"]
@@ -1496,19 +1527,16 @@ def test_native_touch_selection_marks_message_text_not_rows_or_controls(observed
 
 def test_native_touch_selection_marks_disclosure_text_not_controls(observed):
     assert observed["thinkingNativeSelection"] == {"text": True, "summary": True, "card": False}
-    assert observed["errorNativeSelection"] == {"text": True, "summary": True, "card": False}
-    assert observed["toolNativeSelection"] == {
-        "input": True,
-        "result": True,
-        "summary": True,
-        "card": False,
-    }
+    assert observed["errorNativeSelection"] == {"summary": True, "card": False, "body": 1}
+    assert observed["toolNativeSelection"] == {"body": 1, "summary": True, "card": False}
 
 
 def test_a_page_opened_while_the_agent_is_down_shows_why(observed):
     banner = observed["bannerFromHello"]
     assert (banner["kind"], banner["text"]) == ("error", "log omp in")
     assert "401 no credentials" in json.dumps(banner)
+    # The owner reads fixed words, never the backend's remediation or stderr.
+    assert observed["bannerRendered"] == "The agent could not start. Try again."
     # Sending is what starts a closed or failed agent again.
     assert observed["sendDisabledWhileDown"] is False
     # Viewer-only: Send, the box, Attach and Interrupt are off, each with a reason.
@@ -1626,7 +1654,7 @@ def test_the_status_line_says_what_the_agent_is_doing_and_nothing_else_writes_it
         "working",
     )
     assert observed["statusTurnStarted"] == str(1800000000000 - 252000)
-    assert observed["statusTool"] == "Working 4:12 \u00b7 loom: stage_review"
+    assert observed["statusTool"] == "Working 4:12 \u00b7 Agent action"
     assert observed["statusToolDone"] == "Working 4:12"
     assert observed["statusLater"] == "Working 5:12"
     assert (observed["statusWaiting"]["text"], observed["statusWaiting"]["state"]) == (
@@ -1871,7 +1899,7 @@ def test_recovery_needs_live_backend_activity_and_preserves_error_history(observ
     assert observed["errorHistory"] == [
         {"remediation": "Check credentials", "stderr": "No API key found", "at": None}
     ]
-    assert observed["errorHistoryVisible"] == ["Check credentials", "No API key found"]
+    assert observed["errorHistoryVisible"] == ["The agent could not start. Try again."]
     assert observed["replayedHistory"] == [[1, 1], [2, 1], [3, 0]]
     assert observed["bannerAfterHistory"] is None
 
@@ -1881,17 +1909,49 @@ def test_long_tool_stream_is_grouped_in_its_turn_and_keeps_inspection_state(obse
         "tag": "details",
         "className": "toolgroup",
         "collapsed": True,
-        "summary": "read (120), 1 failed",
+        "summary": "120 agent actions, 1 failed",
         "count": 0,
         "nextTurnTools": 0,
     }
-    assert observed["inspectionPreserved"] == [True, True, 92, 37, 240]
+    assert observed["inspectionPreserved"] == [True, True, 92, 240]
     assert observed["anchoredScrollTop"] == 300
     assert observed["followingScrollTop"] == 2000
 
 
-def test_single_tool_run_shows_tool_name_on_the_collapsed_row(observed):
-    assert observed["singleToolSummary"] == "supervisor_stage_review"
+def test_single_tool_run_shows_a_neutral_label_on_the_collapsed_row(observed):
+    assert observed["singleToolSummary"] == "Agent action"
+
+
+def test_the_owner_sees_neither_a_tools_name_nor_its_input_nor_its_result(observed):
+    owner = observed["ownerText"]
+    everything = " ".join(
+        str(owner[key]) for key in ("run", "status", "changePermission", "otherPermission", "toast")
+    ).lower()
+    for leaked in (
+        "loom",
+        "build",
+        "board_",
+        "add_footprint",
+        "kicad",
+        "rsvg",
+        ".loom",
+        "designs/src",
+        "notes/import",
+        "main.ato",
+        "drc",
+        "u1",
+        "wrote",
+        "mcp__",
+    ):
+        assert leaked not in everything, leaked
+    # The two calls are one run of neutral cards that carry no input or result body.
+    assert owner["cards"] == [1, 1]
+    assert "2 agent actions, 1 running" in owner["run"]
+    assert owner["status"].endswith("Agent action")
+    assert "The agent asks to change the project." in owner["changePermission"]
+    assert "The agent asks to run an action." in owner["otherPermission"]
+    assert owner["allowButtons"] == ["Allow", "Always allow (this project)", "", "Deny"]
+    assert owner["toast"].startswith("Agent action:")
 
 
 def test_interleaved_prose_stays_around_its_own_inline_tool_run(observed):
@@ -1905,21 +1965,21 @@ def test_interleaved_prose_stays_around_its_own_inline_tool_run(observed):
     assert observed["inlineLateResult"] == {
         "sameNodes": True,
         "sameCard": True,
-        "result": "late earlier result",
-        "summaryA": "read (2), 1 failed",
-        "summaryB": "write, 1 running",
-        "inspector": [True, True, 42, 17],
+        "body": 1,
+        "summaryA": "2 agent actions, 1 failed",
+        "summaryB": "Agent action, 1 running",
+        "inspector": [True, True, 42],
         "nextTurn": ["next"],
     }
     assert observed["inlineReplayOrder"] == observed["inlineOrder"]
-    assert observed["inlineReplayResult"] == "late earlier result"
+    assert observed["inlineReplayResult"] == 1
 
 
 def test_different_tools_get_their_own_line_and_only_repeats_are_counted(observed):
     assert observed["mixedTools"] == [
-        "read (2)",
-        "edit_file (3), 1 failed",
-        "read",
+        "2 agent actions",
+        "3 agent actions, 1 failed",
+        "Agent action",
     ]
 
 

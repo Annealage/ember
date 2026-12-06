@@ -142,7 +142,8 @@ async def test_get_reports_an_unreadable_review_rather_than_an_empty_one(served_
     (served_dir / TOY_REVIEW_FILE).write_text("{ broken", encoding="utf-8")
     res = await make_test_client(_app(served_dir)).get("/review?t=%s" % TOKEN)
     assert res.status_code == 409
-    assert "fix it by hand" in _body(res)["error"]
+    # The file's own words and its name stay out of the page's text.
+    assert _body(res)["error"] == "The review could not be read."
     assert (served_dir / TOY_REVIEW_FILE).read_text(encoding="utf-8") == "{ broken"
 
 
@@ -168,8 +169,8 @@ async def test_post_adds_the_human_s_comment_with_what_is_under_it(served_dir):
 @pytest.mark.parametrize(
     "body, fragment",
     [
-        ({"anchor": {"card": "side", "x": 1, "y": 1}, "text": "t"}, "no card 'side'"),
-        ({"anchor": FRONT, "text": "   "}, "needs text"),
+        ({"anchor": {"card": "side", "x": 1, "y": 1}, "text": "t"}, "The comment was not saved."),
+        ({"anchor": FRONT, "text": "   "}, "The comment was not saved."),
         ({"anchor": FRONT, "text": "t", "author": "model"}, "unknown body field: author"),
         ({"anchor": "front", "text": "t"}, '"anchor"'),
         (["not", "an", "object"], "JSON object"),
@@ -260,7 +261,7 @@ async def test_the_human_may_resolve_the_model_s_callout_too(served_dir):
     [
         (1, {"status": "deleted"}, 400, "status must be"),
         (1, {"status": "open", "text": "x"}, 400, "body must be"),
-        (9, {"status": "open"}, 400, "no comment #9"),
+        (9, {"status": "open"}, 400, "The comment's status was not changed."),
     ],
 )
 async def test_a_bad_status_change_is_refused_and_changes_nothing(

@@ -80,6 +80,10 @@ function labelOf(name, entry) {
   return (entry && entry.label) || name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
 
+// What the owner reads when the server cannot apply a settings change: fixed
+// words, never the server's or an exception's own text.
+const SETTINGS_FAILED = "The settings could not be applied. Check them and try again.";
+
 const KIND_LABELS = { model: "Model", effort: "Reasoning effort" };
 
 // The values of the generic keys with a closed set of choices, in words. A
@@ -258,7 +262,7 @@ function modelSettingsBlock(payload, confirmRow = null) {
     application.textContent = result.status === "pending"
       ? "Saved; waiting for current turns to finish before applying."
       : result.status === "error"
-        ? "Saved, but applying failed: " + (result.error || "see application status")
+        ? SETTINGS_FAILED
         : result.status === "applied"
           ? "Saved model settings applied."
           : result.status === "restart_required"
@@ -670,7 +674,7 @@ async function saveChanges(changes) {
     payload = null;
   }
   if (!res.ok || !payload || payload.ok !== true) {
-    throw new Error((payload && payload.error) || "the server refused the change");
+    throw new Error(SETTINGS_FAILED);
   }
   return payload;
 }
@@ -749,7 +753,7 @@ export function initSettings({
     if (payload.saved_error) {
       const warn = document.createElement("div");
       warn.className = "setwarn";
-      warn.textContent = "A settings file could not be read: " + payload.saved_error;
+      warn.textContent = "A settings file could not be read.";
       panel.appendChild(warn);
     }
 
@@ -834,7 +838,7 @@ export function initSettings({
           saved.settings[name] && saved.settings[name].effect === "restart"
           && !(result && result.status !== "restart_required" && modelKeys.has(name)));
         if (result && result.status === "error") {
-          toast("Saved, but applying model settings failed: " + (result.error || "see settings"));
+          toast(SETTINGS_FAILED);
         } else if (result && result.status === "pending") {
           toast("Saved. Model settings will apply after current turns finish.");
         } else {
@@ -844,7 +848,7 @@ export function initSettings({
             : "Saved.");
         }
       } catch (err) {
-        status.textContent = err.message;
+        status.textContent = SETTINGS_FAILED;
         save.disabled = false;
       }
     });

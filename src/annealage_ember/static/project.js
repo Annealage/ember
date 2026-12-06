@@ -95,6 +95,13 @@ export class ForbiddenError extends ProjectError {
 
 export const REFUSED = refusedMessage(Boolean(authToken()));
 
+const REQUEST_FAILED = "The request did not go through. Try again.";
+
+/** What the owner reads of a failed call: the server's own words for a refusal, never an exception's. */
+function ownerText(err) {
+  return err instanceof ProjectError ? err.message : REQUEST_FAILED;
+}
+
 const DEFAULT_ENDPOINTS = {
   list: "api/projects",
   create: "api/projects",
@@ -139,8 +146,6 @@ function errorMessage(data, fallback) {
   if (typeof error === "string" && error.trim()) return error;
   if (error && typeof error === "object") {
     if (typeof error.message === "string" && error.message.trim()) return error.message;
-    const code = [error.code, error.type].find((value) => typeof value === "string" && value.trim());
-    if (code) return `${fallback}: ${code}`;
   }
   return fallback;
 }
@@ -152,7 +157,7 @@ export function createProjectClient({ endpoints = {}, request = pageRequest } = 
   async function call(path, body) {
     const { status, data } = await request(path, body);
     // The server's own 403 says forbidden: true; the authentication refusal is plain text.
-    const message = errorMessage(data, `${path} failed (${status})`);
+    const message = errorMessage(data, REQUEST_FAILED);
     if (status === 403 && data && data.forbidden) {
       throw new ForbiddenError(errorMessage(data, "You may not do that."), status, data);
     }
@@ -240,7 +245,7 @@ export function createProjectContext({ client, notify = toast } = {}) {
 
 /** A refused change as the conflict banners hold it, with the edit staged. */
 function conflictOf(kind, err, staged) {
-  return { kind, message: err.message, currentEtag: err.currentEtag, staged, reloaded: false };
+  return { kind, message: ownerText(err), currentEtag: err.currentEtag, staged, reloaded: false };
 }
 
 const clamp = (n, lo, hi) => Math.min(Math.max(n, lo), hi);
@@ -294,7 +299,7 @@ export function createHistoryModel(ctx, { pageSize = 100, onChange = () => {}, o
       st.error = "";
     } catch (err) {
       if (mine !== generation) return;
-      st.error = err.message;
+      st.error = ownerText(err);
     } finally {
       if (mine === generation) st.loading = false;
     }
@@ -327,7 +332,7 @@ export function createHistoryModel(ctx, { pageSize = 100, onChange = () => {}, o
       st.error = "";
     } catch (err) {
       if (mine !== generation) return;
-      st.error = err.message;
+      st.error = ownerText(err);
     } finally {
       st.loadingMore = false;
     }
@@ -347,7 +352,7 @@ export function createHistoryModel(ctx, { pageSize = 100, onChange = () => {}, o
       try {
         st.diffs.set(commit, (await ctx.client.diff(commit)).diff);
       } catch (err) {
-        st.diffs.set(commit, `The diff could not be read: ${err.message}`);
+        st.diffs.set(commit, "The diff could not be read.");
       }
     }
     emit();
@@ -404,7 +409,7 @@ export function createHistoryModel(ctx, { pageSize = 100, onChange = () => {}, o
         st.conflict = conflictOf("restore", err, null);
         st.pending = null;
       } else {
-        request.error = err.message;
+        request.error = ownerText(err);
       }
     }
     st.restoring = false;
@@ -455,7 +460,7 @@ export function createNameModel(ctx, { onChange = () => {}, onTitle = () => {}, 
       st.editing = { kind, value, etag: await ctx.ensureEtag() };
       st.error = "";
     } catch (err) {
-      st.error = err.message;
+      st.error = ownerText(err);
     }
     emit();
   }
@@ -489,7 +494,7 @@ export function createNameModel(ctx, { onChange = () => {}, onTitle = () => {}, 
       return;
     } catch (err) {
       if (err instanceof ConflictError) st.conflict = conflictOf(kind, err, { kind, value });
-      else st.error = err.message;
+      else st.error = ownerText(err);
     }
     st.saving = false;
     emit();
@@ -556,7 +561,7 @@ export function createListModel(ctx, { onChange = () => {}, onRenamed = () => {}
       st.error = "";
     } catch (err) {
       if (mine !== generation) return;
-      st.error = err.message;
+      st.error = ownerText(err);
     } finally {
       if (mine === generation) st.loading = false;
     }
@@ -575,7 +580,7 @@ export function createListModel(ctx, { onChange = () => {}, onRenamed = () => {}
       await refresh();
       return data.project;
     } catch (err) {
-      st.createError = err.message;
+      st.createError = ownerText(err);
     }
     st.creating = false;
     emit();
@@ -605,7 +610,7 @@ export function createListModel(ctx, { onChange = () => {}, onRenamed = () => {}
       onRenamed(id, data.project);
     } catch (err) {
       if (err instanceof ConflictError) st.conflicts.set(id, conflictOf("id", err, { kind: "id", value: newId }));
-      else st.rowError.set(id, err.message);
+      else st.rowError.set(id, ownerText(err));
     }
     await refresh();
   }
@@ -701,7 +706,7 @@ export function createLineageModel(ctx, { onChange = () => {} } = {}) {
         st.available = false;
         st.error = "";
       } else {
-        st.error = err.message;
+        st.error = ownerText(err);
       }
     } finally {
       if (mine === generation) st.loading = false;
@@ -785,12 +790,12 @@ export function createLineageModel(ctx, { onChange = () => {} } = {}) {
       d.sending = false;
       if (err instanceof ConflictError || err instanceof BusyError) {
         st.conflict = {
-          kind: "send", message: err.message, busy: err instanceof BusyError,
+          kind: "send", message: ownerText(err), busy: err instanceof BusyError,
           reloaded: false, request: d, label: target ? target.label : d.product,
         };
         st.draft = null;
       } else {
-        d.error = err.message;
+        d.error = ownerText(err);
       }
     }
     emit();

@@ -135,6 +135,9 @@ const MISMATCH_MESSAGE =
   "This page is running an older build than the server now speaks. " +
   "Reload the page to pick up the current one.";
 
+// The server's own reason for a refusal stays out of the page.
+const REFUSED_TOAST = "The request was not accepted. Try again.";
+
 // The server's ping cadence (http/ws.py PING_INTERVAL). A socket that has
 // heard nothing for twice this is dead, whatever its readyState still says.
 const PING_INTERVAL_MS = 5000;
@@ -601,7 +604,7 @@ export function initWs({
         }
       }, (error) => {
         if (stopped || epoch !== connectEpoch) return;
-        gateError = `Live connection unavailable: ${error?.message || String(error)}`;
+        gateError = "The live connection is not available. Try again.";
         if (error?.status === 401 || error?.status === 403) {
           // The front says this page's login is not (or no longer) good:
           // the banner names the fix, and the retry goes on beneath it.
@@ -736,7 +739,7 @@ export function initWs({
       // onRefused cannot know which outstanding request it answers, and
       // chat.js uses it only to reset optimistic UI that has no other way to
       // learn a change was rejected.
-      toast(frame.reason || "the server refused that request", false);
+      toast(REFUSED_TOAST, false);
       onRefused(frame.reason || "", frame.client_id || null);
     }
     // "ping": nothing to do beyond the liveness reset above, which every
