@@ -1553,6 +1553,7 @@ async def _reconcile_failed_accept(bus, registry):
                 if inputs:
                     last = max(inputs.values(), key=lambda entry: entry[0])
                     bus.last_loom_model_policy = last[1].get("loom_model_policy")
+                    bus.last_loom_principal_id = last[1].get("principal_id")
 
 
 async def _accept_durable(ws, conn, registry, bus, frame):
@@ -1617,6 +1618,7 @@ async def _accept_durable(ws, conn, registry, bus, frame):
             _queue_durable(bus, registry, original)
         if created:
             bus.last_loom_model_policy = event.loom_model_policy
+            bus.last_loom_principal_id = event.principal_id
             wire = event.to_wire()
             wire["delivery"] = "pending"
             await registry.broadcast(protocol.build_event(seq, wire))

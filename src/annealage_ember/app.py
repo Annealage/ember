@@ -756,6 +756,7 @@ def create_app(
     if durable_resident and inputs:
         last_input = max(inputs.values(), key=lambda entry: entry[0])
         bus.last_loom_model_policy = last_input[1].get("loom_model_policy")
+        bus.last_loom_principal_id = last_input[1].get("principal_id")
     if durable_resident:
         bus.durable_inbox = Inbox(
             event_log, sessions.state_dir(state_project_dir) / "pending", session_id

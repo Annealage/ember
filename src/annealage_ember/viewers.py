@@ -894,6 +894,7 @@ class ViewerBus:
         self.turn_automation_source: Optional[str] = None
         self.active_loom_model_policy: Optional[dict] = None
         self.last_loom_model_policy: Optional[dict] = None
+        self.last_loom_principal_id: Optional[str] = None
         self._notes: list = []
         self._unsubmitted_turn: Optional[tuple[int, Any, Optional[str], tuple]] = None
         self._turn_start_callbacks: list = []
