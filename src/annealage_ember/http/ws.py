@@ -810,48 +810,12 @@ async def _serve_connection(
         except asyncio.TimeoutError:
             await protocol.close_with_code(ws, HOSTED_AUTH_EXPIRED, "hosted delegation expired")
             return
-        bus = getattr(holder, "bus", None)
-        input_identity = None
-        if (
-            bus is not None
-            and getattr(bus, "durable_enabled", False)
-            and getattr(bus, "auth", None) == "hosted"
-            and getattr(bus, "runtime", None) == "resident"
-        ):
-            verifier = getattr(bus, "durable_verify_frame", None)
-            if callable(verifier):
-                try:
-                    raw, input_identity = await verifier(raw, human)
-                except Exception:
-                    await _refuse(ws, None, "Input verification failed.")
-                    continue
         frame = await _parse(ws, raw)
         if frame is None:
             continue
         if frame is _CLOSED:
             return
         kind = frame["type"]
-        if (
-            bus is not None
-            and getattr(bus, "durable_enabled", False)
-            and getattr(bus, "auth", None) == "hosted"
-            and getattr(bus, "runtime", None) == "resident"
-            and kind == "turn"
-        ):
-            if (
-                input_identity is None
-                or not isinstance(getattr(input_identity, "actor", None), str)
-                or not input_identity.actor
-                or getattr(input_identity, "actor", None) != getattr(human, "principal_id", None)
-                or getattr(input_identity, "client_id", None) != frame.get("client_id")
-                or not isinstance(getattr(input_identity, "grant_id", None), str)
-                or not input_identity.grant_id
-            ):
-                await _refuse(ws, frame.get("client_id"), "Input verification failed.")
-                continue
-        elif input_identity is not None:
-            await _refuse(ws, frame.get("client_id"), "Input verification failed.")
-            continue
         if (
             auth is not None
             and auth.auth == "hosted"
@@ -1228,13 +1192,6 @@ async def _dispatch(
                 )
                 return
             original, state = found
-            if (
-                kind == "resend"
-                and getattr(bus, "auth", None) == "hosted"
-                and getattr(bus, "runtime", None) == "resident"
-            ):
-                await _refuse(ws, frame["new_client_id"], "Send this message as a new input.")
-                return
             if kind == "withdraw":
                 if state != "pending":
                     await _refuse(ws, frame["client_id"], "only a pending input can be withdrawn")

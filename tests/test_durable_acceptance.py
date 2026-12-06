@@ -12,8 +12,8 @@ from annealage_ember.session.events import EventLog
 from annealage_ember.session.inbox import Inbox
 
 
-@pytest.mark.parametrize("mode", ["verified", "bare", "wrong_actor", "wrong_id"])
-def test_resident_input_requires_verified_frame_identity(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("allowed", [False, True])
+def test_resident_input_uses_connection_authority(tmp_path, monkeypatch, allowed):
     async def run():
         from annealage_ember import protocol
 
@@ -59,15 +59,6 @@ def test_resident_input_requires_verified_frame_identity(tmp_path, monkeypatch, 
             def leave_activity_frame(self):
                 pass
 
-        async def verify(raw, human):
-            if mode == "bare":
-                return raw, None
-            return raw, SimpleNamespace(
-                actor="usr_public" if mode != "wrong_actor" else "other",
-                grant_id="grant",
-                client_id="other" if mode == "wrong_id" else "input",
-            )
-
         async def no_interrupts(bus, *, session_lost):
             pass
 
@@ -80,7 +71,6 @@ def test_resident_input_requires_verified_frame_identity(tmp_path, monkeypatch, 
             durable_inbox=inbox,
             turn=0,
             turn_submission_lock=asyncio.Lock(),
-            durable_verify_frame=verify,
         )
         holder = Holder()
         holder.bus = bus
@@ -92,7 +82,7 @@ def test_resident_input_requires_verified_frame_identity(tmp_path, monkeypatch, 
             hosted_claims=SimpleNamespace(exp=9999999999, view="full"),
         )
         auth = SimpleNamespace(
-            auth="hosted", permits=lambda *args: True, expired=lambda *args: False
+            auth="hosted", permits=lambda *args: allowed, expired=lambda *args: False
         )
         conn = SimpleNamespace(human=human, tab_id="tab")
         with pytest.raises(EOFError):
@@ -100,8 +90,7 @@ def test_resident_input_requires_verified_frame_identity(tmp_path, monkeypatch, 
                 ws._serve_connection(Socket(), conn, Registry(), log, None, holder, auth, human), 2
             )
         found = await inbox.lookup("input")
-        if mode == "verified":
-            assert "grant_id" not in found[0]
+        if allowed:
             assert found[0]["principal_id"] == "usr_public"
             assert frames[-1]["state"] == "accepted"
         else:
