@@ -355,11 +355,6 @@ def register_ws(
             greeting["durable_inputs"] = bool(
                 bus is not None and getattr(bus, "durable_enabled", False)
             )
-            greeting["resend_as_new"] = (
-                bus is not None
-                and getattr(bus, "auth", None) == "hosted"
-                and getattr(bus, "runtime", None) == "resident"
-            )
             greeting["durable_principal"], greeting["durable_project"] = _durable_identity(
                 human, session_info["cwd"]
             )
@@ -935,7 +930,6 @@ async def _serve_connection(
             kind=kind,
             turn_is_current=turn_is_current,
             bus=bus,
-            input_identity=input_identity,
         ):
             durable = bus is not None and getattr(bus, "durable_enabled", False)
             if kind == "turn" and bus is not None and not durable:
@@ -972,7 +966,6 @@ async def _serve_connection(
                 records,
                 browser_runtime_controls,
                 history_session_id=history_session_id,
-                input_identity=input_identity,
                 turn_guard=turn_is_current if kind == "turn" else None,
             )
 
@@ -1053,7 +1046,6 @@ async def _dispatch(
     browser_runtime_controls=True,
     history_session_id=None,
     turn_guard=None,
-    input_identity=None,
 ):
     """Route one validated inbound frame."""
     kind = frame["type"]
@@ -1244,7 +1236,7 @@ async def _dispatch(
                 await _refuse(ws, frame["new_client_id"], "Send this message as a new input.")
                 return
             if kind == "withdraw":
-                if state not in ("pending", "parked"):
+                if state != "pending":
                     await _refuse(ws, frame["client_id"], "only a pending input can be withdrawn")
                     return
                 seq = await durable.outcome(frame["client_id"], "input_withdrawn")
@@ -1271,10 +1263,7 @@ async def _dispatch(
         frame = {"type": "turn", "blocks": original["blocks"], "client_id": frame["new_client_id"]}
         kind = "turn"
     if durable is not None and kind == "turn":
-        if input_identity is None:
-            await _accept_durable(ws, conn, registry, bus, frame)
-        else:
-            await _accept_durable(ws, conn, registry, bus, frame, input_identity=input_identity)
+        await _accept_durable(ws, conn, registry, bus, frame)
         return
     if kind in _AGENT_FRAMES:
         if session is None:
@@ -1603,7 +1592,7 @@ async def _reconcile_failed_accept(bus, registry):
             bus._uncertain_accepts.discard(client_id)
 
 
-async def _accept_durable(ws, conn, registry, bus, frame, *, input_identity=None):
+async def _accept_durable(ws, conn, registry, bus, frame):
     client_id = frame.get("client_id")
     if client_id is None:
         await _refuse(ws, None, "durable inputs require a client_id")
@@ -1618,9 +1607,6 @@ async def _accept_durable(ws, conn, registry, bus, frame, *, input_identity=None
         else:
             turn = bus.turn + 1
         who = attribution(conn.human)
-        if input_identity is not None and (who is None or who[0] != input_identity.actor):
-            await _refuse(ws, client_id, "Input verification failed.")
-            return
         event = UserTurn(
             turn=turn,
             blocks=frame["blocks"],
@@ -1628,7 +1614,6 @@ async def _accept_durable(ws, conn, registry, bus, frame, *, input_identity=None
             viewer=conn.tab_id,
             by=_login(conn),
             principal_id=who[0] if who else None,
-            grant_id=input_identity.grant_id if input_identity is not None else None,
             display=who[1] if who else None,
         )
         try:
@@ -1681,17 +1666,6 @@ class _InputWithdrawn(Exception):
     pass
 
 
-class _InputParked(Exception):
-    pass
-
-
-async def _park_durable(bus, registry, client_id, reason):
-    seq = await bus.durable_inbox.park(client_id, reason)
-    event = {"kind": "input_parked", "client_id": client_id, "reason": reason}
-    await registry.broadcast(protocol.build_event(seq, event))
-    await registry.broadcast(protocol.build_input_state(client_id, "parked", seq, reason))
-
-
 def _queue_durable(bus, registry, wire):
     client_id = wire["client_id"]
     inbox = turn_inbox.for_bus(bus)
@@ -1717,13 +1691,6 @@ def _queue_durable(bus, registry, wire):
                 protocol.build_input_state(client_id, found[1], seq, event.get("reason"))
             )
             return None
-        if (
-            getattr(bus, "auth", None) == "hosted"
-            and getattr(bus, "runtime", None) == "resident"
-            and not callable(getattr(bus, "durable_authorize", None))
-        ):
-            await _park_durable(bus, registry, client_id, "Input authorisation is unavailable.")
-            return None
         holder = bus.agent_holder
         await holder.ensure(retry=True)
         session = holder.session
@@ -1748,30 +1715,6 @@ def _queue_durable(bus, registry, wire):
                     settling = getattr(session, "_turn_settle_task", None)
                     if settling is not None:
                         await asyncio.shield(settling)
-                if (
-                    getattr(bus, "auth", None) == "hosted"
-                    and getattr(bus, "runtime", None) == "resident"
-                ):
-                    if not isinstance(wire.get("grant_id"), str) or not wire["grant_id"]:
-                        await _park_durable(bus, registry, client_id, "Input grant is unavailable.")
-                        raise _InputParked()
-                    authorize = getattr(bus, "durable_authorize", None)
-                    try:
-                        refusal = (
-                            await authorize(wire)
-                            if callable(authorize)
-                            else "Input authorisation is unavailable."
-                        )
-                    except Exception:
-                        refusal = "Input authorisation is unavailable."
-                    if refusal is not None:
-                        reason = (
-                            refusal
-                            if isinstance(refusal, str) and refusal
-                            else "Input authorisation is unavailable."
-                        )
-                        await _park_durable(bus, registry, client_id, reason)
-                        raise _InputParked()
                 async with bus.turn_submission_lock:
                     if getattr(holder, "_stopped", False) or getattr(
                         bus, "_durable_stopping", False
@@ -1838,8 +1781,6 @@ def _queue_durable(bus, registry, wire):
             if result is None:
                 return HOLD
             state, reason = result
-        except _InputParked:
-            return None
         except _InputHeld:
             return HOLD
         except _InputWithdrawn:
@@ -1892,12 +1833,6 @@ async def recover_durable(bus, registry):
             return
         wires = await bus.durable_inbox.recover()
         await _recover_interrupts(bus, session_lost=True)
-        if getattr(bus, "auth", None) == "hosted" and getattr(bus, "runtime", None) == "resident":
-            for wire in wires:
-                await _park_durable(
-                    bus, registry, wire["client_id"], "Input was not replayed after restart."
-                )
-            wires = []
         bus._durable_recovered = True
     for wire in wires:
         _queue_durable(bus, registry, wire)

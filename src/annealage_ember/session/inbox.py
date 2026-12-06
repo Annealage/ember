@@ -22,7 +22,6 @@ _OUTCOMES = {
     "input_delivery_uncertain",
     "input_withdrawn",
 }
-_REPLAY_SUPPRESSED = "input_replay_suppressed"
 
 _RECOVERY_INITIAL_DELAY = 0.25
 _RECOVERY_MAX_DELAY = 5.0
@@ -247,9 +246,7 @@ class Inbox:
         elif client_id in inputs and kind == "input_sent":
             inputs[client_id][2] = "sent"
             inputs[client_id][3:5] = [seq, event]
-        elif client_id in inputs and (
-            kind in _OUTCOMES or kind in (_REPLAY_SUPPRESSED, "input_parked")
-        ):
+        elif client_id in inputs and kind in _OUTCOMES:
             inputs[client_id][2] = kind.removeprefix("input_")
             inputs[client_id][3:5] = [seq, event]
 
@@ -302,25 +299,6 @@ class Inbox:
             seq = self.log.append(event, wire_override=wire, durable=True)
             await self._sync()
             return seq, True, True
-
-    async def park(self, client_id, reason):
-        """Durably stop a pending input from automatic recovery, retaining its marker."""
-        marker = self._marker(client_id)
-        async with self._lock:
-            entry = (await self._get_index()).get(client_id)
-            if entry and entry[2] == "parked":
-                if entry[4].get("reason") != reason:
-                    raise ValueError("input is parked for a different reason")
-                await self._sync()
-                return entry[3]
-            if not entry or entry[2] != "pending" or not marker.is_file():
-                raise ValueError("input is not pending")
-            seq = self.log.append(
-                _WireEvent({"kind": "input_parked", "client_id": client_id, "reason": reason}),
-                durable=True,
-            )
-            await self._sync()
-            return seq
 
     async def bind_turn(self, client_id, turn):
         """Durably associate a still-pending input with its actual run."""
@@ -385,59 +363,19 @@ class Inbox:
                 await self._sync()
                 await _worker(_marker_remove, self._marker(client_id))
                 return entry[3]
-            expected = {"pending", "parked"} if kind == "input_withdrawn" else {"sent"}
+            expected = {"pending"} if kind == "input_withdrawn" else {"sent"}
             if kind == "input_failed":
                 expected.add("pending")
             if not entry or entry[2] not in expected:
                 raise ValueError("invalid input state for outcome")
             return await self._outcome_locked(client_id, kind, reason)
 
-    async def suppress_replay(self, client_id, decision_ref):
-        """Suppress replay after the caller has fenced the previous runtime."""
-        marker = self._marker(client_id)
-        _validate_id(decision_ref)
-        async with self._lock:
-            await self._sync()
-            records = await self._records()
-            if (
-                sum(
-                    record["event"].get("kind") == "user_turn"
-                    and record["event"].get("client_id") == client_id
-                    for record in records
-                )
-                != 1
-            ):
-                raise ValueError("input does not have exactly one user turn")
-            entry = self._index(records).get(client_id)
-            if not entry:
-                raise ValueError("input not found")
-            if entry[2] == "replay_suppressed":
-                if entry[4].get("decision_ref") != decision_ref:
-                    raise ValueError("input has a different resolution")
-                await self._sync()
-                await _worker(_marker_remove, marker)
-                return entry[3]
-            if entry[2] not in ("pending", "sent", "delivery_uncertain", "submitted"):
-                raise ValueError("input cannot be resolved as uncertain")
-            event = {
-                "kind": _REPLAY_SUPPRESSED,
-                "client_id": client_id,
-                "decision_ref": decision_ref,
-                "prior_state": entry[2],
-            }
-            seq = self.log.append(_WireEvent(event), durable=True)
-            await self._sync()
-            await _worker(_marker_remove, marker)
-            return seq
-
     async def settle(self, client_id):
         """Retry the durability barrier and marker removal for a terminal input."""
         marker = self._marker(client_id)
         async with self._lock:
             entry = (await self._get_index()).get(client_id)
-            if not entry or (
-                "input_" + entry[2] not in _OUTCOMES and "input_" + entry[2] != _REPLAY_SUPPRESSED
-            ):
+            if not entry or "input_" + entry[2] not in _OUTCOMES:
                 raise ValueError("input has no terminal outcome")
             await self._sync()
             await _worker(_marker_remove, marker)
@@ -457,51 +395,6 @@ class Inbox:
         async with self._lock:
             entry = (await self._get_index()).get(client_id)
             return (entry[1], entry[2]) if entry else None
-
-    async def receipt(self, client_id, *, terminal_seq=None):
-        """Return synced journal records for one input and optional turn end."""
-        self._marker(client_id)
-        if terminal_seq is not None and (type(terminal_seq) is not int or terminal_seq < 1):
-            raise ValueError("invalid terminal sequence")
-        async with self._lock:
-            through = self.log._seq
-            await self._sync()
-            records = [record for record in await self._records() if record["seq"] <= through]
-            previous = 0
-            selected = []
-            terminal = None
-            for record in records:
-                seq = record["seq"]
-                if seq <= previous:
-                    raise ValueError("event log sequence is not strictly increasing")
-                previous = seq
-                event = record["event"]
-                if event.get("client_id") == client_id and (
-                    event.get("kind") == "user_turn"
-                    or str(event.get("kind", "")).startswith("input_")
-                ):
-                    selected.append(record)
-                if seq == terminal_seq:
-                    terminal = record
-            roots = [record for record in selected if record["event"].get("kind") == "user_turn"]
-            if len(roots) != 1 or selected[0] is not roots[0]:
-                raise ValueError("input does not have exactly one user turn")
-            if terminal_seq is not None:
-                bindings = [
-                    record for record in selected if record["event"].get("kind") == "input_turn"
-                ]
-                if (
-                    not bindings
-                    or terminal is None
-                    or terminal["event"].get("kind") != "turn_end"
-                    or type(bindings[-1]["event"].get("turn")) is not int
-                    or terminal["event"].get("turn") != bindings[-1]["event"]["turn"]
-                    or terminal_seq <= bindings[-1]["seq"]
-                ):
-                    raise ValueError("terminal event does not match the input turn")
-                selected.append(terminal)
-                selected.sort(key=lambda record: record["seq"])
-            return {"session_id": self.session_id, "records": selected}
 
     async def status(self, client_id):
         """Return durable input, state, turn binding, reason and state seq."""
@@ -561,9 +454,6 @@ class Inbox:
                 entry = inputs.get(client_id)
                 if not entry:
                     await _worker(_marker_remove, marker)
-                elif entry[2] == "parked":
-                    await self._sync()
-                    continue
                 elif entry[2] not in ("pending", "sent"):
                     # A previous outcome's fsync may have failed in this
                     # process. Re-establish the barrier before unlinking.

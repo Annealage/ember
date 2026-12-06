@@ -747,9 +747,6 @@ class UserTurn(AgentEvent):
     existed has a login or nothing, which is legacy attribution and never
     authorisation.
 
-    ``grant_id`` is the non-secret grant reference verified for a hosted
-    resident input. It is retained for the host's pre-send authority check.
-
     ``automation_source`` is the explicit, product-originated source for
     automatic turns (one of ``AUTOMATION_SOURCES``); it is absent on human
     turns and is never inferred from ``by=None``. An automatic turn has no
@@ -769,7 +766,6 @@ class UserTurn(AgentEvent):
     by: Optional[str] = None
     principal_id: Optional[str] = None
     display: Optional[str] = None
-    grant_id: Optional[str] = None
     automation_source: Optional[str] = None
     review_notification_ids: Optional[list[str]] = None
     #: Set on a turn re-sent after a restart: the number of the original turn,
