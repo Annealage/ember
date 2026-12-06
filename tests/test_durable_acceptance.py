@@ -232,12 +232,18 @@ def test_verified_input_grant_is_recorded_in_journal(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_hosted_recovery_without_authorizer_parks_without_queueing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("has_authorizer", [False, True])
+def test_hosted_recovery_never_replays_pending(tmp_path, monkeypatch, has_authorizer):
     async def run():
         log = EventLog(str(tmp_path / "events.jsonl"))
         store = Inbox(log, tmp_path / "pending", "session")
         await store.accept(
-            UserTurn(turn=1, client_id="input", blocks=[{"type": "text", "text": "hello"}])
+            UserTurn(
+                turn=1,
+                client_id="input",
+                grant_id="valid",
+                blocks=[{"type": "text", "text": "hello"}],
+            )
         )
         frames = []
 
@@ -248,6 +254,9 @@ def test_hosted_recovery_without_authorizer_parks_without_queueing(tmp_path, mon
         async def no_interrupts(bus, *, session_lost):
             pass
 
+        async def authorize(wire):
+            raise AssertionError("recovery must not authorise or resend a pending input")
+
         monkeypatch.setattr(ws, "_recover_interrupts", no_interrupts)
         bus = SimpleNamespace(
             auth="hosted",
@@ -255,6 +264,8 @@ def test_hosted_recovery_without_authorizer_parks_without_queueing(tmp_path, mon
             turn_submission_lock=asyncio.Lock(),
             durable_inbox=store,
         )
+        if has_authorizer:
+            bus.durable_authorize = authorize
         await ws.recover_durable(bus, Registry())
         assert (await store.lookup("input"))[1] == "parked"
         assert not hasattr(bus, "turn_inbox")

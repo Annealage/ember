@@ -1892,18 +1892,15 @@ async def recover_durable(bus, registry):
             return
         wires = await bus.durable_inbox.recover()
         await _recover_interrupts(bus, session_lost=True)
+        if getattr(bus, "auth", None) == "hosted" and getattr(bus, "runtime", None) == "resident":
+            for wire in wires:
+                await _park_durable(
+                    bus, registry, wire["client_id"], "Input was not replayed after restart."
+                )
+            wires = []
         bus._durable_recovered = True
     for wire in wires:
-        if (
-            getattr(bus, "auth", None) == "hosted"
-            and getattr(bus, "runtime", None) == "resident"
-            and not callable(getattr(bus, "durable_authorize", None))
-        ):
-            await _park_durable(
-                bus, registry, wire["client_id"], "Input authorisation is unavailable."
-            )
-        else:
-            _queue_durable(bus, registry, wire)
+        _queue_durable(bus, registry, wire)
 
 
 async def _submit_turn(
