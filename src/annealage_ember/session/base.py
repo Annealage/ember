@@ -766,6 +766,9 @@ class UserTurn(AgentEvent):
     by: Optional[str] = None
     principal_id: Optional[str] = None
     display: Optional[str] = None
+    model: Optional[str] = None
+    effort: Optional[str] = None
+    loom_model_policy: Optional[dict] = None
     automation_source: Optional[str] = None
     review_notification_ids: Optional[list[str]] = None
     #: Set on a turn re-sent after a restart: the number of the original turn,

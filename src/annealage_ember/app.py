@@ -753,6 +753,9 @@ def create_app(
         turn=event_log.last_turn,
     )
     bus.durable_enabled = durable_resident
+    if durable_resident and inputs:
+        last_input = max(inputs.values(), key=lambda entry: entry[0])
+        bus.last_loom_model_policy = last_input[1].get("loom_model_policy")
     if durable_resident:
         bus.durable_inbox = Inbox(
             event_log, sessions.state_dir(state_project_dir) / "pending", session_id
@@ -1354,6 +1357,13 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
     journaled = [None]
 
     def publish(event):
+        if bus is not None and (
+            isinstance(event, SessionReset)
+            or isinstance(event, TurnEnd)
+            and event.stop_reason != "steered"
+            and event.turn == bus.turn
+        ):
+            bus.active_loom_model_policy = None
         if bus is not None and getattr(bus, "runtime", "resident") == "job":
             # A turn ends without revoking the job's launch authority.
             ended = isinstance(event, SessionReset) or (

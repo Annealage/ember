@@ -30,6 +30,9 @@ fallback this module has to also speak by hand.
 The host may attach a send check to a resident input. The check travels with
 the input through the queue and runs after prompt preparation and at the RPC
 write gate. A refusal ends the input and notifies its originating caller.
+Hosted resident inputs carry the model and effort from their verified connection.
+The durable send path applies and confirms that profile before a new turn.
+Steers use the active turn's profile.
 
 
 **Concurrency model -- resolved by reading `omp_rpc/client.py` directly, not
@@ -834,12 +837,16 @@ class OmpSession:
         on_admitted,
         viewer=None,
         dispatch_context_factory=None,
+        model=None,
+        effort=None,
     ) -> dict:
         """Submit one scope-bound turn and await its real terminal boundary."""
         if not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError("attempt_id must be a non-empty string")
         if not callable(on_admitted):
             raise ValueError("on_admitted must be callable")
+        if (model is None) != (effort is None):
+            raise ValueError("model and effort must be supplied together")
         if self._compact_task is not None:
             self._automation_waiters += 1
             try:
@@ -866,26 +873,33 @@ class OmpSession:
         self._automation_attempt_id = attempt_id
         self._automation_completion = completion
         self._automation_interrupted = False
+        admitted = False
         context = dispatch_context_factory() if dispatch_context_factory else nullcontext()
         try:
             with context:
+                if model is not None:
+                    await self.set_input_model(model, effort)
                 self._automation_context = copy_context()
                 on_admitted()
+                admitted = True
                 await self.submit_turn(blocks, viewer=viewer)
                 terminal = await asyncio.shield(completion)
                 return {"attempt_id": attempt_id, "actual_cost_usd": terminal.cost_usd}
         except BaseException:
-            try:
-                await asyncio.wait_for(self.interrupt(), timeout=5)
-                await asyncio.wait_for(asyncio.shield(completion), timeout=5)
-            except BaseException:
-                self._set_status(AGENT_UNAVAILABLE)
+            if admitted:
+                try:
+                    await asyncio.wait_for(self.interrupt(), timeout=5)
+                    await asyncio.wait_for(asyncio.shield(completion), timeout=5)
+                except BaseException:
+                    self._set_status(AGENT_UNAVAILABLE)
             raise
         finally:
             # An unavailable session can still receive callbacks from a live
             # native process. Keep their expired generation attached so host
             # mutation guards reject them instead of treating them as manual.
-            if completion.done() and not completion.cancelled() and completion.exception() is None:
+            if not admitted or (
+                completion.done() and not completion.cancelled() and completion.exception() is None
+            ):
                 self._automation_context = None
                 self._automation_completion = None
                 self._automation_attempt_id = None
@@ -1416,6 +1430,41 @@ class OmpSession:
                 }
             if not self._closing:
                 await self._send_next_queued()
+
+    async def set_input_model(self, model: str, effort: str) -> None:
+        """Apply the profile recorded with an input before its prompt is sent."""
+        try:
+            provider, model_id = (_provider_id(), model) if self._base_url else model.split("/", 1)
+            await self._run_blocking(self._client.set_model, provider, model_id)
+            await self._run_blocking(self._client.set_thinking_level, effort)
+            state = await self._run_blocking(self._client.get_state)
+            actual = getattr(state, "model", None)
+            if (
+                getattr(actual, "provider", None),
+                getattr(actual, "id", None),
+                getattr(state, "thinking_level", None),
+            ) != (provider, model_id, effort):
+                raise RuntimeError("OMP did not confirm the requested model and effort")
+        except Exception as exc:
+            self._fail(exc)
+            raise
+        self._model, self._model_role, self._thinking = model, None, effort
+        if self.resolved_runtime:
+            self.resolved_runtime = {
+                key: value
+                for key, value in self.resolved_runtime.items()
+                if key not in ("requested_role", "resolved_role", "role_provenance")
+            }
+        self._record_resolved_runtime(
+            AgentRuntimeResolved(
+                backend="omp",
+                provider=provider,
+                model=model_id,
+                effort=effort,
+                provenance="get_state",
+            )
+        )
+        self._emit(AgentModelChanged(model=model))
 
     async def set_model(self, model: str) -> None:
         """Switch `omp`'s live session model via the RPC `set_model` command.

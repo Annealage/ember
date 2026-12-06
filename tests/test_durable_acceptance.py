@@ -79,7 +79,9 @@ def test_resident_input_uses_connection_authority(tmp_path, monkeypatch, allowed
             principal_id="usr_public",
             name="Actor",
             login=None,
-            hosted_claims=SimpleNamespace(exp=9999999999, view="full"),
+            hosted_claims=SimpleNamespace(
+                exp=9999999999, view="full", model="openai-codex/gpt-6.1", effort="high"
+            ),
         )
         auth = SimpleNamespace(
             auth="hosted", permits=lambda *args: allowed, expired=lambda *args: False
@@ -92,6 +94,7 @@ def test_resident_input_uses_connection_authority(tmp_path, monkeypatch, allowed
         found = await inbox.lookup("input")
         if allowed:
             assert found[0]["principal_id"] == "usr_public"
+            assert (found[0]["model"], found[0]["effort"]) == ("openai-codex/gpt-6.1", "high")
             assert frames[-1]["state"] == "accepted"
         else:
             assert found is None
@@ -109,6 +112,9 @@ def test_hosted_durable_input_dispatches_without_lease(tmp_path):
             turn=1,
             client_id="input",
             principal_id="actor",
+            model="openai-codex/gpt-6.1",
+            effort="high",
+            loom_model_policy={"roles": {"coordinator": "openai-codex/gpt-6.1"}},
             blocks=[{"type": "text", "text": "hello"}],
         )
         await store.accept(original)
@@ -123,8 +129,12 @@ def test_hosted_durable_input_dispatches_without_lease(tmp_path):
             def durable_input_ready(self):
                 return True
 
+            async def set_input_model(self, model, effort):
+                assert (model, effort) == ("openai-codex/gpt-6.1", "high")
+
             async def submit_durable_input(self, blocks, turn, before_send, *, on_written):
                 await before_send()
+                assert bus.active_loom_model_policy == original.loom_model_policy
                 sent.append(blocks)
                 on_written()
                 return "submitted", None

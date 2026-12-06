@@ -1547,6 +1547,12 @@ async def _reconcile_failed_accept(bus, registry):
                     )
                 )
             bus._uncertain_accepts.discard(client_id)
+        if hasattr(bus, "last_loom_model_policy"):
+            async with bus.durable_inbox._lock:
+                inputs = await bus.durable_inbox._get_index()
+                if inputs:
+                    last = max(inputs.values(), key=lambda entry: entry[0])
+                    bus.last_loom_model_policy = last[1].get("loom_model_policy")
 
 
 async def _accept_durable(ws, conn, registry, bus, frame):
@@ -1564,6 +1570,15 @@ async def _accept_durable(ws, conn, registry, bus, frame):
         else:
             turn = bus.turn + 1
         who = attribution(conn.human)
+        claims = getattr(conn.human, "hosted_claims", None)
+        if claims is not None and (
+            not isinstance(getattr(claims, "model", None), str)
+            or not claims.model.strip()
+            or not isinstance(getattr(claims, "effort", None), str)
+            or not claims.effort.strip()
+        ):
+            await _refuse(ws, client_id, "the hosted model and effort are unavailable")
+            return
         event = UserTurn(
             turn=turn,
             blocks=frame["blocks"],
@@ -1572,6 +1587,9 @@ async def _accept_durable(ws, conn, registry, bus, frame):
             by=_login(conn),
             principal_id=who[0] if who else None,
             display=who[1] if who else None,
+            model=getattr(claims, "model", None),
+            effort=getattr(claims, "effort", None),
+            loom_model_policy=getattr(claims, "loom_model_policy", None),
         )
         try:
             seq, created, should_queue = await bus.durable_inbox.accept(event)
@@ -1598,6 +1616,7 @@ async def _accept_durable(ws, conn, registry, bus, frame):
         if should_queue:
             _queue_durable(bus, registry, original)
         if created:
+            bus.last_loom_model_policy = event.loom_model_policy
             wire = event.to_wire()
             wire["delivery"] = "pending"
             await registry.broadcast(protocol.build_event(seq, wire))
@@ -1648,6 +1667,18 @@ def _queue_durable(bus, registry, wire):
                 protocol.build_input_state(client_id, found[1], seq, event.get("reason"))
             )
             return None
+        if getattr(bus, "auth", "local") == "hosted" and not all(
+            isinstance(wire.get(key), str) and wire[key].strip() for key in ("model", "effort")
+        ):
+            reason = "the hosted model and effort are unavailable"
+            seq = await bus.durable_inbox.outcome(client_id, "input_failed", reason)
+            await registry.broadcast(
+                protocol.build_event(
+                    seq, {"kind": "input_failed", "client_id": client_id, "reason": reason}
+                )
+            )
+            await registry.broadcast(protocol.build_input_state(client_id, "failed", seq, reason))
+            return None
         holder = bus.agent_holder
         await holder.ensure(retry=True)
         session = holder.session
@@ -1682,10 +1713,13 @@ def _queue_durable(bus, registry, wire):
                         raise _InputWithdrawn()
                     if turn_refusal(session, bus) is not None:
                         raise _InputHeld()
-                    prefix = []
                     started = not getattr(session, "_running", False)
+                    if started and wire.get("model") is not None:
+                        await session.set_input_model(wire["model"], wire.get("effort"))
+                    prefix = []
                     if started:
                         prefix = bus.begin_turn([])
+                        bus.active_loom_model_policy = wire.get("loom_model_policy")
                     actual_turn = bus.turn
                     try:
                         if started:
@@ -1702,10 +1736,14 @@ def _queue_durable(bus, registry, wire):
                         await bus.durable_inbox.sent(client_id)
                     except BaseException:
                         if started:
+                            bus.active_loom_model_policy = None
                             bus.abort_unsubmitted_turn(actual_turn)
                         raise
                     if not started and not getattr(session, "_running", False):
+                        if wire.get("model") is not None:
+                            await session.set_input_model(wire["model"], wire.get("effort"))
                         prefix = bus.begin_turn([])
+                        bus.active_loom_model_policy = wire.get("loom_model_policy")
                         actual_turn = bus.turn
                         started = True
                     if started:
