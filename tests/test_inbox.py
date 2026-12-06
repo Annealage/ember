@@ -681,3 +681,68 @@ async def test_input_status_reports_durable_state_binding_and_reason(tmp_path):
     assert (await inbox.status("x"))[1:] == ("failed", None, True, "refused", 4)
     await inbox.close()
     log.close()
+
+
+@pytest.mark.asyncio
+async def test_park_retains_marker_and_state_without_recovery_replay(tmp_path):
+    log, inbox = setup_store(tmp_path)
+    await inbox.accept(turn("parked"))
+    await inbox.accept(turn("pending"))
+    seq = await inbox.park("parked", "authorization unavailable")
+    assert await inbox.park("parked", "authorization unavailable") == seq
+    assert (await inbox.status("parked"))[1:] == (
+        "parked",
+        1,
+        False,
+        "authorization unavailable",
+        seq,
+    )
+    with pytest.raises(ValueError, match="different reason"):
+        await inbox.park("parked", "different")
+    with pytest.raises(ValueError, match="not pending"):
+        await inbox.sent("parked")
+    assert [item["client_id"] for item in await inbox.recover()] == ["pending"]
+    assert inbox._marker("parked").exists()
+    await inbox.close()
+    log.close()
+
+    log, inbox = setup_store(tmp_path)
+    assert [item["client_id"] for item in await inbox.recover()] == ["pending"]
+    assert inbox._marker("parked").exists()
+    assert (await inbox.status("parked"))[1:] == (
+        "parked",
+        1,
+        False,
+        "authorization unavailable",
+        seq,
+    )
+    await inbox.close()
+    log.close()
+
+
+@pytest.mark.asyncio
+async def test_park_retries_failed_durability_barrier(tmp_path, monkeypatch):
+    log, inbox = setup_store(tmp_path)
+    await inbox.accept(turn("pending"))
+    sync = storage._sync_log
+
+    def fail(*args):
+        raise OSError("disk failure")
+
+    monkeypatch.setattr(storage, "_sync_log", fail)
+    with pytest.raises(OSError, match="disk failure"):
+        await inbox.park("pending", "authorization unavailable")
+    assert inbox._marker("pending").exists()
+    with pytest.raises(OSError, match="disk failure"):
+        await inbox.recover()
+    monkeypatch.setattr(storage, "_sync_log", sync)
+    seq = await inbox.park("pending", "authorization unavailable")
+    assert (await inbox.status("pending"))[1:] == (
+        "parked",
+        1,
+        False,
+        "authorization unavailable",
+        seq,
+    )
+    await inbox.close()
+    log.close()

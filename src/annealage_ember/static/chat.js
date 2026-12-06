@@ -769,6 +769,7 @@ export function initChat({
   // `steers`, the omp backend), which is what the Send button then says.
   let steers = false;
   let durableInputs = false;
+  let resendAsNew = false;
   let deferredSend = null;
   const cancelDeferredBtn = document.createElement("button");
   cancelDeferredBtn.type = "button";
@@ -1455,10 +1456,11 @@ export function initChat({
       accepted: "Accepted", submitted: "Submitted", local: "Handled locally",
       failed: "Failed", delivery_uncertain: "Delivery uncertain", withdrawn: "Withdrawn",
       resend_available: "Submitted; session lost", interrupt_uncertain: "Submitted; interruption uncertain",
+      parked: "Waiting for authorisation",
     };
     el.textContent = labels[delivery.state] || delivery.state;
     if (delivery.detail) el.textContent += ": " + delivery.detail;
-    const withdrawing = delivery.state === "accepted";
+    const withdrawing = ["accepted", "parked"].includes(delivery.state);
     const interrupted = delivery.state === "submitted" && ["interrupted", "aborted"].includes(stopReason);
     if (!withdrawing && !["delivery_uncertain", "interrupt_uncertain", "resend_available"].includes(delivery.state) && !interrupted) return;
     const button = document.createElement("button");
@@ -1477,7 +1479,9 @@ export function initChat({
       if (!window.confirm("The original message may already have run. Resending may run it again. Resend?")) return;
       const nextId = makeClientId();
       if (!saveInputDraft(nextId, blocks)) return;
-      if (!send({ type: "resend", client_id: clientId, new_client_id: nextId })) {
+      if (!send(resendAsNew
+        ? { type: "turn", client_id: nextId, blocks }
+        : { type: "resend", client_id: clientId, new_client_id: nextId })) {
         clearInputDraft(nextId);
         toast("Not connected, so the message was not sent", false);
         return;
@@ -2669,6 +2673,7 @@ export function initChat({
     sessionId = nextSessionId;
     viewerOnly = sessionId === "viewer-only";
     durableInputs = snapshot.durableInputs === true;
+    resendAsNew = snapshot.resendAsNew === true;
     if (draftPrincipal && draftProject) loadInputDrafts();
     drawnPending = null;
     scheduleTurns(store.getState().chat);
@@ -2892,6 +2897,7 @@ export function initChat({
       case "input_local":
       case "input_failed":
       case "input_delivery_uncertain":
+      case "input_parked":
       case "input_withdrawn":
         store.setChatDelivery(event.client_id, event.kind.slice(6), event.reason || null, meta.seq ?? null);
         break;

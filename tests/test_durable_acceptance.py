@@ -4,7 +4,264 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from annealage_ember.http import ws
+from annealage_ember.session.base import UserTurn
+from annealage_ember.session.events import EventLog
+from annealage_ember.session.inbox import Inbox
+
+
+@pytest.mark.parametrize("mode", ["verified", "bare", "wrong_actor", "wrong_id"])
+def test_resident_input_requires_verified_frame_identity(tmp_path, monkeypatch, mode):
+    async def run():
+        from annealage_ember import protocol
+
+        log = EventLog(str(tmp_path / "events.jsonl"))
+        inbox = Inbox(log, tmp_path / "pending", "session")
+        body = json.dumps(
+            {
+                "v": protocol.PROTOCOL_VERSION,
+                "type": "turn",
+                "client_id": "input",
+                "blocks": [{"type": "text", "text": "hello"}],
+            }
+        )
+        done = asyncio.Event()
+        frames = []
+
+        class Socket:
+            first = True
+
+            async def receive(self):
+                if self.first:
+                    self.first = False
+                    return body
+                await done.wait()
+                raise EOFError
+
+            async def send(self, data):
+                frames.append(json.loads(data))
+                done.set()
+
+        class Registry:
+            async def broadcast(self, frame):
+                pass
+
+        class Holder:
+            session = None
+            closed = False
+            _cancelled = False
+
+            def enter_activity_frame(self):
+                pass
+
+            def leave_activity_frame(self):
+                pass
+
+        async def verify(raw, human):
+            if mode == "bare":
+                return raw, None
+            return raw, SimpleNamespace(
+                actor="usr_public" if mode != "wrong_actor" else "other",
+                grant_id="grant",
+                client_id="other" if mode == "wrong_id" else "input",
+            )
+
+        async def no_interrupts(bus, *, session_lost):
+            pass
+
+        monkeypatch.setattr(ws, "_recover_interrupts", no_interrupts)
+        monkeypatch.setattr(ws, "_queue_durable", lambda *args: None)
+        bus = SimpleNamespace(
+            auth="hosted",
+            runtime="resident",
+            durable_enabled=True,
+            durable_inbox=inbox,
+            turn=0,
+            turn_submission_lock=asyncio.Lock(),
+            durable_verify_frame=verify,
+        )
+        holder = Holder()
+        holder.bus = bus
+        bus.agent_holder = holder
+        human = SimpleNamespace(
+            principal_id="usr_public",
+            name="Actor",
+            login=None,
+            hosted_claims=SimpleNamespace(exp=9999999999, view="full"),
+        )
+        auth = SimpleNamespace(
+            auth="hosted", permits=lambda *args: True, expired=lambda *args: False
+        )
+        conn = SimpleNamespace(human=human, tab_id="tab")
+        with pytest.raises(EOFError):
+            await asyncio.wait_for(
+                ws._serve_connection(Socket(), conn, Registry(), log, None, holder, auth, human), 2
+            )
+        found = await inbox.lookup("input")
+        if mode == "verified":
+            assert found[0]["grant_id"] == "grant"
+            assert found[0]["principal_id"] == "usr_public"
+            assert frames[-1]["state"] == "accepted"
+        else:
+            assert found is None
+            assert frames[-1]["type"] == "refused"
+        log.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["missing", "missing_grant", "denied", "unavailable", "allowed"])
+def test_hosted_durable_authorisation_gates_send(tmp_path, mode):
+    async def run():
+        log = EventLog(str(tmp_path / "events.jsonl"))
+        store = Inbox(log, tmp_path / "pending", "session")
+        original = UserTurn(
+            turn=1,
+            client_id="input",
+            principal_id="actor",
+            grant_id=None if mode == "missing_grant" else "grant",
+            blocks=[{"type": "text", "text": "hello"}],
+        )
+        await store.accept(original)
+        sent, checks, frames = [], [], []
+
+        class Session:
+            _running = False
+
+            def agent_status(self):
+                return ws.AGENT_READY
+
+            def durable_input_ready(self):
+                return True
+
+            async def submit_durable_input(self, blocks, turn, before_send, *, on_written):
+                await before_send()
+                sent.append(blocks)
+                on_written()
+                return "submitted", None
+
+        class Holder:
+            session = Session()
+
+            async def ensure(self, retry=False):
+                return self.session
+
+        class Registry:
+            async def broadcast(self, frame):
+                frames.append(frame)
+
+        async def authorize(wire):
+            checks.append(wire["principal_id"])
+            if mode == "unavailable":
+                raise OSError("offline")
+            return "Access revoked" if mode == "denied" else None
+
+        bus = SimpleNamespace(
+            auth="hosted",
+            runtime="resident",
+            turn=0,
+            turn_submission_lock=asyncio.Lock(),
+            durable_inbox=store,
+            agent_holder=Holder(),
+        )
+        if mode != "missing":
+            bus.durable_authorize = authorize
+
+        def begin(blocks):
+            bus.turn += 1
+            return blocks
+
+        bus.begin_turn = begin
+        bus.mark_turn_submitted = lambda turn: None
+        bus.abort_unsubmitted_turn = lambda turn: None
+        ws._queue_durable(bus, Registry(), original.to_wire())
+        await asyncio.wait_for(bus.turn_inbox._task, 2)
+        state = (await store.lookup("input"))[1]
+        assert state == ("submitted" if mode == "allowed" else "parked")
+        assert bool(sent) == (mode == "allowed")
+        assert checks == ([] if mode in ("missing", "missing_grant") else ["actor"])
+        if mode != "allowed":
+            assert any(frame.get("state") == "parked" for frame in frames)
+            assert await store.recover() == []
+        log.close()
+
+    asyncio.run(run())
+
+
+def test_verified_input_grant_is_recorded_in_journal(tmp_path, monkeypatch):
+    async def run():
+        log = EventLog(str(tmp_path / "events.jsonl"))
+        store = Inbox(log, tmp_path / "pending", "session")
+        frames = []
+
+        class Registry:
+            async def broadcast(self, frame):
+                frames.append(frame)
+
+        class Socket:
+            async def send(self, data):
+                frames.append(json.loads(data))
+
+        human = SimpleNamespace(principal_id="usr_public", name="Actor", login=None)
+        conn = SimpleNamespace(human=human, tab_id="tab")
+        bus = SimpleNamespace(
+            turn=0,
+            turn_submission_lock=asyncio.Lock(),
+            durable_inbox=store,
+            agent_holder=SimpleNamespace(session=None, _cancelled=False),
+        )
+        monkeypatch.setattr(ws, "_queue_durable", lambda *args: None)
+        frame = {"type": "turn", "client_id": "new", "blocks": [{"type": "text", "text": "hello"}]}
+        await ws._accept_durable(
+            Socket(),
+            conn,
+            Registry(),
+            bus,
+            frame,
+            input_identity=SimpleNamespace(actor="usr_public", grant_id="grant_1", client_id="new"),
+        )
+        event, state = await store.lookup("new")
+        assert state == "pending"
+        assert event["principal_id"] == "usr_public"
+        assert event["grant_id"] == "grant_1"
+        assert "token" not in event
+        log.close()
+
+    asyncio.run(run())
+
+
+def test_hosted_recovery_without_authorizer_parks_without_queueing(tmp_path, monkeypatch):
+    async def run():
+        log = EventLog(str(tmp_path / "events.jsonl"))
+        store = Inbox(log, tmp_path / "pending", "session")
+        await store.accept(
+            UserTurn(turn=1, client_id="input", blocks=[{"type": "text", "text": "hello"}])
+        )
+        frames = []
+
+        class Registry:
+            async def broadcast(self, frame):
+                frames.append(frame)
+
+        async def no_interrupts(bus, *, session_lost):
+            pass
+
+        monkeypatch.setattr(ws, "_recover_interrupts", no_interrupts)
+        bus = SimpleNamespace(
+            auth="hosted",
+            runtime="resident",
+            turn_submission_lock=asyncio.Lock(),
+            durable_inbox=store,
+        )
+        await ws.recover_durable(bus, Registry())
+        assert (await store.lookup("input"))[1] == "parked"
+        assert not hasattr(bus, "turn_inbox")
+        assert any(frame.get("state") == "parked" for frame in frames)
+        log.close()
+
+    asyncio.run(run())
 
 
 def test_retry_queues_original_after_acceptance_barrier(monkeypatch):

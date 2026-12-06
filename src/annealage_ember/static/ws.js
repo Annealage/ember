@@ -828,7 +828,7 @@ export function initWs({
     // capability before any user frame can leave this socket.
     onHello(frame.session, { compaction: frame.compaction, seq: frame.seq, hostedFeed,
       durableInputs: frame.durable_inputs === true, durablePrincipal: frame.durable_principal,
-      durableProject: frame.durable_project });
+      durableProject: frame.durable_project, resendAsNew: frame.resend_as_new === true });
     helloReady = true;
     store.setConnection("live");
     if (recovered) diag("live", { recovered: true });

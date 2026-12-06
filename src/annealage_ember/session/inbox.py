@@ -247,7 +247,9 @@ class Inbox:
         elif client_id in inputs and kind == "input_sent":
             inputs[client_id][2] = "sent"
             inputs[client_id][3:5] = [seq, event]
-        elif client_id in inputs and (kind in _OUTCOMES or kind == _REPLAY_SUPPRESSED):
+        elif client_id in inputs and (
+            kind in _OUTCOMES or kind in (_REPLAY_SUPPRESSED, "input_parked")
+        ):
             inputs[client_id][2] = kind.removeprefix("input_")
             inputs[client_id][3:5] = [seq, event]
 
@@ -300,6 +302,25 @@ class Inbox:
             seq = self.log.append(event, wire_override=wire, durable=True)
             await self._sync()
             return seq, True, True
+
+    async def park(self, client_id, reason):
+        """Durably stop a pending input from automatic recovery, retaining its marker."""
+        marker = self._marker(client_id)
+        async with self._lock:
+            entry = (await self._get_index()).get(client_id)
+            if entry and entry[2] == "parked":
+                if entry[4].get("reason") != reason:
+                    raise ValueError("input is parked for a different reason")
+                await self._sync()
+                return entry[3]
+            if not entry or entry[2] != "pending" or not marker.is_file():
+                raise ValueError("input is not pending")
+            seq = self.log.append(
+                _WireEvent({"kind": "input_parked", "client_id": client_id, "reason": reason}),
+                durable=True,
+            )
+            await self._sync()
+            return seq
 
     async def bind_turn(self, client_id, turn):
         """Durably associate a still-pending input with its actual run."""
@@ -364,7 +385,7 @@ class Inbox:
                 await self._sync()
                 await _worker(_marker_remove, self._marker(client_id))
                 return entry[3]
-            expected = {"pending"} if kind == "input_withdrawn" else {"sent"}
+            expected = {"pending", "parked"} if kind == "input_withdrawn" else {"sent"}
             if kind == "input_failed":
                 expected.add("pending")
             if not entry or entry[2] not in expected:
@@ -540,6 +561,9 @@ class Inbox:
                 entry = inputs.get(client_id)
                 if not entry:
                     await _worker(_marker_remove, marker)
+                elif entry[2] == "parked":
+                    await self._sync()
+                    continue
                 elif entry[2] not in ("pending", "sent"):
                     # A previous outcome's fsync may have failed in this
                     # process. Re-establish the barrier before unlinking.
