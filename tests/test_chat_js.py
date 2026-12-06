@@ -125,7 +125,9 @@ const { store } = await import(pathToFileURL(dir + "/store.js").href);
 const sent = [];
 let online = true;
 let canSendNow = true;
-const chat = initChat({ canSend: () => canSendNow, send: (frame) => { if (!online) return false; sent.push(frame); return true; } });
+const describeTool = (name, input) => (name === "mcp__loom__edit_file"
+  ? { label: "Editing the circuit", detail: `Edit the circuit (part ${input.ref})` } : undefined);
+const chat = initChat({ describeTool, canSend: () => canSendNow, send: (frame) => { if (!online) return false; sent.push(frame); return true; } });
 const input = el("chatInput");
 const sendMessage = (text) => { input.value = text; el("chatSend").listeners.click[0](); };
 const out = {};
@@ -611,6 +613,15 @@ out.ownerText = {
 };
 chat.handleEvent({ kind: "permission_resolved", request_id: "own-perm", outcome: "timeout" }, { replayed: false });
 out.ownerText.toast = el("toast").textContent;
+chat.handleEvent({ kind: "permission_request", request_id: "own-perm-3", tool: "mcp__loom__edit_file",
+  input: { ref: "U3" } }, { replayed: false });
+out.ownerText.described = allText(permCard("own-perm-3"));
+chat.handleEvent({ kind: "permission_resolved", request_id: "own-perm-3", outcome: "deny" }, { replayed: false });
+chat.handleEvent(user(14));
+chat.handleEvent({ kind: "tool_use", turn: 14, tool_use_id: "own3", name: "mcp__loom__edit_file", input: { ref: "U3" } });
+chat.handleEvent({ kind: "tool_use", turn: 14, tool_use_id: "own4", name: "mcp__loom__edit_file", input: { ref: "U4" } });
+out.ownerText.describedStatus = el("agentStatus").textContent;
+out.ownerText.describedRun = allText([...el("chatLog").children].find((row) => row.dataset.turn === "14").children[1].children[0].children[0]);
 chat.handleEvent({ kind: "permission_resolved", request_id: "own-perm-2", outcome: "deny" }, { replayed: false });
 
 // Two tool runs must stay BETWEEN their surrounding prose, not collected at
@@ -1952,6 +1963,13 @@ def test_the_owner_sees_neither_a_tools_name_nor_its_input_nor_its_result(observ
     assert "The agent asks to run an action." in owner["otherPermission"]
     assert owner["allowButtons"] == ["Allow", "Always allow (this project)", "", "Deny"]
     assert owner["toast"].startswith("Agent action:")
+
+
+def test_a_product_describes_a_call_from_its_input_in_owner_words(observed):
+    owner = observed["ownerText"]
+    assert "The agent asks to edit the circuit (part U3)" in owner["described"]
+    assert owner["describedStatus"].endswith("Editing the circuit")
+    assert "Editing the circuit (2)" in owner["describedRun"]
 
 
 def test_interleaved_prose_stays_around_its_own_inline_tool_run(observed):

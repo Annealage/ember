@@ -158,8 +158,11 @@ function setNativeTouchText(element, text) {
 
 // The owner never sees a tool's name, its arguments or its result: a call
 // shows as a neutral "Agent action". A product that knows better passes
-// `describeTool(name)` to `initChat`; it returns `{label, detail}`, both owner
-// text, and `detail` (when given) is all a card or approval shows of the call.
+// `describeTool(name, input)` to `initChat`; it returns `{label, detail}`,
+// both owner text built from the call: `label` a short phrase in the present
+// participle ("Editing the circuit"), `detail` what the call does in the
+// imperative ("Edit the circuit (part U3)"). A card shows `detail`; an
+// approval says "The agent asks to <detail>."
 const NEUTRAL_TOOL_LABEL = "Agent action";
 const NEUTRAL_TOOL = Object.freeze({ label: NEUTRAL_TOOL_LABEL, detail: "" });
 
@@ -167,8 +170,8 @@ function defaultDescribeTool() {
   return NEUTRAL_TOOL;
 }
 
-// Tools that change the project, by name: the approval card says so in plain
-// words and says nothing else about the call.
+// Tools that change the project, by name: with no detail from the product the
+// approval card says so in plain words and says nothing else about the call.
 const CHANGE_TOOL = /^(write|edit|multiedit|notebookedit|apply_patch)$|(^|_)(write|edit|create|add|update|delete|remove|set|apply|patch|place|move|rename|import|build)(_|$)/i;
 
 function isChangeTool(name) {
@@ -176,20 +179,27 @@ function isChangeTool(name) {
   return CHANGE_TOOL.test(bare ? bare[1] : String(name || ""));
 }
 
-function toolLabelOf(describeTool, name) {
-  const described = describeTool(name) || NEUTRAL_TOOL;
+function describedTool(describeTool, name, input) {
+  let described = null;
+  try { described = describeTool(name, input); } catch { described = null; }
+  return described || NEUTRAL_TOOL;
+}
+
+function toolLabelOf(describeTool, name, input) {
+  const described = describedTool(describeTool, name, input);
   return typeof described.label === "string" && described.label ? described.label : NEUTRAL_TOOL_LABEL;
 }
 
-function toolDetailOf(describeTool, name) {
-  const described = describeTool(name) || NEUTRAL_TOOL;
+function toolDetailOf(describeTool, name, input) {
+  const described = describedTool(describeTool, name, input);
   return typeof described.detail === "string" ? described.detail : "";
 }
 
 // What an approval card says the agent asks for.
-function permissionText(describeTool, name) {
-  return toolDetailOf(describeTool, name)
-    || (isChangeTool(name) ? "The agent asks to change the project." : "The agent asks to run an action.");
+function permissionText(describeTool, name, input) {
+  const detail = toolDetailOf(describeTool, name, input);
+  if (detail) return "The agent asks to " + detail.charAt(0).toLowerCase() + detail.slice(1) + (/[.!?)]$/.test(detail) ? "" : ".");
+  return isChangeTool(name) ? "The agent asks to change the project." : "The agent asks to run an action.";
 }
 
 // Joins the text blocks of a turn's composer blocks for the bubble's text;
@@ -310,7 +320,7 @@ function runningDetail(openTurns, describeTool) {
     for (let j = segments.length - 1; j >= 0; j--) {
       if (segments[j].kind !== "tools") continue;
       const tool = segments[j].tools.find((t) => !t.result);
-      if (tool) return toolLabelOf(describeTool, tool.name);
+      if (tool) return toolLabelOf(describeTool, tool.name, tool.input);
     }
   }
   return null;
@@ -1146,12 +1156,12 @@ export function initChat({
     // The card shows the call's label only; a product's `detail`, when it gives
     // one, is the whole body. The call's input and result are never shown.
     rec.tool = tool;
-    rec.summary.textContent = toolLabelOf(describeTool, tool.name);
+    rec.summary.textContent = toolLabelOf(describeTool, tool.name, tool.input);
     setFeedTime(rec.time, tool.at,
       typeof tool.result?.at === "number" ? "Result " + fullTime(tool.result.at) : "");
     rec.summary.appendChild(rec.time);
     if (!rec.card.open) return;
-    const detail = toolDetailOf(describeTool, tool.name);
+    const detail = toolDetailOf(describeTool, tool.name, tool.input);
     if (!detail) return;
     if (!rec.detailEl) {
       rec.detailEl = document.createElement("pre");
@@ -1172,9 +1182,10 @@ export function initChat({
       else if (tool.result.isError) failed++;
     }
     const count = segment.tools.length;
-    const name = toolLabelOf(describeTool, segment.tools[0].name);
-    const label = count === 1 ? name
-      : name === NEUTRAL_TOOL_LABEL ? `${count} agent actions` : `${name} (${count})`;
+    const labels = [...new Set(segment.tools.map((t) => toolLabelOf(describeTool, t.name, t.input)))];
+    const label = count === 1 ? labels[0]
+      : labels.length === 1 && labels[0] !== NEUTRAL_TOOL_LABEL ? `${labels[0]} (${count})`
+      : `${count} agent actions`;
     rec.summary.textContent = [label,
       pending ? `${pending} running` : "",
       failed ? `${failed} failed` : ""].filter(Boolean).join(", ");
@@ -1889,7 +1900,7 @@ export function initChat({
     );
     if (!req) return;
     const what = OUTCOME_TEXT[event.outcome] || ("ended as " + event.outcome);
-    const tool = toolLabelOf(describeTool, req.tool);
+    const tool = toolLabelOf(describeTool, req.tool, req.input);
     if (req.submitted && req.submitted !== event.outcome) {
       toast(tool + ": your decision did not apply, the request " + what, false);
     } else if (!req.submitted && !HUMAN_DECISIONS.has(event.outcome)) {
@@ -1907,7 +1918,7 @@ export function initChat({
         pendingEls.set(req.request_id, rec);
         chatPendingEl.appendChild(rec.card);
       }
-      rec.toolEl.textContent = permissionText(describeTool, req.tool);
+      rec.toolEl.textContent = permissionText(describeTool, req.tool, req.input);
       setFeedTime(rec.timeEl, req.at);
       // A card whose decision is in flight stays visible and stops accepting
       // clicks, so a second click cannot send a second decision for one
