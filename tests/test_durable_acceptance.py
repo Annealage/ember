@@ -137,6 +137,8 @@ def test_hosted_durable_input_dispatches_without_lease(tmp_path):
                 assert bus.active_loom_model_policy == original.loom_model_policy
                 assert bus.active_loom_principal_id == "actor"
                 assert bus.active_loom_client_id == "input"
+                assert bus.last_loom_model_policy == original.loom_model_policy
+                assert bus.last_loom_principal_id == "actor"
                 sent.append(blocks)
                 on_written()
                 return "submitted", None
@@ -348,7 +350,7 @@ def test_second_input_is_accepted_while_first_rpc_waits(monkeypatch):
     asyncio.run(run())
 
 
-def test_steer_remains_unbound_if_run_ends_during_intent():
+def test_steer_is_refused_if_run_ends_during_intent():
     async def run():
         recorded = []
 
@@ -421,7 +423,8 @@ def test_steer_remains_unbound_if_run_ends_during_intent():
         )
         await asyncio.wait_for(bus.turn_inbox._task, 1)
         assert "unbound" in recorded
-        assert ("send", 5) in recorded
+        assert not any(isinstance(item, tuple) and item[0] == "send" for item in recorded)
+        assert bus.durable_inbox.state == "failed"
         assert any(
             isinstance(item, dict) and item.get("event", {}).get("kind") == "input_unbound"
             for item in recorded

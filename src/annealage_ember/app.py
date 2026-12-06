@@ -753,10 +753,16 @@ def create_app(
         turn=event_log.last_turn,
     )
     bus.durable_enabled = durable_resident
-    if durable_resident and inputs:
-        last_input = max(inputs.values(), key=lambda entry: entry[0])
-        bus.last_loom_model_policy = last_input[1].get("loom_model_policy")
-        bus.last_loom_principal_id = last_input[1].get("principal_id")
+    if durable_resident:
+        bound = [
+            entry
+            for entry in inputs.values()
+            if entry[6] is not None and entry[5] is not None and entry[2] != "pending"
+        ]
+        if bound:
+            last_input = max(bound, key=lambda entry: entry[6])
+            bus.last_loom_model_policy = last_input[1].get("loom_model_policy")
+            bus.last_loom_principal_id = last_input[1].get("principal_id")
     if durable_resident:
         bus.durable_inbox = Inbox(
             event_log, sessions.state_dir(state_project_dir) / "pending", session_id

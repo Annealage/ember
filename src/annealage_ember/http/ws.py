@@ -1547,13 +1547,6 @@ async def _reconcile_failed_accept(bus, registry):
                     )
                 )
             bus._uncertain_accepts.discard(client_id)
-        if hasattr(bus, "last_loom_model_policy"):
-            async with bus.durable_inbox._lock:
-                inputs = await bus.durable_inbox._get_index()
-                if inputs:
-                    last = max(inputs.values(), key=lambda entry: entry[0])
-                    bus.last_loom_model_policy = last[1].get("loom_model_policy")
-                    bus.last_loom_principal_id = last[1].get("principal_id")
 
 
 async def _accept_durable(ws, conn, registry, bus, frame):
@@ -1617,8 +1610,6 @@ async def _accept_durable(ws, conn, registry, bus, frame):
         if should_queue:
             _queue_durable(bus, registry, original)
         if created:
-            bus.last_loom_model_policy = event.loom_model_policy
-            bus.last_loom_principal_id = event.principal_id
             wire = event.to_wire()
             wire["delivery"] = "pending"
             await registry.broadcast(protocol.build_event(seq, wire))
@@ -1641,6 +1632,10 @@ class _InputHeld(Exception):
 
 
 class _InputWithdrawn(Exception):
+    pass
+
+
+class _InputTurnEnded(Exception):
     pass
 
 
@@ -1745,15 +1740,11 @@ def _queue_durable(bus, registry, wire):
                             bus.active_loom_client_id = None
                             bus.abort_unsubmitted_turn(actual_turn)
                         raise
+                    if started:
+                        bus.last_loom_model_policy = wire.get("loom_model_policy")
+                        bus.last_loom_principal_id = wire.get("principal_id")
                     if not started and not getattr(session, "_running", False):
-                        if wire.get("model") is not None:
-                            await session.set_input_model(wire["model"], wire.get("effort"))
-                        prefix = bus.begin_turn([])
-                        bus.active_loom_model_policy = wire.get("loom_model_policy")
-                        bus.active_loom_principal_id = wire.get("principal_id")
-                        bus.active_loom_client_id = client_id
-                        actual_turn = bus.turn
-                        started = True
+                        raise _InputTurnEnded()
                     if started:
                         bus.mark_turn_submitted(actual_turn)
                     return actual_turn, prefix
@@ -1788,6 +1779,11 @@ def _queue_durable(bus, registry, wire):
             return HOLD
         except _InputWithdrawn:
             return HOLD if getattr(bus, "_durable_stopping", False) else None
+        except _InputTurnEnded:
+            state, reason = (
+                "failed",
+                "the active turn ended before this steer was sent; send it again",
+            )
         except turn_context.ContextRefused as exc:
             current = await bus.durable_inbox.lookup(client_id)
             if current is None or current[1] != "pending":
