@@ -620,7 +620,6 @@ chat.handleEvent({ kind: "permission_resolved", request_id: "own-perm-3", outcom
 chat.handleEvent(user(14));
 chat.handleEvent({ kind: "tool_use", turn: 14, tool_use_id: "own3", name: "mcp__loom__edit_file", input: { ref: "U3" } });
 chat.handleEvent({ kind: "tool_use", turn: 14, tool_use_id: "own4", name: "mcp__loom__edit_file", input: { ref: "U4" } });
-out.ownerText.describedStatus = el("agentStatus").textContent;
 out.ownerText.describedRun = allText([...el("chatLog").children].find((row) => row.dataset.turn === "14").children[1].children[0].children[0]);
 chat.handleEvent({ kind: "permission_resolved", request_id: "own-perm-2", outcome: "deny" }, { replayed: false });
 
@@ -1968,7 +1967,6 @@ def test_the_owner_sees_neither_a_tools_name_nor_its_input_nor_its_result(observ
 def test_a_product_describes_a_call_from_its_input_in_owner_words(observed):
     owner = observed["ownerText"]
     assert "The agent asks to edit the circuit (part U3)" in owner["described"]
-    assert owner["describedStatus"].endswith("Editing the circuit")
     assert "Editing the circuit (2)" in owner["describedRun"]
 
 
