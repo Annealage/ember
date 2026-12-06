@@ -1722,6 +1722,8 @@ def _queue_durable(bus, registry, wire):
                     if started:
                         prefix = bus.begin_turn([])
                         bus.active_loom_model_policy = wire.get("loom_model_policy")
+                        bus.active_loom_principal_id = wire.get("principal_id")
+                        bus.active_loom_client_id = client_id
                     actual_turn = bus.turn
                     try:
                         if started:
@@ -1739,6 +1741,8 @@ def _queue_durable(bus, registry, wire):
                     except BaseException:
                         if started:
                             bus.active_loom_model_policy = None
+                            bus.active_loom_principal_id = None
+                            bus.active_loom_client_id = None
                             bus.abort_unsubmitted_turn(actual_turn)
                         raise
                     if not started and not getattr(session, "_running", False):
@@ -1746,6 +1750,8 @@ def _queue_durable(bus, registry, wire):
                             await session.set_input_model(wire["model"], wire.get("effort"))
                         prefix = bus.begin_turn([])
                         bus.active_loom_model_policy = wire.get("loom_model_policy")
+                        bus.active_loom_principal_id = wire.get("principal_id")
+                        bus.active_loom_client_id = client_id
                         actual_turn = bus.turn
                         started = True
                     if started:

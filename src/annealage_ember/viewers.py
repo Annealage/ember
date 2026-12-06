@@ -893,6 +893,8 @@ class ViewerBus:
         self.turn_human: Optional[Any] = None
         self.turn_automation_source: Optional[str] = None
         self.active_loom_model_policy: Optional[dict] = None
+        self.active_loom_principal_id: Optional[str] = None
+        self.active_loom_client_id: Optional[str] = None
         self.last_loom_model_policy: Optional[dict] = None
         self.last_loom_principal_id: Optional[str] = None
         self._notes: list = []

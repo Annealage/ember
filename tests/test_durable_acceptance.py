@@ -135,6 +135,8 @@ def test_hosted_durable_input_dispatches_without_lease(tmp_path):
             async def submit_durable_input(self, blocks, turn, before_send, *, on_written):
                 await before_send()
                 assert bus.active_loom_model_policy == original.loom_model_policy
+                assert bus.active_loom_principal_id == "actor"
+                assert bus.active_loom_client_id == "input"
                 sent.append(blocks)
                 on_written()
                 return "submitted", None

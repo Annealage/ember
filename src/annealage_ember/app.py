@@ -1365,6 +1365,8 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
             and event.turn == bus.turn
         ):
             bus.active_loom_model_policy = None
+            bus.active_loom_principal_id = None
+            bus.active_loom_client_id = None
         if bus is not None and getattr(bus, "runtime", "resident") == "job":
             # A turn ends without revoking the job's launch authority.
             ended = isinstance(event, SessionReset) or (
