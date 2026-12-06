@@ -2370,10 +2370,29 @@ class AgentHolder:
                     start, self._start_task = self._start_task, None
                     if self.session is not None:
                         self._closed(CLOSE_STOP, "the server is shutting down")
+                    if self.session is not None and self._turns:
+                        try:
+                            await asyncio.wait_for(self.session.interrupt(), timeout=5)
+                        except Exception as exc:
+                            sys.stderr.write(
+                                "warning: could not interrupt the agent: %r\n" % (exc,)
+                            )
                     await _end_session(start, self.session)
                     self._release_lock()
                     if self.session_events is not None and self.session is not None:
                         await self.session_events.emit_async("end", {"reason": "shutdown"})
+                inbox = getattr(self.bus, "durable_inbox", None)
+                pending = set()
+                if inbox is not None:
+                    async with inbox._lock:
+                        inputs = await inbox._get_index()
+                        pending = {
+                            entry[5] for entry in inputs.values() if entry[2] == "pending"
+                        } - {entry[5] for entry in inputs.values() if entry[2] != "pending"}
+                _end_unfinished_turns(self._publish, self._turns - pending)
+                if inbox is not None:
+                    async with inbox._lock:
+                        await inbox._sync()
                 self._turns.clear()
             feed = getattr(self._registry, "hosted_feed", None)
             if feed is not None:

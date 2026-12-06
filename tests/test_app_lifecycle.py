@@ -470,6 +470,52 @@ async def test_a_turn_the_agent_that_went_down_left_running_ends_when_it_is_repl
         await app.agent_stop()
 
 
+async def test_shutdown_interrupts_and_records_an_unfinished_turn(served_dir):
+    class ActiveSession(_Session):
+        async def interrupt(self):
+            self.interrupted = True
+
+    built = []
+    app = _app(served_dir, built, cls=ActiveSession, idle_timeout=None)
+    await app.agent_start()
+    session = built[0]
+    session.emit(UserTurn(turn=1, blocks=[{"type": "text", "text": "work"}]))
+    await app.agent_stop()
+
+    assert session.interrupted and session.closed == 1
+    assert [(e["turn"], e["stop_reason"]) for e in _logged(app, "turn_end")] == [(1, "interrupted")]
+    from annealage_ember.session.events import read_records
+
+    records = read_records(app.agent_event_log._path)
+    assert [
+        (r["event"]["turn"], r["event"]["stop_reason"])
+        for r in records
+        if r["event"]["kind"] == "turn_end"
+    ] == [(1, "interrupted")]
+
+
+async def test_shutdown_preserves_pending_durable_input(served_dir):
+    from annealage_ember.session.inbox import Inbox
+
+    built = []
+    app = _app(served_dir, built, idle_timeout=None)
+    store = Inbox(app.agent_event_log, served_dir / "pending", "session")
+    app.agent_bus.durable_inbox = store
+    await app.agent_start()
+    blocks = [{"type": "text", "text": "work"}]
+    await store.accept(UserTurn(turn=1, blocks=blocks, client_id="sent"))
+    await store.sent("sent")
+    await store.accept(UserTurn(turn=2, blocks=blocks, client_id="pending"))
+    await app.agent_stop()
+
+    events = _logged(app, "turn_end")
+    assert [(e["turn"], e["stop_reason"]) for e in events] == [(1, "interrupted")]
+    recovered = Inbox(app.agent_event_log, served_dir / "pending", "session")
+    assert [wire["client_id"] for wire in await recovered.recover()] == ["pending"]
+    assert (await recovered.lookup("sent"))[1] == "delivery_uncertain"
+    await recovered.close()
+
+
 @pytest.mark.parametrize("idle_timeout", [0, -1.0])
 async def test_an_idle_timeout_that_is_not_positive_is_refused(served_dir, idle_timeout):
     with pytest.raises(ValueError, match="idle_timeout"):
