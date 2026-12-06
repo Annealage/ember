@@ -249,7 +249,7 @@ def test_no_request_from_a_page_with_no_token_carries_t(tokenless):
 
 
 def test_a_page_with_no_token_that_is_refused_is_told_to_sign_in(tokenless):
-    assert tokenless["refused"].startswith("Sign in:")
+    assert tokenless["refused"].startswith("Not signed in.")
     assert "stale" not in tokenless["refused"]
 
 

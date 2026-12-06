@@ -158,10 +158,11 @@ def render_agent_page(
     head += ['<link rel="stylesheet" href="%s">' % q(href, quote=True) for href in stylesheets]
     entry = script or base + "agent-page.js"
     return (
-        '<!doctype html>\n<html lang="en" data-product="%s"><head>%s</head>\n<body>%s\n'
+        '<!doctype html>\n<html lang="en" data-product="%s"%s><head>%s</head>\n<body>%s\n'
         '<script type="module" src="%s"></script></body></html>'
         % (
             q(product, quote=True),
+            ' data-auth="hosted"' if hosted else "",
             "\n".join(head),
             chat_markup(
                 title="Agent", hosted=hosted, session_url=session_url, start=start, **markup

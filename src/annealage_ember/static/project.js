@@ -51,7 +51,8 @@
 
 import { toast } from "./ui.js";
 import { appUrl } from "./url.js";
-import { withToken } from "./ws.js";
+import { refusedMessage } from "./refusal.js";
+import { authToken, withToken } from "./ws.js";
 
 // ── client ──────────────────────────────────────────────────────────────
 
@@ -92,8 +93,7 @@ export class ForbiddenError extends ProjectError {
   }
 }
 
-export const REFUSED =
-  "This page is not signed in, or its link has gone stale: open the URL the server printed.";
+export const REFUSED = refusedMessage(Boolean(authToken()));
 
 const DEFAULT_ENDPOINTS = {
   list: "api/projects",

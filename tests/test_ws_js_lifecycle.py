@@ -302,7 +302,7 @@ process.exit(0);
 @pytest.fixture(scope="module")
 def observed(tmp_path_factory):
     work = tmp_path_factory.mktemp("ws-lifecycle")
-    for name in ("ws.js", "ui.js", "url.js"):
+    for name in ("ws.js", "ui.js", "url.js", "refusal.js"):
         shutil.copy(STATIC / name, work / name)
     (work / "store.js").write_text(STORE_STUB, encoding="utf-8")
     harness = work / "harness.mjs"

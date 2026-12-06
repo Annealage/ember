@@ -546,7 +546,7 @@ def test_a_refusal_from_the_host_is_shown_in_the_dialog(lpage, lineage):
     dialog.get_by_role("button", name="Send to Trace").click()
     expect(dialog).to_contain_text("You may not send this project to that workspace.")
     # It is the host's answer, not the stale-link message.
-    expect(dialog).not_to_contain_text("link has gone stale")
+    expect(dialog).not_to_contain_text("link is stale")
     expect(dialog.get_by_role("button", name="Send to Trace")).to_be_enabled()
     assert lineage.derived == []
 

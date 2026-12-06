@@ -102,6 +102,7 @@
  * `send` handles, with the socket's `ready_state` and `buffered` bytes).
  */
 
+import { refusedMessage } from "./refusal.js";
 import { store } from "./store.js";
 import { showError, toast } from "./ui.js";
 import { appUrl } from "./url.js";
@@ -130,15 +131,6 @@ const GATE_RETRY_MS = 5000; // how often a closed gate (no worker) is asked agai
 // pings is the compromise.
 const LIVENESS_TIMEOUT_MS = 15000;
 
-const REFUSED_MESSAGE =
-  "This page's link has gone stale (the server was restarted since it was " +
-  "opened). Reopen the URL printed in the terminal to get a working one.";
-// The refusal of a page that holds no token, which the server has decided on
-// the human's tailnet login alone (or on nothing, off the tailnet).
-const SIGN_IN_MESSAGE =
-  "Sign in: this page needs your tailnet login to be allowed on this " +
-  "server, or the link with its token. Ask whoever runs it to add your " +
-  "login, or open the link printed in the terminal.";
 const MISMATCH_MESSAGE =
   "This page is running an older build than the server now speaks. " +
   "Reload the page to pick up the current one.";
@@ -246,7 +238,7 @@ const TOKEN = await extractToken();
 
 // What a refusal means depends on whether this page had a token to be
 // refused: a stale link, or a login this server does not take.
-const REFUSED = TOKEN ? REFUSED_MESSAGE : SIGN_IN_MESSAGE;
+const REFUSED = refusedMessage(Boolean(TOKEN));
 
 // Recovery is invisible: connecting, live and polling carry no label.
 const CONN_LABEL = {
