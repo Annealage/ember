@@ -642,6 +642,9 @@ class AgentError(AgentEvent):
     as the run's error: if the retries fail the backend reports that failure
     separately. omp does not set it: it announces a retry after the failed
     message, so ``OmpSession`` holds the error back instead.
+
+    ``fault_code="provider_rate_limited"`` is a 429 from the model provider;
+    ``retry_after_ms`` is then the provider's own wait, when it gave one.
     """
 
     kind: ClassVar[str] = "agent_error"
@@ -652,6 +655,7 @@ class AgentError(AgentEvent):
     interruption_reason: Optional[str] = None
     fault_code: Optional[str] = None
     will_retry: Optional[bool] = None
+    retry_after_ms: Optional[int] = None
     #: When the event was built, epoch milliseconds (see ``stamp_ms``).
     at: int = dataclasses.field(default_factory=stamp_ms, compare=False)
 

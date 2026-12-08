@@ -1427,7 +1427,7 @@ def test_durable_delivery_replays_each_input_and_resend_requires_confirmation(ob
     assert observed["unbound"] == {
         "text": "steer",
         "state": "Submitted",
-        "note": "Input with unknown run association.",
+        "note": "Sent while the agent was working. It reads this at its next step.",
         "associated": False,
     }
     assert observed["unboundResend"] == {"label": "Submitted; session lost", "button": "Resend"}

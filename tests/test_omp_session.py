@@ -4575,3 +4575,24 @@ async def test_native_checkpoint_publishes_only_after_clean_stop_and_drain(tmp_p
     finally:
         if session._client is not None:
             await session.close()
+
+
+def test_error_view_says_when_a_provider_rate_limit_lifts():
+    from annealage_ember.session.omp import _error_view
+
+    view = _error_view(
+        "429 {rate_limit_error: This request would exceed your account's rate limit.} "
+        "request_id req_1 retry-after-ms=12245000"
+    )
+    assert view["fault_code"] == "provider_rate_limited"
+    assert view["retry_after_ms"] == 12245000
+    assert "3 h 24 min" in view["remediation"]
+
+
+def test_error_view_leaves_other_errors_generic():
+    from annealage_ember.session.omp import _error_view
+
+    assert _error_view("503 overloaded") == {
+        "remediation": "the model reported an error during this turn; "
+        "the session otherwise remains ready"
+    }

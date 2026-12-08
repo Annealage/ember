@@ -2393,8 +2393,7 @@ class OmpSession:
                 self._emit if aborted else self._hold_error,
                 AgentError(
                     stderr=error,
-                    remediation="the model reported an error during this turn; "
-                    "the session otherwise remains ready",
+                    **_error_view(error),
                     interruption_reason=(
                         "host_timeout_abort"
                         if self._timeout_interrupt_turn == turn
@@ -2487,8 +2486,7 @@ class OmpSession:
             self._held_errors.append(
                 AgentError(
                     stderr=final_error,
-                    remediation="the model reported an error during this turn; "
-                    "the session otherwise remains ready",
+                    **_error_view(final_error),
                 )
             )
         self._flush_held_errors()
@@ -2563,8 +2561,7 @@ class OmpSession:
                 self._emit if aborted else self._hold_error,
                 AgentError(
                     stderr=message,
-                    remediation="the model reported an error during this turn; "
-                    "the session otherwise remains ready",
+                    **_error_view(message),
                     interruption_reason=(
                         "host_timeout_abort"
                         if self._timeout_interrupt_turn == self._turn
@@ -3170,6 +3167,32 @@ def _usage_delta(current, previous):
 
 def _nonempty_string(value) -> Optional[str]:
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+_RETRY_AFTER_MS = re.compile(r"retry-after-ms=(\d+)")
+
+
+def _error_view(stderr: str) -> dict:
+    """``AgentError`` fields for a model error: a provider rate limit (429) says so
+    and when to retry, so a turn it ended is not read as an ordinary stop."""
+    if "429" not in stderr or "rate_limit" not in stderr:
+        return {
+            "remediation": "the model reported an error during this turn; "
+            "the session otherwise remains ready"
+        }
+    found = _RETRY_AFTER_MS.search(stderr)
+    wait_ms = int(found.group(1)) if found else None
+    wait = ""
+    if wait_ms is not None:
+        minutes = max(1, round(wait_ms / 60000))
+        wait = " Retry after about %s." % (
+            "%d h %d min" % divmod(minutes, 60) if minutes >= 60 else "%d min" % minutes
+        )
+    return {
+        "remediation": "the model provider rate-limited this account, so the turn stopped." + wait,
+        "fault_code": "provider_rate_limited",
+        "retry_after_ms": wait_ms,
+    }
 
 
 def _token_count(value) -> Optional[int]:
