@@ -28,6 +28,9 @@ pagination and host-tool/host-URI dispatch exists and is safe to embed; the
 protocol doc (`omp://rpc.md`) remains the wire contract of record, not a
 fallback this module has to also speak by hand.
 
+``strict_profile`` requires the requested provider, model and effort to match
+OMP's state before the session admits a turn.
+
 **Concurrency model -- resolved by reading `omp_rpc/client.py` directly, not
 assumed.** ``RpcClient`` is not asyncio-native. It is a synchronous,
 thread-based client with the same shape ``openai_codex.client.CodexClient``
@@ -533,6 +536,7 @@ class OmpSession:
         session_dir=None,
         resume: Optional[str] = None,
         strict_resume: bool = False,
+        strict_profile: bool = False,
         on_session_file=None,
         turn: int = 0,
         login_command: Optional[str] = None,
@@ -568,6 +572,7 @@ class OmpSession:
             raise ValueError("model_role cannot be combined with model or base_url")
         self._model = model
         self._model_role = model_role
+        self._strict_profile = strict_profile
         # exactly today's keywords otherwise.
         self._instructions = instructions or None
         if instructions_mode not in ("append", "replace"):
@@ -1521,6 +1526,15 @@ class OmpSession:
             model = getattr(state, "model", None)
             actual_provider = _nonempty_string(getattr(model, "provider", None))
             actual_model = _nonempty_string(getattr(model, "id", None))
+            if self._strict_profile:
+                expected_provider, separator, expected_model = (self._model or "").partition("/")
+                if (
+                    not separator
+                    or (actual_provider, actual_model) != (expected_provider, expected_model)
+                    or not self._thinking
+                    or getattr(state, "thinking_level", None) != self._thinking
+                ):
+                    raise RuntimeError("OMP did not confirm the requested model and effort")
             if resumed:
                 if selected_model is not None and selected_model != (actual_provider, actual_model):
                     raise RuntimeError("OMP did not apply the requested model after resume")
@@ -1552,8 +1566,10 @@ class OmpSession:
                 self._record_resolved_runtime(runtime)
             self._remember_session_file(state.session_file)
         except Exception as exc:
-            if self._strict_resume or (
-                resumed and (selected_model is not None or self._thinking is not None)
+            if (
+                self._strict_profile
+                or self._strict_resume
+                or (resumed and (selected_model is not None or self._thinking is not None))
             ):
                 self._fail(exc)
                 return
@@ -1989,7 +2005,9 @@ class OmpSession:
         self._request_count = (turn, request_n)
         usage = message.get("usage")
         usage = usage if isinstance(usage, dict) else {}
-        counts = [_token_count(usage.get(key)) for key in ("input", "output", "cacheRead", "cacheWrite")]
+        counts = [
+            _token_count(usage.get(key)) for key in ("input", "output", "cacheRead", "cacheWrite")
+        ]
         # OMP initialises absent streaming usage to zero. A real request
         # cannot be distinguished from that sentinel when every count is zero.
         unknown_usage = not any(count is not None and count > 0 for count in counts)
@@ -2385,7 +2403,9 @@ class OmpSession:
                 context=context,
                 usage_epoch=self._usage_epoch,
                 usage_source=(
-                    "cumulative_incomplete" if self._incomplete_usage_epoch else "cumulative_snapshot"
+                    "cumulative_incomplete"
+                    if self._incomplete_usage_epoch
+                    else "cumulative_snapshot"
                 ),
             )
         )

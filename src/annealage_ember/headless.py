@@ -781,6 +781,7 @@ def _build_session(
     omp_binary,
     omp_config_dir,
     omp_request_timeout,
+    omp_strict_profile=False,
     session_id,
     on_request_usage,
     system_mode="append",
@@ -825,6 +826,7 @@ def _build_session(
             resume=resume,
             turn=resume_turn,
             strict_resume=resume is not None,
+            strict_profile=omp_strict_profile,
             on_session_file=on_session_file,
             provider_session_id=provider_session_id,
             cache_retention=cache_retention,
@@ -1275,6 +1277,7 @@ async def run_prompt(
     omp_binary=None,
     omp_config_dir=None,
     omp_request_timeout=None,
+    omp_strict_profile=False,
     provider_session_id=None,
     cache_retention=None,
     usage_sink=None,
@@ -1375,6 +1378,8 @@ async def run_prompt(
     ``None`` for omp as installed. ``omp_session_dir`` is omp's ``--session-dir``
     in place of the run's own state (a hosted worker's usage directory, which
     the platform reads after the run; nothing removes it here).
+    ``omp_strict_profile=True`` requires an explicit provider/model and effort
+    and refuses the turn unless OMP reports both selections before submission.
     ``provider_session_id`` is an optional opaque OMP provider-affinity ID; it
     is passed to OMP's ``RpcClient`` and is not the run's telemetry
     ``session_id``. ``cache_retention`` optionally sets the OMP child process's
@@ -1483,6 +1488,16 @@ async def run_prompt(
     Raises ``ValueError`` for a bad argument, ``CancelledError`` if cancelled
     (the session closed first); never for a model or backend failure.
     """
+    if omp_strict_profile and (
+        backend != "omp"
+        or not isinstance(model, str)
+        or "/" not in model
+        or not all(model.split("/", 1))
+        or not isinstance(thinking, str)
+        or not thinking
+        or model_role is not None
+    ):
+        raise ValueError("omp_strict_profile requires an explicit OMP provider/model and effort")
     _check_arguments(
         prompt,
         tools,
@@ -1646,6 +1661,7 @@ async def run_prompt(
                     omp_binary=omp_binary,
                     omp_config_dir=omp_config_dir,
                     omp_request_timeout=omp_request_timeout,
+                    omp_strict_profile=omp_strict_profile,
                     provider_session_id=provider_session_id,
                     cache_retention=cache_retention,
                     session_id=session_id,
