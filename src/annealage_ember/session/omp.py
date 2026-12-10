@@ -2326,9 +2326,13 @@ class OmpSession:
         client.on_agent_end(self._on_agent_end)
         client.on_auto_retry_start(self._on_auto_retry_start)
         client.on_auto_retry_end(self._on_auto_retry_end)
+        client.on_auto_compaction_start(self._on_auto_compaction_start)
         client.on_unknown_notification(self._on_unknown_notification)
         client.on_ui_request(self._on_ui_request)
         client.on_protocol_error(self._on_protocol_error)
+
+    def _on_auto_compaction_start(self, event) -> None:
+        self._loop.call_soon_threadsafe(self._invalidate_context)
 
     def _on_message_end(self, event) -> None:
         """Runs on omp_rpc's reader thread and emits each assistant request
@@ -2691,6 +2695,20 @@ class OmpSession:
         )
         return usage
 
+    def _invalidate_context(self) -> None:
+        self._context_tokens = None
+        self._emit(
+            Usage(
+                cost_usd=self._usage["cost"] if self._usage is not None else None,
+                tokens={key: self._usage[key] for key in _TOKEN_KEYS}
+                if self._usage is not None
+                else None,
+                context=None,
+                usage_epoch=self._usage_epoch,
+                usage_source="cumulative_snapshot",
+            )
+        )
+
     async def _emit_usage(self, usage: Optional[dict], state=None) -> None:
         """``Usage`` from ``usage`` (``_read_usage``'s reading, cumulative
         over the conversation file, so a resumed conversation's included)
@@ -2915,6 +2933,7 @@ class OmpSession:
                 self._emit(Compaction("skipped", "Maintenance guard refused compaction", tokens))
                 return
             self._emit(Compaction("running", "Idle compaction started", tokens))
+            self._invalidate_context()
             running = True
             try:
                 await asyncio.get_running_loop().run_in_executor(

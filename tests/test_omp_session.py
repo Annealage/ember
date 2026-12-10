@@ -199,6 +199,9 @@ class FakeRpcClient:
     def on_auto_retry_end(self, listener):
         self._listeners["auto_retry_end"] = listener
 
+    def on_auto_compaction_start(self, listener):
+        self._listeners["auto_compaction_start"] = listener
+
     def on_unknown_notification(self, listener):
         self._listeners["unknown_notification"] = listener
 
@@ -3475,6 +3478,37 @@ async def _until(predicate, timeout=2.0):
 
 
 @pytest.mark.asyncio
+async def test_automatic_compaction_clears_context_until_usage_is_reported():
+    session, fake, recorder, _ = await _started_session()
+    try:
+        fake.cost = 1.25
+        fake.tokens["input"] = 120
+        _big_context(fake)
+        await _finish_turn(session, fake, recorder)
+        await _until(
+            lambda: any(
+                isinstance(event, Usage) and event.context is not None for event in recorder.all
+            )
+        )
+        fake._listeners["auto_compaction_start"](SimpleNamespace())
+        await _until(
+            lambda: isinstance(recorder.all[-1], Usage) and recorder.all[-1].context is None
+        )
+        assert recorder.all[-1].cost_usd == 1.25
+        assert recorder.all[-1].tokens["input"] == 120
+        _big_context(fake, tokens=3000)
+        await _finish_turn(session, fake, recorder, "continue")
+        await _until(
+            lambda: (
+                isinstance(recorder.all[-1], Usage)
+                and recorder.all[-1].context == {"used_tokens": 3000, "window_tokens": 200000}
+            )
+        )
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_a_large_context_left_idle_is_compacted_and_the_new_fill_is_reported():
     session, fake, recorder, _ = await _started_session(
         idle_compact_tokens=100000, idle_compact_after=0.05
@@ -3544,9 +3578,15 @@ async def test_a_message_during_the_compaction_waits_for_it_and_is_then_sent():
     release = threading.Event()
     fake.compact_hook = lambda: release.wait(5)
     try:
+        fake.cost = 1.25
+        fake.tokens["input"] = 120
         _big_context(fake)
         await _finish_turn(session, fake, recorder)
         await _until(lambda: fake.compact_calls == 1)
+        usage = [event for event in recorder.all if isinstance(event, Usage)][-1]
+        assert usage.context is None
+        assert usage.cost_usd == 1.25
+        assert usage.tokens["input"] == 120
         before = len(fake.prompt_calls)
         await session.submit_turn(_text("back again"))
         await asyncio.sleep(0.1)
