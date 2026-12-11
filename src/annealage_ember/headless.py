@@ -782,6 +782,7 @@ def _build_session(
     omp_config_dir,
     omp_request_timeout,
     omp_strict_profile=False,
+    omp_gateway_config=None,
     session_id,
     on_request_usage,
     system_mode="append",
@@ -827,6 +828,7 @@ def _build_session(
             turn=resume_turn,
             strict_resume=resume is not None,
             strict_profile=omp_strict_profile,
+            gateway_config=omp_gateway_config,
             on_session_file=on_session_file,
             provider_session_id=provider_session_id,
             cache_retention=cache_retention,
@@ -1278,6 +1280,7 @@ async def run_prompt(
     omp_config_dir=None,
     omp_request_timeout=None,
     omp_strict_profile=False,
+    omp_hosted_profile=None,
     provider_session_id=None,
     cache_retention=None,
     usage_sink=None,
@@ -1380,6 +1383,9 @@ async def run_prompt(
     the platform reads after the run; nothing removes it here).
     ``omp_strict_profile=True`` requires an explicit provider/model and effort
     and refuses the turn unless OMP reports both selections before submission.
+    ``omp_hosted_profile`` accepts a required gateway profile and requires
+    matching ``model`` and ``thinking``. It supplies the OMP paths and enables
+    strict profile checking.
     ``provider_session_id`` is an optional opaque OMP provider-affinity ID; it
     is passed to OMP's ``RpcClient`` and is not the run's telemetry
     ``session_id``. ``cache_retention`` optionally sets the OMP child process's
@@ -1488,6 +1494,25 @@ async def run_prompt(
     Raises ``ValueError`` for a bad argument, ``CancelledError`` if cancelled
     (the session closed first); never for a model or backend failure.
     """
+    if omp_hosted_profile is not None:
+        from .hosted_profile import HostedProfile
+
+        if (
+            not isinstance(omp_hosted_profile, HostedProfile)
+            or omp_hosted_profile.gateway_model is None
+            or omp_hosted_profile.gateway_config is None
+            or model != omp_hosted_profile.gateway_model
+            or thinking != omp_hosted_profile.gateway_effort
+            or omp_agent_dir is not None
+            or omp_session_dir is not None
+        ):
+            raise ValueError("OMP request does not match the required gateway profile")
+        omp_agent_dir = omp_hosted_profile.agent_dir
+        omp_session_dir = omp_hosted_profile.session_dir
+        omp_strict_profile = True
+    omp_gateway_config = (
+        omp_hosted_profile.gateway_config if omp_hosted_profile is not None else None
+    )
     if omp_strict_profile and (
         backend != "omp"
         or not isinstance(model, str)
@@ -1660,6 +1685,7 @@ async def run_prompt(
                     omp_session_dir=omp_session_dir,
                     omp_binary=omp_binary,
                     omp_config_dir=omp_config_dir,
+                    omp_gateway_config=omp_gateway_config,
                     omp_request_timeout=omp_request_timeout,
                     omp_strict_profile=omp_strict_profile,
                     provider_session_id=provider_session_id,

@@ -6,7 +6,7 @@ Both use ``ANNEALAGE_USAGE_DIR`` and may supply ``ANNEALAGE_OMP_MODELS_FILE``.
 The models file must be operator-owned and mounted read-only. Gateway
 providers retain model definitions and capability overrides, while their
 endpoints, credentials, headers and remote compaction overrides are removed.
-Other provider entries are trusted and are not restricted by Ember.
+Required gateway profiles also route every configured provider.
 The resulting paths are passed as ``omp_agent_dir`` and ``omp_session_dir``
 to Ember's session or headless interfaces.
 """
@@ -112,6 +112,9 @@ class HostedProfile:
 
     agent_dir: Path
     session_dir: Path
+    gateway_model: Optional[str] = None
+    gateway_effort: Optional[str] = None
+    gateway_config: Optional[Path] = None
 
 
 def refuse_ambient_credentials(env: Optional[Mapping[str, str]] = None) -> None:
@@ -229,7 +232,7 @@ def _gateway_config(env: Mapping[str, str]) -> tuple[str, Path]:
     return value, token
 
 
-def _gateway_models(models: Optional[Path], url: str, token: Path) -> dict:
+def _gateway_models(models: Optional[Path], url: str, token: Path, selected_provider=None) -> dict:
     try:
         data = yaml.safe_load(models.read_text(encoding="utf-8")) if models else {}
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
@@ -239,7 +242,11 @@ def _gateway_models(models: Optional[Path], url: str, token: Path) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("providers", {}), dict):
         raise HostedProfileError(f"{MODELS_FILE_ENV} must contain a providers mapping")
     providers = data.setdefault("providers", {})
-    for name in ("anthropic", "openai-codex"):
+    names = {"anthropic", "openai-codex"}
+    if selected_provider:
+        names.update(providers)
+        names.add(selected_provider)
+    for name in names:
         source = providers.get(name)
         if source is None:
             source = {}
@@ -260,6 +267,7 @@ def _gateway_models(models: Optional[Path], url: str, token: Path) -> dict:
                     key: value
                     for key, value in model.items()
                     if key not in ("baseUrl", "headers", "remoteCompaction")
+                    and (not selected_provider or key not in ("requestModelId", "compactionModel"))
                 }
                 for model in source["models"]
             ]
@@ -275,7 +283,8 @@ def _gateway_models(models: Optional[Path], url: str, token: Path) -> dict:
                 model: {
                     key: value
                     for key, value in override.items()
-                    if key not in ("headers", "remoteCompaction")
+                    if key not in ("baseUrl", "headers", "remoteCompaction")
+                    and (not selected_provider or key not in ("requestModelId", "compactionModel"))
                 }
                 for model, override in overrides.items()
             }
@@ -299,18 +308,31 @@ def hosted_profile(
     parent: Optional[Path] = None,
     prefix: str = "omp-agent-",
     require_gateway: bool = False,
+    gateway_model: Optional[str] = None,
+    gateway_effort: Optional[str] = None,
 ) -> Iterator[HostedProfile]:
     """Yield a temporary agent directory and the usage directory; remove it on exit.
 
     ``models_mount`` allows the optional models file in a sibling mount. Gateway
     mode is selected when either gateway input is present, and requires both.
-    ``require_gateway`` refuses legacy authentication when neither is present.
+    ``require_gateway`` requires a concrete ``gateway_model`` and ``gateway_effort``.
     """
     source = os.environ if env is None else env
     refuse_ambient_credentials(source)
     gateway = GATEWAY_URL_ENV in source or GATEWAY_TOKEN_FILE_ENV in source
     if require_gateway and not gateway:
         raise HostedProfileError("a gateway URL and token file are required")
+    if require_gateway:
+        if (
+            not isinstance(gateway_model, str)
+            or "/" not in gateway_model
+            or not all(gateway_model.split("/", 1))
+            or not isinstance(gateway_effort, str)
+            or not gateway_effort
+        ):
+            raise HostedProfileError("a concrete gateway model and effort are required")
+    elif gateway_model is not None or gateway_effort is not None:
+        raise HostedProfileError("gateway model and effort require gateway mode")
     if gateway:
         # omp inherits the real process environment even when the profile was
         # constructed from an explicit mapping.
@@ -323,7 +345,13 @@ def hosted_profile(
         auth = auth_file_from_env(source, mount=mount)
     models = models_file_from_env(source, mount=mount, models_mount=models_mount)
     session_dir = usage_dir_from_env(source)
-    merged = _gateway_models(models, url, token) if gateway else None
+    merged = (
+        _gateway_models(
+            models, url, token, gateway_model.split("/", 1)[0] if require_gateway else None
+        )
+        if gateway
+        else None
+    )
     with tempfile.TemporaryDirectory(prefix=prefix, dir=parent) as directory:
         agent_dir = Path(directory)
         if auth is not None:
@@ -332,4 +360,18 @@ def hosted_profile(
             (agent_dir / MODELS_FILE_NAME).write_text(yaml.safe_dump(merged), encoding="utf-8")
         elif models is not None:
             (agent_dir / MODELS_FILE_NAME).symlink_to(models)
-        yield HostedProfile(agent_dir=agent_dir, session_dir=session_dir)
+        if require_gateway:
+            (agent_dir / "ember-required-gateway.yml").write_text(
+                "retry:\n  modelFallback: false\ncontextPromotion:\n  enabled: false\n"
+                "features:\n  unexpectedStopDetection: none\nproviders:\n  cacheWarming: 'off'\n"
+                "compaction:\n  enabled: false\n  midTurnEnabled: false\n  idleEnabled: false\n"
+                "  experimentalContextManagement: false\n",
+                encoding="utf-8",
+            )
+        yield HostedProfile(
+            agent_dir=agent_dir,
+            session_dir=session_dir,
+            gateway_model=gateway_model,
+            gateway_effort=gateway_effort,
+            gateway_config=agent_dir / "ember-required-gateway.yml" if require_gateway else None,
+        )

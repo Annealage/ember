@@ -537,6 +537,7 @@ class OmpSession:
         resume: Optional[str] = None,
         strict_resume: bool = False,
         strict_profile: bool = False,
+        gateway_config=None,
         on_session_file=None,
         turn: int = 0,
         login_command: Optional[str] = None,
@@ -573,6 +574,13 @@ class OmpSession:
         self._model = model
         self._model_role = model_role
         self._strict_profile = strict_profile
+        self._gateway_config = gateway_config
+        if (
+            agent_dir
+            and (Path(agent_dir) / "ember-required-gateway.yml").is_file()
+            and gateway_config is None
+        ):
+            raise ValueError("required gateway profiles must be passed as omp_hosted_profile")
         # exactly today's keywords otherwise.
         self._instructions = instructions or None
         if instructions_mode not in ("append", "replace"):
@@ -1450,6 +1458,11 @@ class OmpSession:
                     "--no-extensions",
                     *overlay_args,
                     *system_args,
+                    *(
+                        ("--config", str(self._gateway_config), "--offline", "--no-title")
+                        if self._gateway_config
+                        else ()
+                    ),
                     *(("--thinking", self._thinking) if self._thinking else ()),
                 ),
             )
@@ -2492,7 +2505,8 @@ class OmpSession:
         the context is large enough to be worth compacting. Any later turn cancels it."""
         self._cancel_idle_compaction()
         if (
-            self._closing
+            self._gateway_config is not None
+            or self._closing
             or self._loop is None
             or self._status != AGENT_READY
             or self._context_tokens is None

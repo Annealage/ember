@@ -1761,6 +1761,7 @@ def _assistant(usage=None, response_id=None, **extra):
         message["responseId"] = response_id
     return message
 
+
 @pytest.mark.asyncio
 async def test_assistant_stop_and_missing_usage_are_not_fabricated():
     session, fake, recorder, broker = await _started_session()
@@ -3438,6 +3439,22 @@ async def test_a_large_context_left_idle_is_compacted_and_the_new_fill_is_report
                 break
         await asyncio.sleep(0.15)
         assert fake.compact_calls == 1  # once per idle period, not on a loop
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_required_gateway_does_not_compact_idle_context(tmp_path):
+    session, fake, recorder, _ = await _started_session(
+        idle_compact_tokens=100000,
+        idle_compact_after=0.05,
+        gateway_config=tmp_path / "gateway.yml",
+    )
+    try:
+        _big_context(fake)
+        await _finish_turn(session, fake, recorder)
+        await asyncio.sleep(0.15)
+        assert fake.compact_calls == 0
     finally:
         await session.close()
 

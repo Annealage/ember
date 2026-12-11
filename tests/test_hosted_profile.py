@@ -214,6 +214,30 @@ def test_gateway_merges_models_and_reads_token_at_command_execution(tmp_path, ga
     assert not profile.agent_dir.exists()
 
 
+def test_required_gateway_routes_configured_providers(tmp_path, gateway):
+    mount, _, _, env = gateway
+    models = mount / "models.yml"
+    models.write_text(
+        "providers:\n"
+        "  titan:\n    baseUrl: http://direct:8080\n    auth: none\n"
+        "    models:\n      - id: local\n        requestModelId: substituted\n"
+        "  other:\n    baseUrl: http://other:8080\n"
+    )
+    with hosted_profile(
+        {**env, MODELS_FILE_ENV: str(models)},
+        mount=mount,
+        parent=tmp_path,
+        require_gateway=True,
+        gateway_model="titan/local",
+        gateway_effort="high",
+    ) as profile:
+        config = yaml.safe_load((profile.agent_dir / "models.yml").read_text())
+        for provider in config["providers"].values():
+            assert provider["baseUrl"] == env[GATEWAY_URL_ENV]
+            assert provider["transport"] == "pi-native"
+        assert "requestModelId" not in config["providers"]["titan"]["models"][0]
+
+
 @pytest.mark.parametrize(
     "url",
     [

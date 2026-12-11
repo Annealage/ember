@@ -34,6 +34,7 @@ pytestmark = [
     [
         ("anthropic", "claude-sonnet-custom", "anthropic-messages"),
         ("openai-codex", "gpt-6-custom", "openai-codex-responses"),
+        ("titan", "local-custom", "openai-completions"),
     ],
 )
 async def test_custom_gateway_model_uses_scoped_token(
@@ -151,7 +152,14 @@ async def test_custom_gateway_model_uses_scoped_token(
             "ANNEALAGE_USAGE_DIR": str(usage),
             "ANNEALAGE_OMP_MODELS_FILE": str(models),
         }
-        with hosted_profile(env, models_mount=models_dir, parent=tmp_path) as profile:
+        with hosted_profile(
+            env,
+            models_mount=models_dir,
+            parent=tmp_path,
+            require_gateway=True,
+            gateway_model=f"{provider}/{model}",
+            gateway_effort="high",
+        ) as profile:
             catalogue = await asyncio.to_thread(
                 subprocess.run,
                 ["omp", "models", "--json", "--no-extensions"],
@@ -170,15 +178,45 @@ async def test_custom_gateway_model_uses_scoped_token(
             assert row["input"] == ["text", "image"]
             assert row["contextWindow"] == 200000
             assert row["maxTokens"] == 2048
+            with pytest.raises(ValueError, match="does not match"):
+                await run_prompt(
+                    "hello",
+                    **make_args(
+                        project,
+                        model=f"{provider}/different",
+                        thinking="high",
+                        omp_hosted_profile=profile,
+                    ),
+                )
+            with pytest.raises(ValueError, match="does not match"):
+                await run_prompt(
+                    "hello",
+                    **make_args(
+                        project,
+                        model=f"{provider}/{model}",
+                        thinking="low",
+                        omp_hosted_profile=profile,
+                    ),
+                )
+            bypass = await run_prompt(
+                "hello",
+                **make_args(
+                    project,
+                    model=f"{provider}/{model}",
+                    thinking="high",
+                    omp_agent_dir=profile.agent_dir,
+                    omp_session_dir=profile.session_dir,
+                ),
+            )
+            assert "required gateway profiles must be passed" in bypass.error
+            assert received == []
             result = await run_prompt(
                 "hello",
                 **make_args(
                     project,
                     model="%s/%s" % (provider, model),
-                    omp_agent_dir=str(profile.agent_dir),
-                    omp_session_dir=str(profile.session_dir),
+                    omp_hosted_profile=profile,
                     thinking="high",
-                    omp_strict_profile=True,
                     on_runtime=runtimes.append,
                     timeout=30,
                 ),
