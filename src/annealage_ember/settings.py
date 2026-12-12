@@ -287,6 +287,18 @@ _AGENT_KEYS = (
         section=AGENT_SECTION,
     ),
     Key(
+        name="omp_compaction_summary_model",
+        type_name="str or null",
+        default=None,
+        layers=(USER, PROJECT),
+        effect="restart",
+        label="OMP summary model for cold compaction",
+        description="Writes the idle compaction summary when the prompt cache is cold or unknown. Empty leaves OMP's choice.",
+        py_type=str,
+        nullable=True,
+        section=AGENT_SECTION,
+    ),
+    Key(
         name="omp_base_url",
         type_name="str or null",
         default=None,

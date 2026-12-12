@@ -202,6 +202,9 @@ class FakeRpcClient:
     def on_auto_compaction_start(self, listener):
         self._listeners["auto_compaction_start"] = listener
 
+    def on_auto_compaction_end(self, listener):
+        self._listeners["auto_compaction_end"] = listener
+
     def on_unknown_notification(self, listener):
         self._listeners["unknown_notification"] = listener
 
@@ -2158,6 +2161,7 @@ def _omp_launch(tmp_path, recorder, *, resumed, base_url, effort=None, threshold
             "omp_base_url": base_url,
             "omp_api_key": None,
             "omp_compaction_threshold_tokens": threshold,
+            "omp_compaction_summary_model": None,
             "approval_timeout": 300,
         },
         mcp_host="127.0.0.1",
@@ -4177,6 +4181,7 @@ def _hook_launch(tmp_path, swap_product, backend="omp", **hooks):
             "omp_base_url": "http://127.0.0.1:11434/v1",
             "omp_api_key": None,
             "omp_compaction_threshold_tokens": 0,
+            "omp_compaction_summary_model": None,
             "approval_timeout": 300,
             "permission_mode": "default",
         },
