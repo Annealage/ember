@@ -115,6 +115,9 @@ class FakeRpcClient:
         self.compact_calls = 0
         self.compact_hook = None
         self.compact_error = None
+        # get_messages(): omp's history (wire dicts) and the error it raises.
+        self.messages = []
+        self.messages_error = None
 
     def start(self):
         self.started = True
@@ -122,6 +125,11 @@ class FakeRpcClient:
 
     def stop(self):
         self.stopped = True
+
+    def get_messages(self):
+        if self.messages_error is not None:
+            raise self.messages_error
+        return tuple(self.messages)
 
     def get_state(self):
         return SimpleNamespace(
@@ -2162,6 +2170,7 @@ def _omp_launch(tmp_path, recorder, *, resumed, base_url, effort=None, threshold
             "omp_api_key": None,
             "omp_compaction_threshold_tokens": threshold,
             "omp_compaction_summary_model": None,
+            "omp_compaction_cold_minutes": 15,
             "approval_timeout": 300,
         },
         mcp_host="127.0.0.1",
@@ -4182,6 +4191,7 @@ def _hook_launch(tmp_path, swap_product, backend="omp", **hooks):
             "omp_api_key": None,
             "omp_compaction_threshold_tokens": 0,
             "omp_compaction_summary_model": None,
+            "omp_compaction_cold_minutes": 15,
             "approval_timeout": 300,
             "permission_mode": "default",
         },

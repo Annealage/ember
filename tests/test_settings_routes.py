@@ -197,6 +197,7 @@ async def test_get_lays_out_the_window_from_each_keys_own_section(make_client):
                 "backend",
                 "omp_compaction_threshold_tokens",
                 "omp_compaction_summary_model",
+                "omp_compaction_cold_minutes",
             ],
         },
         {"title": "Viewer", "keys": ["units", "tool_cards_collapsed"]},

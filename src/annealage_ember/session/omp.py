@@ -85,25 +85,37 @@ stop, and with a 600 second wait taken per thread through
 ``LeanRpcClient.extended_timeout``. ``compact`` is in the lean client's send-gate commands, so
 a hosted session's revocation check applies at the write as it does for a prompt. A refusal
 from omp ("Nothing to compact (session too small)", under about 20k tokens) is logged and
-leaves the session ready, and the clock only restarts at the next turn end. Only a turn that
-ended in this process arms it: a resumed conversation's cache has already lapsed.
+leaves the session ready, and the clock only restarts at the next turn end.
 
-**Compaction route.** With ``compaction_summary_model`` set, an idle compaction picks a text
-summary route from omp's prompt cache status before it writes ``compact``: ``warm`` runs a
-handoff on the session provider, which reads the cached prefix, and ``cold``, ``unknown`` or
-anything else runs a local summary with the configured model, so unknown is never taken as warm.
-It never selects provider-native compaction or snapcompact. omp 18.22.2 has no RPC command for
-either part (``compact`` takes only instructions, and omp's own method order is read from its
-settings at launch), so this needs an omp that answers ``get_prompt_cache_status`` with
-``compactRoutes`` and honours ``route`` and ``model`` on ``compact`` (the omp change is recorded
-in planning ticket CC-02). The session refuses to guess: when the status call fails, or the
-routes it lists lack the one chosen, nothing is compacted, the failure shows as a ``failed``
-compaction and the conversation is untouched. The selection runs inside the same barrier as the
-compaction, so input still queues behind it and a cancellation or close during it ends it as
-skipped. With the setting empty none of this runs and omp chooses as before. The threshold,
-mid-turn and overflow compactions run inside omp and do not pass through the route; the session
-only reports their end (``auto_compaction_end``) as one ``completed``, ``failed`` or ``skipped``
-``Compaction`` event, so a host that acts on a completed compaction sees each exactly once.
+**Cold compaction.** With ``compaction_summary_model`` set, a compaction this session starts
+(the idle one above, or the one at readiness below) is summarised by that model when the prompt
+cache is cold, and by omp's own choice otherwise. Cold means the last assistant message ended
+more than ``compaction_cold_after`` seconds ago (15 minutes by default). The age is wall-clock,
+from the ``completedAt`` (else ``timestamp``) millisecond epoch of the last assistant message in
+``get_messages``, so it survives a restart; no assistant message, an unreadable timestamp or a
+failed read is an unknown age and is treated as warm, because a summary by a different and
+usually smaller model is not worth taking on a guess. Only stock RPC is used: ``set_model`` to
+the summary model, ``compact``, then ``set_model`` and ``set_thinking_level`` back to what
+``get_state`` reported before. omp appends a ``model_change`` entry to the conversation for each
+switch, resets its provider session state on each and reapplies the model's default thinking
+level, hence the explicit restore. The method omp runs is still its own method order
+(``compaction.methodOrder``, read from settings at launch, with no RPC to change it); the switch
+only decides which model an LLM summary method uses. When the summary model's window is smaller
+than the history, omp splits the history into windows that each fit that model's input budget
+and folds them into one summary; only a single message larger than the budget is clamped, with a
+``[... N more characters truncated]`` marker, in the text sent for summary. The conversation is
+left untouched, and a ``failed`` compaction is reported, if the session model cannot be read, the
+summary model cannot be set or ``compact`` fails; the session model is restored in every case,
+and a restore that fails fails the session, as no prompt may run on the wrong model.
+
+**Compaction at readiness.** A session that becomes ready with a context of at least
+``idle_compact_tokens`` (a resumed conversation) and a summary model set reads the age at once:
+a cold one is compacted before the first prompt, behind the same barrier, so the first prompt does
+not pay a cold read of the whole history; a warm one is left to the idle clock. Without a summary
+model nothing changes: the idle clock alone arms it. The threshold, mid-turn and overflow
+compactions run inside omp and do not pass through any of this; the session only reports their
+end (``auto_compaction_end``) as one ``completed``, ``failed`` or ``skipped`` ``Compaction``
+event, so a host that acts on a completed compaction sees each exactly once.
 
 **System prompt replacement.** ``instructions_mode='replace'`` (headless ``system_mode``)
 writes the instructions and the renamed-tools note to a file and passes omp ``--system-prompt
@@ -432,6 +444,8 @@ _CHILD_POLL_INTERVAL = 1.0
 #: RPC-driven omp never runs it; this session drives omp's ``compact`` command itself.
 IDLE_COMPACT_TOKENS = 100_000
 IDLE_COMPACT_AFTER = 8 * 60.0
+#: A conversation whose last assistant message is older than this has a cold prompt cache.
+COMPACT_COLD_AFTER = 15 * 60.0
 
 #: The built-in tools ``deferred_tools`` enables: the transport for ``xd://`` devices.
 _XD_TRANSPORT_TOOLS = ("read", "write")
@@ -474,10 +488,6 @@ _BASE_SETTINGS = {"mcp": {"enableProjectConfig": False}, "tools": {"intentTracin
 # outlasts ``RpcClient``'s 30-second default for ordinary requests.
 _COMPACT_REQUEST_TIMEOUT = 600.0
 _COMPACT_SETTLE_POLL = 5.0
-
-
-class _RouteUnavailable(RuntimeError):
-    """No text compaction route could be selected; nothing was compacted."""
 
 
 class OmpSession:
@@ -547,9 +557,10 @@ class OmpSession:
     ``idle_compact_tokens`` and ``idle_compact_after`` set the context size and
     idle time thresholds. While compaction runs, input waits behind it.
     A resumed conversation is eligible from readiness.
-    ``compaction_summary_model`` names the model that writes the summary when the prompt
-    cache is cold or unknown; empty (the default) leaves idle compaction as it was, with
-    omp choosing its own method. See the module docstring.
+    ``compaction_summary_model`` names the model that summarises a compaction this session
+    starts when the prompt cache is cold (the last assistant message is more than
+    ``compaction_cold_after`` seconds old); empty (the default) leaves compaction to omp
+    throughout. See the module docstring.
     """
 
     #: No positive steering capability is negotiated by the observed RPC API.
@@ -594,6 +605,7 @@ class OmpSession:
         idle_compact_tokens: int = IDLE_COMPACT_TOKENS,
         idle_compact_after: float = IDLE_COMPACT_AFTER,
         compaction_summary_model: str = "",
+        compaction_cold_after: float = COMPACT_COLD_AFTER,
     ):
         if (
             isinstance(compaction_threshold_tokens, bool)
@@ -605,6 +617,9 @@ class OmpSession:
         if not isinstance(compaction_summary_model, str):
             raise ValueError("compaction_summary_model must be a string")
         self._compaction_summary_model = compaction_summary_model.strip()
+        if not compaction_cold_after > 0:
+            raise ValueError("compaction_cold_after must be positive")
+        self._compaction_cold_after = compaction_cold_after
         # omp's own tools to leave enabled (``--tools``); none by default, which
         # is ``--no-tools``. They run inside omp, outside the broker.
         self._builtin_tools = tuple(builtin_tools)
@@ -1529,10 +1544,7 @@ class OmpSession:
         Reapply even an unchanged request: the launch argument is not a cache
         of the live model, particularly after a native conversation resume.
         """
-        if self._base_url:
-            provider, model_id = _provider_id(), model
-        else:
-            provider, _, model_id = model.partition("/")
+        provider, model_id = self._model_ref(model)
         try:
             await self._run_blocking(self._client.set_model, provider, model_id)
         except Exception as exc:
@@ -1812,6 +1824,12 @@ class OmpSession:
         # A fresh session has no idle turn to report. Hosts provide their own epoch.
         if self._external_idle or self._context_tokens is not None:
             self._arm_idle_compaction()
+        if (
+            self._compaction_summary_model
+            and self._context_tokens is not None
+            and self._context_tokens >= self._idle_compact_tokens
+        ):
+            self._compact_task = asyncio.ensure_future(self._run_idle_compaction(startup=True))
         self._start_profile_apply()
         # After READY, and not waited for: the list only feeds suggestions,
         # so a slow listing holds up neither the start nor what is sent once
@@ -2961,8 +2979,9 @@ class OmpSession:
             return
         self._compact_task = asyncio.ensure_future(self._run_idle_compaction())
 
-    async def _run_idle_compaction(self) -> None:
+    async def _run_idle_compaction(self, startup: bool = False) -> None:
         tokens = self._context_tokens
+        switch = None
         running = False
         outcome_reported = False
         try:
@@ -2986,23 +3005,30 @@ class OmpSession:
             if check is not None and check():
                 self._emit(Compaction("skipped", "Maintenance guard refused compaction", tokens))
                 return
-            route = None
-            if self._compaction_summary_model:
-                try:
-                    route = await self._run_blocking(self._select_compaction_route)
-                except _RouteUnavailable as exc:
+            cold = bool(self._compaction_summary_model) and await self._is_cold()
+            if startup and not cold:
+                return
+            if cold:
+                switch = self._model_snapshot(state)
+                if switch is None:
                     self._emit(
-                        Compaction("failed", "No text compaction route is available", tokens)
+                        Compaction("failed", "Session model unknown; not compacting", tokens)
                     )
-                    sys.stderr.write("warning: idle compaction not started: %s\n" % (exc,))
+                    return
+                try:
+                    await self._run_blocking(
+                        self._client.set_model, *self._model_ref(self._compaction_summary_model)
+                    )
+                except Exception as exc:
+                    self._emit(Compaction("failed", "Summary model unavailable", tokens))
+                    sys.stderr.write("warning: compaction summary model not set: %r\n" % (exc,))
                     return
             self._emit(
                 Compaction(
                     "running",
-                    "Idle compaction started"
-                    if route is None
-                    else "Idle compaction started (%s)"
-                    % ("handoff" if route[0] == "handoff" else "local summary"),
+                    "Idle compaction started (local summary)"
+                    if cold
+                    else "Idle compaction started",
                     tokens,
                 )
             )
@@ -3010,7 +3036,7 @@ class OmpSession:
             running = True
             try:
                 await asyncio.get_running_loop().run_in_executor(
-                    self._compact_executor, self._compact_call, check, route
+                    self._compact_executor, self._compact_call, check
                 )
             except RpcTimeoutError as exc:
                 # The response waiter timed out, not necessarily the native request.
@@ -3019,6 +3045,12 @@ class OmpSession:
                 sys.stderr.write("warning: idle compaction outcome unknown: %r\n" % (exc,))
                 await self._wait_for_compaction_settlement()
                 return
+            if switch is not None:
+                restored = await self._restore_session_model(switch)
+                switch = None
+                if not restored:
+                    outcome_reported = True
+                    return
             await self._emit_usage(await self._read_usage())
             self._emit(Compaction("completed", "Idle compaction completed", self._context_tokens))
             outcome_reported = True
@@ -3051,6 +3083,8 @@ class OmpSession:
             else:
                 sys.stderr.write("warning: idle compaction did not run: %r\n" % (exc,))
         finally:
+            if switch is not None and not self._closing:
+                await self._restore_session_model(switch)
             self._compact_task = None
             if not self._closing:
                 await self._send_next_queued()
@@ -3071,10 +3105,9 @@ class OmpSession:
                 sys.stderr.write("warning: cannot determine compaction state: %r\n" % (exc,))
             await asyncio.sleep(_COMPACT_SETTLE_POLL)
 
-    def _compact_call(self, check, route=None) -> None:
+    def _compact_call(self, check) -> None:
         """``compact`` on the compaction pool's thread: the send gate re-asks ``check`` at the write
-        (as for a prompt) and the wait is the compaction's own, not an ordinary request's. A
-        ``route`` is a text-summary selection (``_select_compaction_route``) sent with the request."""
+        (as for a prompt) and the wait is the compaction's own, not an ordinary request's."""
         client = self._client
         with contextlib.ExitStack() as stack:
             extended = getattr(client, "extended_timeout", None)
@@ -3083,30 +3116,54 @@ class OmpSession:
             gate = getattr(client, "send_gate", None)
             if check is not None and gate is not None:
                 stack.enter_context(gate(check))
-            if route is None:
-                client.compact()
-            else:
-                client._request("compact", route=route[0], model=route[1])
+            client.compact()
 
-    def _select_compaction_route(self) -> tuple:
-        """Choose the text summary route from omp's prompt cache status, on ``self._executor``.
+    def _model_ref(self, model: str) -> tuple:
+        """``(provider, model id)`` for ``set_model``: the bare id on this session's own provider
+        when ``omp_base_url`` pins one, else ``model`` split at its first ``/``."""
+        if self._base_url:
+            return _provider_id(), model
+        provider, _, model_id = model.partition("/")
+        return provider, model_id
 
-        A warm cache gets ``("handoff", None)``, a summary on the session's own provider that
-        reads the cached prefix. Cold, unknown and anything unrecognised get ``("local", model)``
-        with the configured summary model. The status also lists the routes omp can run, so an omp
-        that does not know ``route`` (and would ignore it and run its own method order, possibly
-        a provider-native one) is refused here, before any compaction request is written."""
+    @staticmethod
+    def _model_snapshot(state) -> Optional[tuple]:
+        """``(provider, model id, thinking level)`` omp reports as live, or ``None`` if it does not
+        name the model: a switch that cannot be undone is not made."""
+        model = getattr(state, "model", None)
+        provider = _nonempty_string(getattr(model, "provider", None))
+        model_id = _nonempty_string(getattr(model, "id", None))
+        if provider is None or model_id is None:
+            return None
+        return provider, model_id, _nonempty_string(getattr(state, "thinking_level", None))
+
+    async def _restore_session_model(self, saved: tuple) -> bool:
+        """Put the model and thinking level back after a summary-model switch. A failure fails the
+        session: the next prompt would otherwise run on the summary model."""
+        provider, model_id, thinking = saved
         try:
-            status = self._client._request("get_prompt_cache_status")
-        except RpcCommandError as exc:
-            raise _RouteUnavailable("omp does not report its prompt cache status") from exc
-        if not isinstance(status, dict):
-            status = {}
-        route = "handoff" if status.get("state") == "warm" else "local"
-        routes = status.get("compactRoutes")
-        if not isinstance(routes, list) or route not in routes:
-            raise _RouteUnavailable("omp cannot run the %s compaction route" % route)
-        return route, (self._compaction_summary_model if route == "local" else None)
+            await self._run_blocking(self._client.set_model, provider, model_id)
+            if thinking is not None:
+                await self._run_blocking(self._client.set_thinking_level, thinking)
+        except Exception as exc:
+            self._emit(
+                Compaction("failed", "Could not restore the session model", self._context_tokens)
+            )
+            if not self._closing:
+                self._fail(exc)
+            return False
+        return True
+
+    async def _is_cold(self) -> bool:
+        """Whether the last assistant message ended more than ``compaction_cold_after`` ago by the
+        wall clock. An age that cannot be read is not cold."""
+        try:
+            messages = await self._run_blocking(self._client.get_messages)
+        except Exception as exc:
+            sys.stderr.write("warning: could not read the conversation's age: %r\n" % (exc,))
+            return False
+        age = _assistant_age(messages, time.time())
+        return age is not None and age > self._compaction_cold_after
 
     # -- helpers -------------------------------------------------------------
 
@@ -3309,6 +3366,21 @@ def _error_view(stderr: str) -> dict:
         "fault_code": "provider_rate_limited",
         "retry_after_ms": wait_ms,
     }
+
+
+def _assistant_age(messages, now: float) -> Optional[float]:
+    """Seconds from the last assistant message's end (``completedAt``, else ``timestamp``; omp's
+    millisecond epoch) to ``now``, or ``None`` when there is none or it has no usable time. A
+    clock running behind the message gives 0, not a negative age."""
+    for message in reversed(tuple(messages)):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for key in ("completedAt", "timestamp"):
+            value = message.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                return max(0.0, now - value / 1000.0)
+        return None
+    return None
 
 
 def _token_count(value) -> Optional[int]:

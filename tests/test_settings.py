@@ -20,7 +20,7 @@ def _write(path, text):
 
 
 def test_setting_keys_and_keys_by_name_agree():
-    assert len(settings.SETTING_KEYS) == 14
+    assert len(settings.SETTING_KEYS) == 15
     assert set(settings.KEYS_BY_NAME) == {key.name for key in settings.SETTING_KEYS}
     assert all(settings.KEYS_BY_NAME[key.name] is key for key in settings.SETTING_KEYS)
 
@@ -338,6 +338,7 @@ def test_emitter_round_trips_every_value_type_in_the_table(tmp_path):
             "omp_api_key": "test-key-123",
             "omp_compaction_threshold_tokens": 25000,
             "omp_compaction_summary_model": "titan/qwen4-35b-single",
+            "omp_compaction_cold_minutes": 30,
         },
     )
 
@@ -364,6 +365,7 @@ def test_emitter_round_trips_every_value_type_in_the_table(tmp_path):
     assert project_mapping["omp_api_key"] == "test-key-123"
     assert project_mapping["omp_compaction_threshold_tokens"] == 25000
     assert project_mapping["omp_compaction_summary_model"] == "titan/qwen4-35b-single"
+    assert project_mapping["omp_compaction_cold_minutes"] == 30
 
     for key in settings.SETTING_KEYS:
         assert resolved.provenance(key.name) in (settings.USER, settings.PROJECT)
