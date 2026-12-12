@@ -375,9 +375,10 @@ async def test_headless_compaction_threshold_reaches_omp_overlay(omp_client, tmp
         "go", **make_args(tmp_path, omp_compaction_threshold_tokens=threshold)
     )
     assert result.error is None
-    assert overlays[0].get("compaction") == (
-        {"thresholdTokens": threshold, "modelThresholdsEnabled": False} if threshold else None
-    )
+    expected = {"methodOrder": ["remote", "soft"], "experimentalContextManagement": False}
+    if threshold:
+        expected.update(thresholdTokens=threshold, modelThresholdsEnabled=False)
+    assert overlays[0]["compaction"] == expected
 
 
 @pytest.mark.parametrize("threshold", [-1, True, 1.5, "350000", None])
