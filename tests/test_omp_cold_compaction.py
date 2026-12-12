@@ -156,22 +156,22 @@ async def test_the_age_is_the_last_assistant_message_not_a_later_user_message():
         [_assistant(0, timestamp=None)],
     ],
 )
-async def test_an_unknown_age_is_not_cold(history):
+async def test_an_unknown_age_is_cold(history):
     session, fake, recorder, _ = await _session(base_url=None)
     fake.messages = history
     try:
         await _idle_compaction(session, fake, recorder)
-        assert fake.calls == [("compact",)]
+        assert fake.calls[0] == ("set_model", "titan", "qwen4-35b-single")
     finally:
         await session.close()
 
 
-async def test_a_conversation_that_cannot_be_read_is_not_cold():
+async def test_a_conversation_that_cannot_be_read_is_cold():
     session, fake, recorder, _ = await _session(base_url=None)
     fake.messages_error = RuntimeError("busy")
     try:
         await _idle_compaction(session, fake, recorder)
-        assert fake.calls == [("compact",)]
+        assert fake.calls[0] == ("set_model", "titan", "qwen4-35b-single")
     finally:
         await session.close()
 

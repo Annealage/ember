@@ -93,8 +93,8 @@ cache is cold, and by omp's own choice otherwise. Cold means the last assistant 
 more than ``compaction_cold_after`` seconds ago (15 minutes by default). The age is wall-clock,
 from the ``completedAt`` (else ``timestamp``) millisecond epoch of the last assistant message in
 ``get_messages``, so it survives a restart; no assistant message, an unreadable timestamp or a
-failed read is an unknown age and is treated as warm, because a summary by a different and
-usually smaller model is not worth taking on a guess. Only stock RPC is used: ``set_model`` to
+failed read is an unknown age and is treated as cold, so the fallback is the cheaper summary
+model, never an unexpected bill on the session's own provider. Only stock RPC is used: ``set_model`` to
 the summary model, ``compact``, then ``set_model`` and ``set_thinking_level`` back to what
 ``get_state`` reported before. omp appends a ``model_change`` entry to the conversation for each
 switch, resets its provider session state on each and reapplies the model's default thinking
@@ -3156,14 +3156,14 @@ class OmpSession:
 
     async def _is_cold(self) -> bool:
         """Whether the last assistant message ended more than ``compaction_cold_after`` ago by the
-        wall clock. An age that cannot be read is not cold."""
+        wall clock. An age that cannot be read is cold: the fallback is the summary model."""
         try:
             messages = await self._run_blocking(self._client.get_messages)
         except Exception as exc:
             sys.stderr.write("warning: could not read the conversation's age: %r\n" % (exc,))
-            return False
+            return True
         age = _assistant_age(messages, time.time())
-        return age is not None and age > self._compaction_cold_after
+        return age is None or age > self._compaction_cold_after
 
     # -- helpers -------------------------------------------------------------
 
