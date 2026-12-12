@@ -404,6 +404,29 @@ async def test_an_orphaned_agent_a_killed_server_left_is_ended_not_an_obstacle(t
             orphan.kill()
 
 
+async def test_an_orphan_is_ended_although_its_recorded_command_line_differs(tmp_path):
+    # A child's /proc cmdline is empty for a moment after exec, so the recorded one can differ
+    # from the one the successor reads. The start time is what identifies the process.
+    orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        first = agent_lock.AgentLock(tmp_path)
+        first.acquire()
+        first.record_agent(orphan.pid)
+        record = json.loads((tmp_path / "agent.lock").read_text())
+        first.release()
+        record["agent"]["cmd"] = ""
+        (tmp_path / "agent.lock").write_text(json.dumps(record))
+
+        successor = agent_lock.AgentLock(tmp_path)
+        successor.acquire()
+        assert successor.reaped == orphan.pid
+        assert orphan.wait(timeout=10) is not None
+        successor.release()
+    finally:
+        if orphan.poll() is None:
+            orphan.kill()
+
+
 async def test_a_recorded_agent_pid_that_is_now_some_other_process_is_left_alone(tmp_path):
     bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:

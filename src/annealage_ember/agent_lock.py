@@ -9,7 +9,7 @@ An exclusive ``flock`` on the file is the lock. It belongs to the open file
 description, so it is released the moment its holder dies however it died (a
 SIGKILL after a stop timeout included): a leftover lock file never blocks
 anything. What a SIGKILLed server can leave behind is its agent child, so the
-holder records its pid, kernel start time and command line. A successor stops
+holder records its pid and kernel start time (and its command line, for diagnosis). A successor stops
 the matching process, including its process group when it is a dedicated group,
 before opening another agent. Failed termination leaves the record intact and
 the claim retryable. A reused pid is left alone.
@@ -53,9 +53,10 @@ class AgentRecoveryError(Exception):
 
 
 def _identity(pid: int) -> Optional[dict]:
-    """``{"pid", "start", "cmd"}`` for a live process, or ``None``: its kernel
-    start time (clock ticks since boot) is what tells it from a later process
-    that got the same pid."""
+    """``{"pid", "start", "cmd"}`` for a live process, or ``None``. The kernel start time
+    (clock ticks since boot) is what tells it from a later process that got the same pid;
+    ``cmd`` is for diagnosis only, because it is empty between a child's exec and the
+    kernel filling in its arguments, and an exec changes it for the same process."""
     try:
         with open("/proc/%d/stat" % pid, "rb") as stat:
             raw = stat.read().decode("utf-8", "replace")
@@ -99,7 +100,7 @@ def _end_process(agent: dict) -> bool:
         if group:
             return _group_alive(pgid)
         live = _identity(pid)
-        return live is not None and live["start"] == agent["start"] and live["cmd"] == agent["cmd"]
+        return live is not None and live["start"] == agent["start"]
 
     signalled = False
     for sig, wait in ((signal.SIGTERM, ORPHAN_GRACE), (signal.SIGKILL, 1.0)):
@@ -159,11 +160,7 @@ class AgentLock:
                 old_boot = agent.get("boot")
                 same_boot = not old_boot or not current_boot or old_boot == current_boot
                 live = _identity(agent["pid"]) if same_boot else None
-                same = (
-                    live is not None
-                    and live["start"] == agent.get("start")
-                    and live["cmd"] == agent.get("cmd")
-                )
+                same = live is not None and live["start"] == agent.get("start")
                 # A dedicated group can outlive its leader. A reused live
                 # leader, however, is never evidence of the old group.
                 orphaned_group = (
@@ -171,7 +168,6 @@ class AgentLock:
                     and live is None
                     and agent.get("pgid") == agent["pid"]
                     and isinstance(agent.get("start"), int)
-                    and isinstance(agent.get("cmd"), str)
                 )
                 if (same or orphaned_group) and _end_process(agent):
                     self.reaped = agent["pid"]
