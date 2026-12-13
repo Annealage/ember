@@ -47,6 +47,7 @@ import { discardDocument, startUploadAction, uploadDocument, uploadImage } from 
 import { toast } from "./ui.js";
 import { appUrl } from "./url.js";
 import { renderMarkdown } from "./markdown.js";
+import { buildFormCard, parseForm } from "./form.js";
 import { whoami, withToken } from "./ws.js";
 
 // The three image types the upload route accepts (files.py's
@@ -133,6 +134,15 @@ const OUTCOME_TEXT = Object.freeze({
 // The outcomes that mean a person clicked something, as opposed to the request
 // running out of time or of viewers.
 const HUMAN_DECISIONS = new Set(["allow", "allow_always", "deny"]);
+
+// How a form's end reads in a toast, for the ends nobody chose by submitting.
+const FORM_OUTCOME_TEXT = Object.freeze({
+  cancelled: "was cancelled",
+  timeout: "timed out, and the agent took its preselected answers",
+  omp_cancelled: "was withdrawn by the agent",
+  shutdown: "was closed when the agent stopped",
+  failed: "could not be delivered to the agent",
+});
 
 const renderModelText = renderMarkdown;
 
@@ -1899,6 +1909,11 @@ export function initChat({
       (p) => p.request_id === event.request_id,
     );
     if (!req) return;
+    if (req.kind === "form") {
+      const said = FORM_OUTCOME_TEXT[event.outcome];
+      if (said && !(req.submitted === "cancel" && event.outcome === "cancelled")) toast("The question " + said, false);
+      return;
+    }
     const what = OUTCOME_TEXT[event.outcome] || ("ended as " + event.outcome);
     const tool = toolLabelOf(describeTool, req.tool, req.input);
     if (req.submitted && req.submitted !== event.outcome) {
@@ -1908,10 +1923,74 @@ export function initChat({
     }
   }
 
+  // A form the agent asked (omp's ask tool). The card is built once from the agent's HTML
+  // (form.js reads it into a model and draws it with createElement), and a render after
+  // that only moves its in-flight state, so what the human has typed is never redrawn.
+  function renderFormRow(req) {
+    let rec = pendingEls.get(req.request_id);
+    if (!rec) {
+      const card = document.createElement("div");
+      card.className = "permcard askcard";
+      card.dataset.requestId = req.request_id;
+      const head = document.createElement("div");
+      head.className = "askhead";
+      head.textContent = "The agent is asking";
+      card.appendChild(head);
+      let form = null;
+      try {
+        form = buildFormCard(parseForm(req.html), {
+          onSubmit: (data) => sendFormAnswer(req.request_id, { data }),
+          onCancel: () => sendFormAnswer(req.request_id, { cancelled: true }),
+          uid: req.request_id,
+        });
+        card.appendChild(form.el);
+      } catch (err) {
+        const note = document.createElement("div");
+        note.className = "fstatus";
+        note.textContent = "This form could not be shown.";
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "danger";
+        cancel.textContent = "Cancel";
+        cancel.addEventListener("click", () => sendFormAnswer(req.request_id, { cancelled: true }));
+        card.appendChild(note);
+        card.appendChild(cancel);
+      }
+      const timeEl = buildFeedTime();
+      card.appendChild(timeEl);
+      rec = { card, form, timeEl, sent: false };
+      pendingEls.set(req.request_id, rec);
+      chatPendingEl.appendChild(card);
+    }
+    setFeedTime(rec.timeEl, req.at);
+    const sent = !!req.submitted;
+    if (rec.form && rec.sent !== sent) {
+      rec.sent = sent;
+      rec.form.setBusy(sent);
+      rec.form.setStatus(sent ? "Sent\u2026" : "");
+    }
+    rec.card.classList.toggle("submitted", sent);
+  }
+
+  // A frame that never left (the connection is down) answered nothing, so the form stays
+  // answerable. The form is not removed here: form_resolved retires it, and says whether
+  // this answer or another view's (or omp's timeout) closed it.
+  function sendFormAnswer(requestId, answer) {
+    if (!send({ type: "form_answer", request_id: requestId, ...answer })) {
+      toast("Not sent: the connection to the server is down. Try again once it is back.", false);
+      return;
+    }
+    store.markChatPermissionSubmitted(requestId, answer.cancelled ? "cancel" : "submit");
+  }
+
   function renderPending(chat) {
     const seen = new Set();
     chat.pending.forEach((req) => {
       seen.add(req.request_id);
+      if (req.kind === "form") {
+        renderFormRow(req);
+        return;
+      }
       let rec = pendingEls.get(req.request_id);
       if (!rec) {
         rec = buildPermissionCard(req);
@@ -2927,6 +3006,12 @@ export function initChat({
             + (ACTION_OUTCOME[event.outcome] || event.outcome));
         }
         break;
+      case "form_request":
+        if (meta.history && (olderHistory
+            || (!activeHistoryPermissions.has(event.request_id) && !(meta.seq > meta.through)))) break;
+        store.addChatFormRequest(event.request_id, event.html, event.timeout_ms ?? null, event.at ?? null);
+        break;
+      case "form_resolved":
       case "permission_resolved":
         if (olderHistory) break;
         if (!replayed) reportResolution(event);

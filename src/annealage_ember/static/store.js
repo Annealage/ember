@@ -905,6 +905,28 @@ function markChatPermissionSubmitted(requestId, decision) {
   }, ["chat"]);
 }
 
+// Adds a form_request to the pending list (a form shares the list with permission
+// requests, so it counts as the pane waiting, is retired by removeChatPermissionRequest
+// and is marked in flight by markChatPermissionSubmitted) unless its request_id is
+// already there. `html` is the agent's markup: it is parsed by form.js, never injected.
+function addChatFormRequest(requestId, html, timeoutMs = null, at = null) {
+  commit(() => {
+    const chat = state.chat;
+    if (chat.pending.some((p) => p.request_id === requestId)) return;
+    const entry = Object.freeze({
+      request_id: requestId,
+      kind: "form",
+      html: String(html),
+      timeout_ms: Number.isInteger(timeoutMs) ? timeoutMs : null,
+      at: stampOf(at),
+    });
+    state = {
+      ...state,
+      chat: Object.freeze({ ...chat, pending: Object.freeze([...chat.pending, entry]) }),
+    };
+  }, ["chat"]);
+}
+
 function removeChatPermissionRequest(requestId) {
   commit(() => {
     const chat = state.chat;
@@ -1183,6 +1205,7 @@ export const store = Object.freeze({
   clearChatFailedUserTurns,
   setChatClosed,
   addChatPermissionRequest,
+  addChatFormRequest,
   markChatPermissionSubmitted,
   clearChatPermissionSubmitted,
   clearChatPending,
