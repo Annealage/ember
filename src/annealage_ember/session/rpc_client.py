@@ -59,8 +59,8 @@ from omp_rpc.client import RpcProcessExitError, _clone_json_object
 from .. import observability
 
 #: The omp-rpc commit this was written against (CI's install line in test.yml; the package lives
-#: at ``sdk/python/omp-rpc`` of the oh-my-pi repo, tag v18.20.2).
-PINNED_OMP_RPC = "7c49c11aa5bbaf3f418406583096168ad5b8c6dc"
+#: at ``sdk/python/omp-rpc`` of the oh-my-pi repo, the v19.7.0 release commit).
+PINNED_OMP_RPC = "3f8bb10314a384db288cd724e52bcb93b590217c"
 
 #: The notification type this client does not archive.
 UNARCHIVED_EVENT = "message_update"
