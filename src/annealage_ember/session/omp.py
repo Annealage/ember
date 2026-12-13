@@ -2804,7 +2804,11 @@ class OmpSession:
                 state = await self._run_blocking(self._client.get_state)
             figures = getattr(state, "context_usage", None)
             if figures is not None:
-                context = context_figures(figures.tokens, figures.context_window)
+                # The window shown is where this session compacts, not the model's own.
+                window = figures.context_window
+                if self._compaction_threshold_tokens and isinstance(window, int):
+                    window = min(window, self._compaction_threshold_tokens)
+                context = context_figures(figures.tokens, window)
             self._context_tokens = context["used_tokens"] if context is not None else None
         except Exception as exc:
             self._context_tokens = None

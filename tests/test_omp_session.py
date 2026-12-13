@@ -2122,6 +2122,22 @@ async def test_usage_is_the_whole_conversation_s_from_the_start_of_a_resume_thro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "threshold, window", [(0, 1_000_000), (350_000, 350_000), (2_000_000, 1_000_000)]
+)
+async def test_context_window_is_the_compaction_threshold_when_it_is_lower(threshold, window):
+    session, fake, recorder, _ = await _started_session()
+    try:
+        session._compaction_threshold_tokens = threshold
+        fake.context_usage = SimpleNamespace(tokens=38053, context_window=1_000_000, percent=3.8)
+        await session._emit_usage(await session._read_usage())
+        usage = [e for e in recorder.all if isinstance(e, Usage)][-1]
+        assert usage.context == {"used_tokens": 38053, "window_tokens": window}
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_unknown_usage_replaces_an_old_context_snapshot(monkeypatch):
     session, fake, recorder, _ = await _started_session()
     try:
