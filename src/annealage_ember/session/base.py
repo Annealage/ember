@@ -23,8 +23,9 @@ test with no event log and no registry in play at all, and what will let
 from __future__ import annotations
 
 import dataclasses
+import math
 import time
-from typing import ClassVar, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, ClassVar, Dict, Optional, Protocol, Tuple, runtime_checkable
 
 # session.agent values for the hello frame (plan section 3.3): the SDK
 # client is not yet constructed, is constructed and answering, or failed
@@ -323,6 +324,87 @@ class PermissionResolved(AgentEvent):
     """
 
     kind: ClassVar[str] = "permission_resolved"
+    request_id: str
+    outcome: str
+    viewer: Optional[str] = None
+    by: Optional[str] = None
+
+
+def check_form_data(data: Any) -> Dict[str, Any]:
+    """The submitted values of a form as omp takes them, or ``ValueError``.
+
+    A mapping of control name to a string, a boolean, a finite number or a
+    list of strings. Returned as a new dict, so what is sent is what was
+    checked. omp itself refuses names the form does not have and values of
+    the wrong shape for their control; this only keeps what could not be
+    carried over JSON, or is not a form value at all, from being written.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("form data must be an object of control names to values")
+    checked: Dict[str, Any] = {}
+    for name, value in data.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("form data names must be non-empty strings")
+        if isinstance(value, bool) or isinstance(value, str):
+            checked[name] = value
+        elif isinstance(value, (int, float)):
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("form field %r must be a finite number" % (name,))
+            checked[name] = value
+        elif isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+            checked[name] = list(value)
+        else:
+            raise ValueError(
+                "form field %r must be a string, a boolean, a number or a list of strings" % (name,)
+            )
+    return checked
+
+
+#: How a form ended (``FormResolved.outcome``): the human's own ``submitted``
+#: or ``cancelled``; omp ended it itself, by its ``timeout`` (which submits the
+#: form's preselected values on its side) or by an abort (``omp_cancelled``); the
+#: session went down (``shutdown``); or the answer could not be delivered
+#: (``failed``).
+FORM_SUBMITTED = "submitted"
+FORM_CANCELLED = "cancelled"
+FORM_TIMEOUT = "timeout"
+FORM_OMP_CANCELLED = "omp_cancelled"
+FORM_SHUTDOWN = "shutdown"
+FORM_FAILED = "failed"
+
+
+@dataclasses.dataclass(frozen=True)
+class FormRequest(AgentEvent):
+    """The agent's ``ask`` tool is waiting on the human to fill in a form.
+
+    ``html`` is the agent's own markup, a ``<form>`` that may carry text
+    around its controls. It is data, not something to inject: the page parses
+    it and draws only the controls and text it recognises. ``timeout_ms`` is
+    how long omp waits before it submits the form's preselected values itself,
+    absent when it waits for ever.
+    """
+
+    kind: ClassVar[str] = "form_request"
+    request_id: str
+    html: str
+    timeout_ms: Optional[int] = None
+    viewer: Optional[str] = None
+    #: When the event was built, epoch milliseconds (see ``stamp_ms``).
+    at: int = dataclasses.field(default_factory=stamp_ms, compare=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class FormResolved(AgentEvent):
+    """A form is no longer awaiting an answer.
+
+    Emitted exactly once per ``FormRequest``, whatever ended it, for the reasons
+    ``PermissionResolved`` gives: a view that did not send the answer learns the
+    form is closed from it, and replay does not bring an answered form back as a
+    live one. ``outcome`` is one of the ``FORM_`` values; ``by`` is the login of
+    the human who answered, when one did and was signed in.
+    """
+
+    kind: ClassVar[str] = "form_resolved"
     request_id: str
     outcome: str
     viewer: Optional[str] = None
@@ -796,6 +878,8 @@ GENERIC_EVENTS = (
     ToolResult,
     PermissionRequest,
     PermissionResolved,
+    FormRequest,
+    FormResolved,
     TurnEnd,
     Usage,
     RequestUsage,
@@ -933,6 +1017,12 @@ class AgentSession(Protocol):
       metadata, or None until the backend reports it. A backend that supports
       role aliases may also report the requested/resolved role and provenance.
       Requested settings are never used as actual runtime identity.
+    - ``answer_form(request_id, data, by=None)``: handle an inbound
+      ``form_answer`` frame for a ``FormRequest``. ``data`` is the submitted
+      values by control name, or ``None`` when the human cancelled. Raises
+      ``UnknownRequest`` for a form that is not awaiting an answer and
+      ``ValueError`` for data omp cannot take. Only a backend whose agent can
+      ask forms (omp) has it; ``ws.py`` refuses the frame on one without.
     - ``end_turn_after_tool()``: a tool result asked to end the turn
       (``tools.ok(..., end_turn=True)``, via ``ViewerBus.request_end_turn``).
       Called from inside the tool's handler, before its result reaches the

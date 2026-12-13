@@ -33,7 +33,11 @@ It isn't published yet. Once it is:
 
 The Claude Agent SDK is a base dependency and its wheel bundles the Claude Code CLI, so an install pulls about 90 MB. The omp backend's client isn't on PyPI, so it isn't an extra either. Install it from the commit this package was verified against:
 
-    pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@7c49c11aa5bbaf3f418406583096168ad5b8c6dc#subdirectory=sdk/python/omp-rpc"
+    pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3f8bb10314a384db288cd724e52bcb93b590217c#subdirectory=sdk/python/omp-rpc"
+
+The `ask` tool needs an omp that sends `form` UI requests: upstream omp 19.6.0 or later, or a build that carries them (the omp-connected fork's 19.4.0 does). An older omp runs, with a warning in the server's stderr, but its `ask` is cancelled, because it takes `questions` where forms take `html`. The client commit above is the v19.7.0 release; `18eece43` is the first `omp-rpc` commit with `form` support.
+
+Resident omp sessions are launched `--mode rpc-ui` with `--tools ask`, so the model can ask the product owner a form. Each call is one `form_request` event carrying the agent's HTML, and the page answers with a `form_answer` frame (`{request_id, data}` for the submitted values by control name, or `{request_id, cancelled: true}`). `form_resolved` ends it with one of `submitted`, `cancelled`, `timeout`, `omp_cancelled`, `shutdown` or `failed`. A form stays open while no page is connected and a reload brings it back; cancelling one aborts omp's turn, as omp does itself. Jobs (`runtime == "job"`) get no `ask`. `OmpSession(ask_forms=True)` is the switch.
 
 On Linux the Claude backend's shell sandbox needs `bubblewrap` and `socat` (`apt install bubblewrap socat`). macOS has its sandbox built in.
 
@@ -382,12 +386,29 @@ Context is the main conversation's latest known window fill, not accumulated tok
 `annealage_ember.frontdoor.FrontDoor` serves several apps from one socket, each a whole `create_app` app mounted at `/p/<id>/` with its own served directory, session, event log, review, tool server and background tasks, behind a page of the product's own:
 
 ```python
-front = FrontDoor(FRONT_PAGE, token=token, agent_token=agent_token, host=bind.address, port=port,
-                  register_routes=front_routes)
+front = FrontDoor(
+    FRONT_PAGE,
+    token=token,
+    agent_token=agent_token,
+    host=bind.address,
+    port=port,
+    register_routes=front_routes,
+)
 app = await asyncio.to_thread(
-    agent_app.create_app, root, page_html=PAGE, port=port, host=bind.address, token=token,
-    agent_token=agent_token, login=front.login, url_prefix=mount_prefix("demo"),
-    session_id=sid, build_session=build, resume_session=resume, idle_timeout=900)
+    agent_app.create_app,
+    root,
+    page_html=PAGE,
+    port=port,
+    host=bind.address,
+    token=token,
+    agent_token=agent_token,
+    login=front.login,
+    url_prefix=mount_prefix("demo"),
+    session_id=sid,
+    build_session=build,
+    resume_session=resume,
+    idle_timeout=900,
+)
 app.agent_on_stop.append(release_lock)
 front.mount("demo", app, background=(watch,))
 await front.serve(on_ready=on_ready)
@@ -650,19 +671,22 @@ from annealage_ember.tools import Grading
 
 result: RunResult = await run_prompt(
     "Check the sheet against the datasheet, then call submit_result.",
-    tools=ToolSet(tools=[...], grading=Grading(read=(...), view=(), write=("submit_result",)),
-                  grant=("submit_result",)),
-    backend="omp",            # "omp" or "claude"; "codex" is refused
-    model=None,                # use the backend's default model unless model_role is set
-    model_role="smol",         # optional OMP role: smol, default or slow; cannot combine with model
-    cwd=scratch_dir,           # an empty directory you own; only the backend's working directory
-    timeout=300,              # seconds for the whole run
-    omp_request_timeout=30,    # optional RPC acknowledgement wait, NOT model generation time
+    tools=ToolSet(
+        tools=[...],
+        grading=Grading(read=(...), view=(), write=("submit_result",)),
+        grant=("submit_result",),
+    ),
+    backend="omp",  # "omp" or "claude"; "codex" is refused
+    model=None,  # use the backend's default model unless model_role is set
+    model_role="smol",  # optional OMP role: smol, default or slow; cannot combine with model
+    cwd=scratch_dir,  # an empty directory you own; only the backend's working directory
+    timeout=300,  # seconds for the whole run
+    omp_request_timeout=30,  # optional RPC acknowledgement wait, NOT model generation time
     omp_compaction_threshold_tokens=350000,  # optional OMP automatic trigger; 0 uses OMP settings
     provider_session_id="request-affinity",  # optional opaque OMP affinity ID
-    cache_retention="long",   # optional OMP cache policy: short, long or none
-    system="Be terse.",       # optional, appended to the backend's system prompt
-    system_mode="append",     # "replace" (OMP only) makes system omp's whole system prompt
+    cache_retention="long",  # optional OMP cache policy: short, long or none
+    system="Be terse.",  # optional, appended to the backend's system prompt
+    system_mode="append",  # "replace" (OMP only) makes system omp's whole system prompt
 )
 ```
 
@@ -683,8 +707,11 @@ if not snapshot.available("datum", "search_parts"):
 
 # Build one ToolSet per attempt; observe_read is that attempt's async callback.
 tool_set = ToolSet(
-    tools=local_tools, grading=local_grading, remote=remotes,
-    remote_snapshot=snapshot, remote_result_observer=observe_read,
+    tools=local_tools,
+    grading=local_grading,
+    remote=remotes,
+    remote_snapshot=snapshot,
+    remote_result_observer=observe_read,
 )
 ```
 
@@ -735,14 +762,19 @@ Timeout recovery is separately opt-in:
 
 ```python
 result = await run_prompt(
-    prompt, tools=tools, backend="omp", model=None, cwd=scratch_dir,
-    timeout=1800,                  # hard total: startup, all turns and callbacks
-    work_timeout=600,              # inactivity window: no event and no tool in flight for 600 s; default None
-    interrupt_timeout=10,          # bounded tool/result drain + native abort
-    on_timeout=diagnose_timeout,   # TimeoutContext -> diagnostic str | None; async allowed
-    max_timeout_recoveries=2,      # default 0: no diagnostic submissions
-    on_turn_result=inspect_turn, max_followups=2,
-    state_dir=conversation_dir,    # optional; retain native conversation on every exit
+    prompt,
+    tools=tools,
+    backend="omp",
+    model=None,
+    cwd=scratch_dir,
+    timeout=1800,  # hard total: startup, all turns and callbacks
+    work_timeout=600,  # inactivity window: no event and no tool in flight for 600 s; default None
+    interrupt_timeout=10,  # bounded tool/result drain + native abort
+    on_timeout=diagnose_timeout,  # TimeoutContext -> diagnostic str | None; async allowed
+    max_timeout_recoveries=2,  # default 0: no diagnostic submissions
+    on_turn_result=inspect_turn,
+    max_followups=2,
+    state_dir=conversation_dir,  # optional; retain native conversation on every exit
 )
 ```
 
@@ -898,8 +930,13 @@ Behind `tailscale serve`, the human can be a person rather than whoever holds th
 from annealage_ember.identity import load_users
 
 identity = load_users(Path("~/.config/myproduct/users").expanduser())
-app = agent_app.create_app(..., host="127.0.0.1", extra_origins=("https://box.tailnet.ts.net",),
-                           extra_hosts=("box.tailnet.ts.net",), identity=identity)
+app = agent_app.create_app(
+    ...,
+    host="127.0.0.1",
+    extra_origins=("https://box.tailnet.ts.net",),
+    extra_hosts=("box.tailnet.ts.net",),
+    identity=identity,
+)
 ```
 
 - **The users file** is one login per line, compared without regard to ASCII case, with `#` comments and blank lines ignored. A login must be printable ASCII (no spaces or commas), and a login serve reports that isn't is never allowed. `*` on its own allows any login serve vouches for, and that is more than your tailnet: serve also fills in the headers for anyone outside it the device has been shared with, whatever identity provider they use, so list the logins unless the device isn't shared. The file grants authority, so `load_users` refuses a symlink, a file owned by someone else and one anyone but its owner can write (0644 and 0600 are both fine). An empty file signs nobody in, and the token still works.
@@ -974,7 +1011,7 @@ With hosted authentication, the front controls the session over HTTP. `GET /agen
 ## Development
 
     uv sync --extra dev --extra codex
-    uv pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@7c49c11aa5bbaf3f418406583096168ad5b8c6dc#subdirectory=sdk/python/omp-rpc"
+    uv pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3f8bb10314a384db288cd724e52bcb93b590217c#subdirectory=sdk/python/omp-rpc"
     uv run --extra dev --extra codex pytest -q
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers why omp-rpc is installed separately (and what to do on Python 3.10, where it isn't available), the live `integration` tier and the pre-commit hooks. The suite runs as a small made-up product (`tests/toy_product.py`). The front end has no browser suite of its own, because only a product has a page: Annealage Mesh's end-to-end suite drives these modules in Chromium, so run it too after changing them. [RELEASING.md](RELEASING.md) covers publishing.

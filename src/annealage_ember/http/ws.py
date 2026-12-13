@@ -85,6 +85,7 @@ _HOSTED_FRAME_OPS = {
     "result": "project.exec",
     "error": "project.exec",
     "permission": "project.write",
+    "form_answer": "project.exec",
     "pause": "project.write",
 }
 #
@@ -769,7 +770,16 @@ async def _parse(ws, raw):
 #: The frames that need a session, which one reaching an idle-closed app
 #: resumes first.
 _AGENT_FRAMES = frozenset(
-    ("turn", "resend", "withdraw", "input_status", "interrupt", "permission", "set_model")
+    (
+        "turn",
+        "resend",
+        "withdraw",
+        "input_status",
+        "interrupt",
+        "permission",
+        "form_answer",
+        "set_model",
+    )
 )
 
 
@@ -1293,6 +1303,25 @@ async def _dispatch(
                             )
             elif kind == "set_model":
                 await session.set_model(frame["model"])
+            elif kind == "form_answer":
+                answer_form = getattr(session, "answer_form", None)
+                if answer_form is None:
+                    await ws.send(
+                        json.dumps(
+                            protocol.build_refused("this agent does not ask forms to answer")
+                        )
+                    )
+                    return
+                try:
+                    await answer_form(
+                        frame["request_id"],
+                        None if frame.get("cancelled") else frame["data"],
+                        by=_login(conn),
+                    )
+                except ValueError as exc:
+                    await ws.send(
+                        json.dumps(protocol.build_refused("the form answer was refused: %s" % exc))
+                    )
             else:
                 request_id = frame["request_id"]
                 tool = _pending_tool(bus, request_id) if records is not None else None
@@ -1319,8 +1348,13 @@ async def _dispatch(
             await ws.send(
                 json.dumps(
                     protocol.build_refused(
-                        "that permission request was already decided, by another view or "
-                        "by expiring; this decision was not applied"
+                        "that %s was already %s, by another view or by expiring; this %s "
+                        "was not applied"
+                        % (
+                            ("form", "answered", "answer")
+                            if kind == "form_answer"
+                            else ("permission request", "decided", "decision")
+                        )
                     )
                 )
             )

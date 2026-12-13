@@ -93,6 +93,7 @@ class FakeRpcClient:
         self.confirmations = []
         self.cancellations = []
         self.set_model_calls = []
+        self.data_sent = []
         self.set_thinking_level_calls = []
         self.switch_calls = []
         self.switch_models = []
@@ -163,6 +164,18 @@ class FakeRpcClient:
         self.set_custom_tools_calls.append(tuple(tools))
         self.custom_tools = tuple(tools)
         return tuple(t.name for t in tools)
+
+    def request_raw(self, command_type, **payload):
+        """``get_state``'s tool dump: an omp whose ``ask`` takes forms."""
+        assert command_type == "get_state"
+        return {
+            "dumpTools": [
+                {"name": "ask", "parameters": {"properties": {"html": {"type": "string"}}}}
+            ]
+        }
+
+    def send_ui_data(self, request_id, data):
+        self.data_sent.append((request_id, dict(data)))
 
     def prompt(self, message, *, images=None, streaming_behavior=None):
         if self.prompt_error is not None:
@@ -4392,6 +4405,7 @@ def test_terminal_checkpoint_without_native_file_requires_never_used_session():
         _models_task=None,
         _turn_settle_task=None,
         _broker=None,
+        _people_pending=lambda: False,  # noqa: E731
     )
     assert not OmpSession.checkpoint_ready(session)
     assert OmpSession.checkpoint_ready(session, terminal=True)

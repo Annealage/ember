@@ -221,6 +221,9 @@ def build_session(
             compaction_threshold_tokens=settings["omp_compaction_threshold_tokens"],
             compaction_summary_model=settings["omp_compaction_summary_model"] or "",
             compaction_cold_after=max(1, settings["omp_compaction_cold_minutes"]) * 60.0,
+            # omp's ask tool, drawn as a form in the page. A job has no page to
+            # draw it on: nobody is there to answer.
+            ask_forms=getattr(bus, "runtime", "resident") != "job",
             # Product.omp_base_prompt replaces omp's own base prompt with the
             # product's; ``instructions`` then already begins with it.
             instructions_mode="replace" if base_prompt else "append",

@@ -11,7 +11,9 @@ monorepo at ``sdk/python/omp-rpc`` (github.com/can1357/oh-my-pi), which
 installs cleanly as an ordinary wheel build via
 ``pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@<sha>
 #subdirectory=sdk/python/omp-rpc"`` (verified against commit
-``7c49c11aa5bbaf3f418406583096168ad5b8c6dc``, tag v18.20.2). This is deliberately *not*
+``3f8bb10314a384db288cd724e52bcb93b590217c``, the omp v19.7.0 release; ``form`` UI requests start at omp
+19.6.0 or later, or a build carrying them such as 19.4.0 of the omp-connected fork, runs
+them). This is deliberately *not*
 declared as a `pyproject.toml` optional extra the way `codex` is: hatchling
 refuses to build metadata for a direct (VCS) reference at all unless
 ``tool.hatch.metadata.allow-direct-references`` is set, and even with that
@@ -334,6 +336,16 @@ variable name (``_api_key_env_name``), sets it on the launched
 subprocess's own environment (never the human's), and writes that name
 into ``apiKey`` -- using `omp`'s primary resolution path deliberately,
 not fighting it.
+
+**Forms.** With ``ask_forms=True`` omp runs ``--mode rpc-ui`` with ``--tools ask`` (the
+plain ``rpc`` mode refuses ``--tools ask``). Its ``ask`` tool then sends one ``form`` UI
+request per call and waits for an ``extension_ui_response`` carrying ``data`` or
+``cancelled``. The reader thread only hands the request to the loop
+(``FormBroker``, ``session/forms.py``) and returns; the answer arrives through
+``answer_form``. omp sends a ``cancel`` frame naming the request when its own timeout
+runs out or the turn is aborted, which closes the form. omp needs the form-capable
+``ask`` (19.6.0 or later, or a build carrying it); ``start`` reads the tool's schema
+from ``get_state`` and, when ``html`` is not in it, drops the broker with a warning.
 """
 
 from __future__ import annotations
@@ -393,6 +405,7 @@ from .base import (
     context_figures,
     turn_not_sent,
 )
+from .forms import FormBroker
 from .omp_cwd import omp_cwd as _omp_cwd
 from .omp_session_file import (
     SessionFileError,
@@ -449,6 +462,8 @@ COMPACT_COLD_AFTER = 15 * 60.0
 
 #: The built-in tools ``deferred_tools`` enables: the transport for ``xd://`` devices.
 _XD_TRANSPORT_TOOLS = ("read", "write")
+#: The first upstream omp release whose ``ask`` tool sends ``form`` UI requests.
+MIN_FORMS_OMP = "19.6.0"
 #: The guard extension ``deferred_tools`` loads (``-e``), shipped beside this module.
 XD_GUARD = Path(__file__).with_name("omp_xd_guard.js")
 #: The command the guard registers last, once its handlers are in place; the proof it loaded.
@@ -563,6 +578,15 @@ class OmpSession:
     combined with ``builtin_tools``: the guard has no top-level tool to allow beyond
     the two.
 
+    ``ask_forms=True`` gives the model omp's ``ask`` tool and draws what it asks as a form
+    in the browser. omp is launched ``--mode rpc-ui`` (the plain ``rpc`` mode has no tool
+    UI, so it never offers ``ask``) with ``--tools ask`` added to ``builtin_tools``, and
+    each ``ask`` call arrives as one ``form`` UI request that ``FormBroker`` turns into a
+    ``FormRequest`` event and, once the human answers, into the answer omp reads. It needs
+    an omp that sends ``form`` requests (see the module docstring), and it cannot be combined
+    with ``deferred_tools`` (the guard allows only the transport). A host tool named ``ask`` is
+    registered as ``<server>__ask`` like any other name omp owns, so it does not clash.
+
     ``idle_compact_tokens`` and ``idle_compact_after`` set the context size and
     idle time thresholds. While compaction runs, input waits behind it.
     A resumed conversation is eligible from readiness.
@@ -609,6 +633,7 @@ class OmpSession:
         on_request_usage: Optional[Callable[[dict], None]] = None,
         builtin_tools: Sequence[str] = (),
         deferred_tools: bool = False,
+        ask_forms: bool = False,
         provider_session_id: Optional[str] = None,
         cache_retention: Optional[str] = None,
         idle_compact_tokens: int = IDLE_COMPACT_TOKENS,
@@ -634,6 +659,8 @@ class OmpSession:
         self._builtin_tools = tuple(builtin_tools)
         # Host tools as ``xd://`` devices behind the packaged guard (class docstring).
         self._deferred_tools = bool(deferred_tools)
+        # The ``ask`` tool, with its forms drawn by the browser (class docstring).
+        self._ask_forms = bool(ask_forms)
         self._overlay_dir: Optional[Path] = None
         self._omp_cwd: Optional[str] = None
         self._omp_cwd_ephemeral: Optional[Path] = None
@@ -645,6 +672,16 @@ class OmpSession:
         self.session_id = session_id
         self.sdk_session_id = None
         self._broker = broker
+        # The forms omp's ``ask`` tool puts to the human; None when this session has no ask.
+        self._forms: Optional[FormBroker] = (
+            FormBroker(
+                self._emit,
+                send_answer=self._send_form_answer,
+                send_cancel=self._send_form_cancel,
+            )
+            if self._ask_forms
+            else None
+        )
         if model_role not in (None, "smol", "default", "slow"):
             raise ValueError("model_role must be one of smol, default or slow")
         if model_role is not None and (model is not None or base_url is not None):
@@ -916,8 +953,8 @@ class OmpSession:
             or self._automation_attempt_id is not None
         ):
             raise RuntimeError("OMP session is not idle for automated work")
-        if self._broker is not None and self._broker.pending_requests():
-            raise RuntimeError("human permission cards are pending")
+        if self._people_pending():
+            raise RuntimeError("human permission cards or forms are pending")
         from contextlib import nullcontext
         from contextvars import copy_context
 
@@ -1260,6 +1297,39 @@ class OmpSession:
             sys.stderr.write(
                 "warning: permission decision %s was not applied: %r\n" % (request_id, exc)
             )
+
+    async def answer_form(
+        self, request_id: str, data: Optional[dict], by: Optional[str] = None
+    ) -> None:
+        """Route a human's answer to the form ``FormRequest`` announced. ``data`` is
+        the submitted values by control name, or ``None`` when the human cancelled.
+        ``UnknownRequest`` propagates for a form not awaiting an answer, as
+        ``decide_permission``'s does, and ``ValueError`` for data omp cannot take."""
+        if self._forms is None:
+            raise UnknownRequest("this session asks no forms")
+        if data is None:
+            await self._forms.cancel(request_id, by=by)
+        else:
+            await self._forms.answer(request_id, data, by=by)
+
+    async def _send_form_answer(self, request_id: str, data: dict) -> None:
+        client = self._client
+        if client is None:
+            raise RuntimeError("omp is not running")
+        await self._run_blocking(client.send_ui_data, request_id, data)
+
+    async def _send_form_cancel(self, request_id: str) -> None:
+        client = self._client
+        if client is None:
+            raise RuntimeError("omp is not running")
+        await self._run_blocking(client.cancel_ui_request, request_id)
+
+    def _people_pending(self) -> bool:
+        """Whether a permission card or a form is waiting on the human."""
+        return bool(
+            (self._broker is not None and self._broker.pending_requests())
+            or (self._forms is not None and self._forms)
+        )
 
     async def interrupt(self):
         return await self._interrupt(restore=getattr(self, "durable_input_mode", False))
@@ -1691,10 +1761,15 @@ class OmpSession:
                 # register its own native tools, entirely outside this
                 # file's own host_tool_call broker gate. See this module's
                 # docstring on the permission design this makes possible.
-                tools=_XD_TRANSPORT_TOOLS if self._deferred_tools else self._builtin_tools,
+                tools=_XD_TRANSPORT_TOOLS
+                if self._deferred_tools
+                else (*self._builtin_tools, "ask")
+                if self._ask_forms
+                else self._builtin_tools,
                 custom_tools=self._build_host_tools(),
                 extra_args=(
                     "--auto-approve",
+                    *(("--mode", "rpc-ui") if self._ask_forms else ()),
                     "--no-extensions",
                     *overlay_args,
                     *system_args,
@@ -1707,6 +1782,8 @@ class OmpSession:
             self._omp_pid = _process_id(self._client)
             if self._deferred_tools:
                 await self._run_blocking(self._confirm_xd_launch)
+            if self._forms is not None:
+                await self._run_blocking(self._confirm_ask_forms)
         except Exception as exc:
             # Before the stop below: omp itself has already gone, and its log
             # was last written before this (backend_logs's window).
@@ -1879,6 +1956,31 @@ class OmpSession:
         if models:
             self._emit(AgentModelsAvailable(models=models))
 
+    def _confirm_ask_forms(self) -> None:
+        """Stop drawing forms when omp's ``ask`` takes none.
+
+        An omp from before ``form`` requests accepts ``--mode rpc-ui`` and offers an ``ask``
+        that takes ``questions``, not ``html``, and sends its own ``ask`` UI request instead
+        of ``form``. The version number is no guide (a fork carries forms below 19.6.0), so
+        ``get_state`` is asked for the tool's schema. Without ``html`` in it the start fails:
+        omp was launched with ``ask`` enabled, and a cancelled ``ask`` aborts the whole turn,
+        so running on would give the model a tool that ends its turn whenever it is used.
+        """
+        state = self._client.request_raw("get_state")
+        offered = state.get("dumpTools") if isinstance(state, dict) else None
+        if not isinstance(offered, list):
+            return
+        for tool in offered:
+            if not isinstance(tool, dict) or tool.get("name") != "ask":
+                continue
+            parameters = tool.get("parameters")
+            properties = parameters.get("properties") if isinstance(parameters, dict) else None
+            if isinstance(properties, dict) and "html" in properties:
+                return
+        raise RuntimeError(
+            "this omp's ask tool does not take forms; omp %s or later is required" % MIN_FORMS_OMP
+        )
+
     def _confirm_xd_launch(self) -> None:
         """Refuse to go on unless omp started the way ``deferred_tools`` needs.
 
@@ -1938,6 +2040,12 @@ class OmpSession:
 
     def _configuration_refusal(self) -> Optional[str]:
         """Why this session's configuration cannot start, or None."""
+        if self._ask_forms:
+            if self._deferred_tools:
+                return (
+                    "ask_forms cannot be combined with deferred_tools: the guard allows "
+                    "no top-level tool beyond read and write"
+                )
         if self._deferred_tools:
             if self._builtin_tools:
                 return (
@@ -2076,7 +2184,7 @@ class OmpSession:
             and self._profile_pending is None
             and self._automation_attempt_id is None
             and not any(task is not None and not task.done() for task in pending)
-            and not (self._broker is not None and self._broker.pending_requests())
+            and not self._people_pending()
             and not getattr(client, "_pending_host_tool_calls", {})
             and not getattr(client, "_pending_host_uri_requests", {})
         )
@@ -2141,7 +2249,7 @@ class OmpSession:
                 task is not None and not task.done()
                 for task in (self._compact_task, self._profile_task, self._turn_settle_task)
             )
-            or (self._broker is not None and self._broker.pending_requests())
+            or self._people_pending()
         ):
             return False
         snapshot = None
@@ -2163,6 +2271,8 @@ class OmpSession:
             return False
         if self._broker is not None:
             self._broker.shutdown()
+        if self._forms is not None:
+            self._forms.shutdown()
         self._client = None
         observability.untrack_session(self)
         observability.session_stopped()
@@ -2195,6 +2305,8 @@ class OmpSession:
             # the denial event and while the RPC it belongs to can still get
             # a result: see SdkSession.close's identical ordering.
             self._broker.shutdown()
+        if self._forms is not None:
+            self._forms.shutdown()
         if self._client is not None:
             try:
                 await self._run_blocking(self._client.stop)
@@ -2857,7 +2969,18 @@ class OmpSession:
         hold more than one entry. Zero or more than one pending tool call
         both fail closed (declined) rather than guess which one a confirm
         belongs to.
+
+        A ``form`` request (omp's ``ask`` tool, under ``--mode rpc-ui``) is handed to
+        the event loop and answered later by ``answer_form``, so this thread never
+        waits on the human. A ``cancel`` frame names a request omp has settled itself,
+        which closes its form.
         """
+        if request.method == "cancel":
+            self._form_cancelled(request.target_id)
+            return
+        if request.method == "form":
+            self._form_requested(request)
+            return
         if request.method != "confirm":
             if request.requires_response():
                 try:
@@ -2884,6 +3007,43 @@ class OmpSession:
             self._send_ui_confirmation(request.id, False)
             return
         self._send_ui_confirmation(request.id, decision.allow)
+
+    def _form_requested(self, request) -> None:
+        """Reader thread: pass a form to the loop, or cancel it when this session
+        asks none or the loop is gone."""
+        forms = self._forms
+        html = request.html
+        timeout = request.timeout
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            timeout = None
+        try:
+            if forms is None or not isinstance(html, str):
+                raise RuntimeError("no form can be shown")
+            self._loop.call_soon_threadsafe(self._open_form, request.id, html, timeout)
+        except Exception:
+            try:
+                self._client.cancel_ui_request(request.id)
+            except Exception as exc:
+                sys.stderr.write("warning: could not cancel a form UI request: %r\n" % (exc,))
+
+    def _open_form(self, request_id: str, html: str, timeout: Optional[int]) -> None:
+        """Loop thread: announce the form, or cancel it with omp when the broker
+        did not take it (the session is closing)."""
+        forms = self._forms
+        if forms is not None and forms.open(request_id, html, timeout):
+            return
+        task = asyncio.ensure_future(self._send_form_cancel(request_id))
+        task.add_done_callback(_log_form_cancel_failure)
+
+    def _form_cancelled(self, target_id) -> None:
+        """Reader thread: omp settled form ``target_id`` itself."""
+        forms = self._forms
+        if forms is None or not isinstance(target_id, str):
+            return
+        try:
+            self._loop.call_soon_threadsafe(forms.omp_cancelled, target_id)
+        except RuntimeError:
+            pass
 
     def _send_ui_confirmation(self, request_id: str, confirmed: bool) -> None:
         try:
@@ -2913,7 +3073,7 @@ class OmpSession:
             or self._automation_attempt_id is not None
             or self._profile_pending is not None
             or self._profile_task is not None
-            or (self._broker is not None and self._broker.pending_requests())
+            or self._people_pending()
         )
 
     def set_idle_since(self, since: Optional[float]) -> None:
@@ -2980,7 +3140,7 @@ class OmpSession:
             or self._compact_task is not None
             or self._automation_waiters
             or self._automation_attempt_id is not None
-            or (self._broker is not None and self._broker.pending_requests())
+            or self._people_pending()
         ):
             return
         if self._external_idle:
@@ -3291,6 +3451,8 @@ class OmpSession:
         if self._profile_status and self._profile_status["status"] == "pending":
             self._profile_pending = None
             self._profile_status = {"status": "error", "error": str(exc) or type(exc).__name__}
+        if self._forms is not None:
+            self._forms.shutdown()
         self._set_status(AGENT_UNAVAILABLE)
         if self._active_input_id is not None:
             self._emit(InputState(self._active_input_id, self._turn, "uncertain", str(exc)))
@@ -3422,6 +3584,11 @@ _OMP_TOOL_NAMES = frozenset(
         "delete move browser fetch search"
     ).split()
 )
+
+
+def _log_form_cancel_failure(task) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        sys.stderr.write("warning: could not cancel a form: %r\n" % (task.exception(),))
 
 
 def _omp_name(name: str) -> str:

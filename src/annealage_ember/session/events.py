@@ -228,6 +228,12 @@ _TURN_KINDS = frozenset(("user_turn", "text_delta", "thinking_delta", "tool_use"
 #: The streamed-text kinds ``_coalesce`` joins, each only with its own kind.
 _DELTA_KINDS = ("text_delta", "thinking_delta")
 
+#: The events that open and close something awaiting the human, so a request with no
+#: resolution after it is one nobody can answer any more (replay and the history's
+#: pending list both read these).
+_REQUEST_KINDS = frozenset(("permission_request", "form_request"))
+_RESOLVED_KINDS = frozenset(("permission_resolved", "form_resolved"))
+
 
 @dataclasses.dataclass(frozen=True)
 class HistoryPage:
@@ -288,6 +294,9 @@ class EventLog:
         #: before anyone answered, which ``app.create_app`` closes, so a page
         #: replaying the history is not shown a card nobody can answer.
         self.unresolved_requests: tuple = ()
+        #: The same for ``form_request`` and ``form_resolved``: forms the agent
+        #: asked that no one answered before the process died.
+        self.unresolved_forms: tuple = ()
         #: The figures of the file's last ``usage`` event (``Usage.snapshot``'s
         #: shape), or ``None``: what the conversation had used when the last
         #: process stopped, which the ``hello`` reports until the backend
@@ -373,7 +382,7 @@ class EventLog:
         started, ended = set(), set()
         human_turns: dict = {}  # turn -> its user_turn event
         input_states: dict = {}  # turn -> every input_state seen for it
-        requests: dict = {}  # request_id -> None, in the order they were asked
+        requests: dict = {}  # request_id -> its request kind, in the order they were asked
         with open(self._path, "rb") as f:
             offset = 0
             for line in f:
@@ -422,9 +431,9 @@ class EventLog:
                     human_turns.clear()
                     input_states.clear()
                 request_id = event.get("request_id")
-                if kind == "permission_request" and isinstance(request_id, str):
-                    requests[request_id] = None
-                elif kind == "permission_resolved":
+                if kind in _REQUEST_KINDS and isinstance(request_id, str):
+                    requests[request_id] = kind
+                elif kind in _RESOLVED_KINDS:
                     requests.pop(request_id, None)
                 if kind == "user_turn" and isinstance(event.get("turn"), int):
                     human_turns[event["turn"]] = event
@@ -440,7 +449,12 @@ class EventLog:
             self._file_size = offset
         self.last_turn = max(started, default=0)
         self.unfinished_turns = tuple(sorted(started - ended))
-        self.unresolved_requests = tuple(requests)
+        self.unresolved_requests = tuple(
+            request_id for request_id, kind in requests.items() if kind == "permission_request"
+        )
+        self.unresolved_forms = tuple(
+            request_id for request_id, kind in requests.items() if kind == "form_request"
+        )
         # A turn the human sent that its backend never took: received or queued
         # and not acknowledged (or refused, or uncertain), and not itself a
         # redelivery (one attempt per turn, so a turn that crashes the agent
@@ -645,9 +659,9 @@ class EventLog:
             self._history_floor = seq
             self._history_offset = offset
         request_id = event.get("request_id")
-        if kind == "permission_request" and isinstance(request_id, str):
+        if kind in _REQUEST_KINDS and isinstance(request_id, str):
             self._pending_history[request_id] = (seq, event)
-        elif kind == "permission_resolved":
+        elif kind in _RESOLVED_KINDS:
             self._pending_history.pop(request_id, None)
         if kind == "tool_result":
             turn = self._history_tools.pop(event.get("tool_use_id"), None)
@@ -1005,6 +1019,8 @@ _KIND_MIN_INCLUDE = {
     "tool_result": "full",
     "permission_request": "full",
     "permission_resolved": "full",
+    "form_request": "full",
+    "form_resolved": "full",
     "turn_end": "full",
     # Something the human did from the page, which the agent was told of.
     "upload_action": "text",
@@ -1141,6 +1157,11 @@ def _render_markdown(kept: list, include: str, session_id, project_dir, exported
             lines.append("Permission requested: %s" % event.get("tool", ""))
         elif kind == "permission_resolved":
             lines.append("Permission resolved: %s" % event.get("outcome", ""))
+        elif kind == "form_request":
+            lines.append("")
+            lines.append("Form requested")
+        elif kind == "form_resolved":
+            lines.append("Form resolved: %s" % event.get("outcome", ""))
         elif kind == "upload_action":
             lines.append("")
             lines.append(

@@ -90,12 +90,14 @@ from .session.base import (
     CLOSE_IDLE,
     CLOSE_REPLACED,
     CLOSE_STOP,
+    FORM_SHUTDOWN,
     AgentClosed,
     AgentError,
     AgentModelChanged,
     AgentModelsAvailable,
     AgentRuntimeResolved,
     AgentStatus,
+    FormResolved,
     InputState,
     PermissionResolved,
     SessionReset,
@@ -693,6 +695,8 @@ def create_app(
     # no one is waiting on the answer any more.
     for request_id in event_log.unresolved_requests:
         event_log.append(PermissionResolved(request_id=request_id, outcome=OUTCOME_SHUTDOWN))
+    for request_id in event_log.unresolved_forms:
+        event_log.append(FormResolved(request_id=request_id, outcome=FORM_SHUTDOWN))
     # An input the human sent that an earlier process took but never gave its
     # agent (received or queued, never acknowledged) did not run: it is ended
     # as ``redelivered`` and handed to the holder to send again once the agent
@@ -2554,9 +2558,9 @@ class AgentHolder:
             if turn in self._turns and self._activity_sink is not None:
                 self._report_activity("turn_finished", turn)
             self._turns.discard(turn)
-        elif kind == "permission_request":
+        elif kind in ("permission_request", "form_request"):
             self._requests.add(wire.get("request_id"))
-        elif kind == "permission_resolved":
+        elif kind in ("permission_resolved", "form_resolved"):
             self._requests.discard(wire.get("request_id"))
         elif kind == "attention":
             self._attention = "%s: %s" % (wire.get("title", ""), wire.get("body", ""))

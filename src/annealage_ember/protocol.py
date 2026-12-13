@@ -56,6 +56,8 @@ import re
 import struct
 from typing import Any, Callable, Optional, Set, Tuple, Union
 
+from .session.base import check_form_data
+
 PROTOCOL_VERSION = 2
 
 # Close code for a mismatched protocol version (plan section 3.3): how a
@@ -457,6 +459,21 @@ def _check_permission(frame: dict) -> Optional[str]:
     return None
 
 
+def _check_form_answer(frame: dict) -> Optional[str]:
+    request_id = frame.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        return "form_answer.request_id must be a non-empty string"
+    if ("data" in frame) == ("cancelled" in frame):
+        return "form_answer carries exactly one of data and cancelled"
+    if "cancelled" in frame:
+        return None if frame["cancelled"] is True else "form_answer.cancelled must be true"
+    try:
+        check_form_data(frame["data"])
+    except ValueError as exc:
+        return "form_answer.data: %s" % exc
+    return None
+
+
 def _check_error(frame: dict) -> Optional[str]:
     return object_error(frame.get("error"), {"code", "message"}, {"code", "message"}, "error.error")
 
@@ -523,6 +540,9 @@ _INBOUND_SPECS = {
     "input_status": FrameSpec({"client_id"}, {"client_id"}, _check_input_action),
     "permission": FrameSpec(
         {"request_id", "decision", "message"}, {"request_id", "decision"}, _check_permission
+    ),
+    "form_answer": FrameSpec(
+        {"request_id", "data", "cancelled"}, {"request_id"}, _check_form_answer
     ),
     "result": FrameSpec({"id", "result"}, {"id", "result"}),
     "error": FrameSpec({"id", "error"}, {"id", "error"}, _check_error),

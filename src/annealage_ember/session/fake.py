@@ -17,9 +17,20 @@ undocumented turn-behaviour language living in this file.
 
 from __future__ import annotations
 
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .base import AGENT_READY, AgentEvent, SandboxStatus, UnknownRequest
+from .base import (
+    AGENT_READY,
+    FORM_CANCELLED,
+    FORM_OMP_CANCELLED,
+    FORM_SUBMITTED,
+    AgentEvent,
+    FormRequest,
+    FormResolved,
+    SandboxStatus,
+    UnknownRequest,
+    check_form_data,
+)
 
 
 class FakeSession:
@@ -61,6 +72,10 @@ class FakeSession:
         self.viewer_counts: List[int] = []
         # What backend_logs() lists; a test sets it to BackendLog entries.
         self.logs: list = []
+        # The forms ``open_form`` announced and no answer has closed yet, and what
+        # ``answer_form`` was given for each one: ``(request_id, data or None, by)``.
+        self.open_forms: Dict[str, FormRequest] = {}
+        self.form_answers: List[Tuple[str, Optional[dict], Optional[str]]] = []
 
     def agent_status(self) -> str:
         return self._status
@@ -95,6 +110,31 @@ class FakeSession:
         self.decided_requests.add(request_id)
         self.permission_decisions.append((request_id, decision, message))
         self.permission_deciders.append(by)
+
+    def open_form(self, request_id: str, html: str, timeout_ms: Optional[int] = None) -> None:
+        """Test hook: the agent asks a form, announced as omp's ask would be."""
+        event = FormRequest(request_id=request_id, html=html, timeout_ms=timeout_ms)
+        self.open_forms[request_id] = event
+        self.emit(event)
+
+    def omp_cancel_form(self, request_id: str, outcome: str = FORM_OMP_CANCELLED) -> None:
+        """Test hook: omp settled the form itself (a cancel frame, or its timeout)."""
+        if self.open_forms.pop(request_id, None) is not None:
+            self.emit(FormResolved(request_id=request_id, outcome=outcome))
+
+    async def answer_form(
+        self, request_id: str, data: Optional[dict], by: Optional[str] = None
+    ) -> None:
+        """Record one answer (``data`` is ``None`` for a cancel), and raise
+        ``UnknownRequest`` for a form no longer awaiting one, as omp's session does."""
+        if request_id not in self.open_forms:
+            raise UnknownRequest("form %r was already answered or does not exist" % (request_id,))
+        if data is not None:
+            check_form_data(data)
+        del self.open_forms[request_id]
+        self.form_answers.append((request_id, data, by))
+        outcome = FORM_CANCELLED if data is None else FORM_SUBMITTED
+        self.emit(FormResolved(request_id=request_id, outcome=outcome, by=by))
 
     async def interrupt(self) -> None:
         self.interrupted += 1

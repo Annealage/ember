@@ -706,6 +706,8 @@ class HostedFeed:
             base.ThinkingDelta,
             base.PermissionRequest,
             base.PermissionResolved,
+            base.FormRequest,
+            base.FormResolved,
             base.Usage,
             base.RequestUsage,
             base.InputState,
