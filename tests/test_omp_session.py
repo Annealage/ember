@@ -2213,7 +2213,7 @@ async def test_root_compaction_threshold_reaches_omp_overlay(tmp_path, monkeypat
         await session.start()
         args = clients[0].kwargs["extra_args"]
         overlay = json.loads(Path(args[args.index("--config") + 1]).read_text())
-        expected = {"methodOrder": ["remote", "soft"], "experimentalContextManagement": False}
+        expected = {"methodOrder": ["soft"], "experimentalContextManagement": False}
         if threshold:
             expected.update(thresholdTokens=threshold, modelThresholdsEnabled=False)
         assert overlay["compaction"] == expected
@@ -4076,7 +4076,7 @@ async def test_a_deferred_session_launches_omp_with_the_settings_it_needs_outran
         assert json.loads(overlay.read_text()) == {
             "mcp": {"enableProjectConfig": False},
             "compaction": {
-                "methodOrder": ["remote", "soft"],
+                "methodOrder": ["soft"],
                 "experimentalContextManagement": False,
             },
             "tools": {"intentTracing": False, "xdev": True, "xdevDocs": "catalog"},
@@ -4366,7 +4366,7 @@ async def test_every_omp_run_turns_intent_tracing_off_through_the_overlay():
         assert json.loads(overlay.read_text()) == {
             "mcp": {"enableProjectConfig": False},
             "compaction": {
-                "methodOrder": ["remote", "soft"],
+                "methodOrder": ["soft"],
                 "experimentalContextManagement": False,
             },
             "tools": {"intentTracing": False},

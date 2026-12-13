@@ -99,9 +99,8 @@ the summary model, ``compact``, then ``set_model`` and ``set_thinking_level`` ba
 ``get_state`` reported before. omp appends a ``model_change`` entry to the conversation for each
 switch, resets its provider session state on each and reapplies the model's default thinking
 level, hence the explicit restore. The method omp runs is still its own method order
-(``compaction.methodOrder``, which the launch overlay fixes at ``remote`` then ``soft``; omp has
-no RPC to change it); the switch only decides which model the ``soft`` summary uses, as a
-summary model without a provider compaction of its own skips ``remote``. When the summary model's window is smaller
+(``compaction.methodOrder``, which the launch overlay fixes at ``soft``; omp has no RPC to
+change it); the switch only decides which model the ``soft`` summary uses. When the summary model's window is smaller
 than the history, omp splits the history into windows that each fit that model's input budget
 and folds them into one summary; only a single message larger than the budget is clamped, with a
 ``[... N more characters truncated]`` marker, in the text sent for summary. The conversation is
@@ -486,12 +485,11 @@ _XD_SETTINGS = {"tools": {"xdev": True, "xdevDocs": "catalog"}}
 _BASE_SETTINGS = {"mcp": {"enableProjectConfig": False}, "tools": {"intentTracing": False}}
 
 #: Compaction methods, set by this session and not by the user's omp config (the overlay wins).
-#: ``remote`` is the provider's own compaction, usable only on a model that has it; ``soft`` is a
-#: local summary by the active model, which is what a cold compaction on the summary model runs.
-#: ``handoff``, ``snapcompact`` and ``shake`` are left out: a cold compaction must not start a
-#: handoff or write image archives, and omp's context management replaces summaries.
+#: ``soft`` is a text summary by the active model, the same on a local and a provider model.
+#: ``remote`` (a provider's own, possibly opaque, compaction), ``handoff``, ``snapcompact`` (image
+#: archives) and ``shake`` are left out, and omp's context management replaces summaries.
 _COMPACTION_SETTINGS = {
-    "methodOrder": ["remote", "soft"],
+    "methodOrder": ["soft"],
     "experimentalContextManagement": False,
 }
 
