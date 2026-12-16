@@ -645,7 +645,7 @@ async def test_no_base_url_uses_omp_own_configured_providers_directly():
     try:
         assert fake.kwargs["model"] == "titan/qwen3.8-27b"
         assert "PI_CODING_AGENT_DIR" not in fake.kwargs["env"]
-        assert fake.kwargs["env"] == {}
+        assert fake.kwargs["env"] == {"PI_AUTO_QA": "0"}
         assert session.agent_status() == AGENT_READY
     finally:
         await session.close()

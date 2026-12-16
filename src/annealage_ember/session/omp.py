@@ -1674,6 +1674,9 @@ class OmpSession:
                     env["PI_CODING_AGENT_DIR"] = self._profile_dir
                 model_arg = "@%s" % self._model_role if self._model_role else self._model
                 # `RpcClient.start()` merges `env` onto `os.environ`.
+            # omp 19 turns auto-QA on by default: a top-level ``report_issue`` tool that pushes
+            # reports to a remote endpoint. A managed session offers only the tools it names.
+            env["PI_AUTO_QA"] = "0"
             if self._config_rel is not None:
                 env["PI_CONFIG_DIR"] = self._config_rel
             if self._cache_retention is not None:
