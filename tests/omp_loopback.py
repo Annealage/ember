@@ -205,6 +205,9 @@ def write_agent_dir(port, retry=None, settings=None, api="openai-codex-responses
                     {
                         "id": "stub",
                         "name": "stub",
+                        # A reasoning model on a custom endpoint makes omp 19.7.0 probe its thinking
+                        # controls with a burst of side requests, which would take scripted steps.
+                        "reasoning": False,
                         "input": ["text"],
                         "contextWindow": 200000,
                         "maxTokens": 4096,
