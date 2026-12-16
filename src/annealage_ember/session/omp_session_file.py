@@ -22,21 +22,26 @@ cache identity), so ``relocate_session_file`` does it to the file, with these gu
   history survives.
 * **It is strict.** A symlink, a file with another link, a file owned by someone else, a
   header that is not the one ``type: session`` object in the first two lines, a version other
-  than 3 (the version of both 18.4.5 and 18.11.3), a missing id, or any
+  than 3 (the version of 18.4.5, 18.11.3 and 19.7.0), a missing id, or any
   ``additionalDirectories`` (extra workspace roots omp would still look in) raises
   ``SessionFileError`` and the file is left as it was.
 * **It is atomic.** The new file is written beside the old one, flushed, checked, and
   moved over it with ``rename``. An interruption leaves either the original or the finished
   copy, plus at most a ``.migrating-*`` temporary, never a half-written conversation. The
   copy is refused if the file changed while it was read (another writer).
-* **It takes omp's own publish lock.** omp 18.4.5 and 18.11.3 write a session file under two
-  layers (``session-storage.ts``, ``#withPublishLock``): an OS gate named ``.<file>.lock.os``
-  and, inside it, a lockfile ``.<file>.lock`` created with ``O_EXCL`` that older writers still
-  use. The freshness check and the final ``rename`` run under both, so an append that lands
-  between our last look and the rename is impossible while we hold them, and omp's own append
-  waits. The gate on Linux is a bound abstract Unix socket whose name is two xxh64 hashes of the
-  gate path (``crates/pi-natives/src/file_lock``); elsewhere it is an ``flock`` on the
-  persistent sidecar. A lockfile left under the gate is taken over only as omp does it
+* **It takes the publish lock of omp 18.x, with omp's current file lock.** omp 18.4.5 and 18.11.3
+  write a session file under two layers (``session-storage.ts``, ``#withPublishLock``): an OS
+  gate named ``.<file>.lock.os`` and, inside it, a lockfile ``.<file>.lock`` created with
+  ``O_EXCL`` that older writers still use. The freshness check and the final ``rename`` run
+  under both, so an append that lands between our last look and the rename is impossible while
+  we hold them, and the append of such an omp waits. omp 19.7.0 no longer takes either for a
+  session file: its writers claim a ``publish:<path>`` lease from the omp daemon, which a
+  process cannot take from outside. Its ``FileLock`` (``crates/natives/src/file_lock``), which
+  its other files use, is a whole-file ``F_OFD_SETLK`` lock on the persistent sidecar on Linux
+  (``flock`` elsewhere), and it reads a path as held while the abstract Unix socket named by two
+  xxh64 hashes of the gate path is bound, the gate of omp 18.x. The gate here takes both, so it
+  excludes and is excluded by ``FileLock`` and by an omp 18.x writer. Against an omp 19.7.0
+  writer only the freshness check holds. A lockfile left under the gate is taken over only as omp 18.x does it
   (``#stealStalePublishLock``): its pid is dead (``kill(pid, 0)`` gives ESRCH), or its record
   does not parse and is older than omp's lock wait, and it is read again before removal; one
   held by a live pid is waited for and then the migration is refused. Our own migrations and
@@ -57,6 +62,7 @@ file. Resuming one conversation from two processes at once is not supported by o
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import io
@@ -66,6 +72,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import sys
 import tempfile
 import time
@@ -73,7 +80,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
-#: The header ``version`` of omp 18.4.5 and 18.11.3 session files.
+#: The header ``version`` of omp 18.4.5, 18.11.3 and 19.7.0 session files.
 SUPPORTED_VERSIONS = frozenset({3})
 ORIGINAL_SUFFIX = ".cwd-original"
 BACKUP_PREFIX = ".cwd-backup-"
@@ -429,38 +436,74 @@ def _gate_name(gate_path: str) -> str:
     return "omp-file-lock-%016x%016x" % (high, low)
 
 
-class _Gate:
-    """omp's ``FileLock.tryAcquire``: an abstract Unix socket on Linux, an ``flock`` elsewhere."""
+#: ``F_OFD_SETLK`` of Linux (``fcntl`` has no name for it before Python 3.13): a record lock owned
+#: by the open file description, not the process, so two opens of one file in one process conflict.
+_F_OFD_SETLK = getattr(fcntl, "F_OFD_SETLK", 37)
+_FLOCK = struct.Struct("hhqqi")
 
-    def __init__(self, handle) -> None:
-        self._handle = handle
+
+def _bind_legacy_name(gate_path: str) -> "Optional[socket.socket]":
+    """The abstract Unix socket omp 18.x took the gate with, which omp 19.7.0 still reads as held.
+
+    A bound name keeps an older omp, and ``FileLock`` of omp 19.7.0 (it connects to the name),
+    out. ``None`` when another process already binds it."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.bind("\0" + _gate_name(gate_path))
+    except OSError as exc:
+        sock.close()
+        if exc.errno == errno.EADDRINUSE:
+            return None
+        raise
+    return sock
+
+
+class _Gate:
+    """omp's ``FileLock.tryAcquire`` (omp 19.7.0): a lock on the persistent sidecar file.
+
+    On Linux it is a whole-file ``F_OFD_SETLK`` write lock, and the name omp 18.x bound as an abstract
+    Unix socket is bound too, so an older omp that still holds that name keeps us out and sees us.
+    Elsewhere it is an ``flock``."""
+
+    def __init__(self, fd: int, sock: "Optional[socket.socket]") -> None:
+        self._fd = fd
+        self._sock = sock
 
     @classmethod
     def try_acquire(cls, gate_path: str) -> "Optional[_Gate]":
-        if sys.platform.startswith("linux"):
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            try:
-                sock.bind("\0" + _gate_name(gate_path))
-            except OSError as exc:
-                sock.close()
-                if exc.errno == 98:  # EADDRINUSE
-                    return None
-                raise
-            return cls(sock)
-        fd = os.open(gate_path, os.O_RDWR | os.O_CREAT, 0o600)
+        linux = sys.platform.startswith("linux")
+        sock = None
+        if linux:
+            sock = _bind_legacy_name(gate_path)
+            if sock is None:
+                return None
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            fd = os.open(gate_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            if sock is not None:
+                sock.close()
+            raise
+        try:
+            if linux:
+                fcntl.fcntl(fd, _F_OFD_SETLK, _FLOCK.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
             os.close(fd)
-            return None
-        return cls(fd)
+            if sock is not None:
+                sock.close()
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                return None
+            raise
+        return cls(fd, sock)
 
     def release(self) -> None:
-        handle, self._handle = self._handle, None
-        if isinstance(handle, int):
-            os.close(handle)
-        elif handle is not None:
-            handle.close()
+        fd, self._fd = self._fd, None
+        sock, self._sock = self._sock, None
+        if fd is not None:
+            os.close(fd)
+        if sock is not None:
+            sock.close()
 
 
 @contextlib.contextmanager
