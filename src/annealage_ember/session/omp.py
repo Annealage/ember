@@ -194,32 +194,35 @@ class only as correct as one build's private implementation. Instead:
    publish lock, with a backup of every state kept; its module docstring has the guarantees).
    ``_switch_to`` puts the file back if the switch then fails, and a file that cannot be
    moved is a reported reset, or a failure when the resume was strict.
-   ``deferred_tools=True`` widens "every built-in disabled" by exactly two
-   tools, ``read`` and ``write``, which omp uses as the ``xd://`` transport
-   (``read xd://<tool>`` documents a device, ``write xd://<tool>`` runs it). On
-   their own they also reach files, ``local://`` scratch, URLs and every other
-   internal scheme, so ``-e`` loads ``omp_xd_guard.js``, an extension whose
-   ``tool_call`` handler blocks all of that and passes only the devices this
-   session registered (``ANNEALAGE_XD_DEVICES``). ``--no-extensions`` stays, so
+   ``deferred_tools=True`` widens "every built-in disabled" by exactly one
+   tool, ``bash``, which omp (19.7.0 and later) uses as the transport for the
+   host's tools: it mounts each one as a command (``<tool> --help`` documents it,
+   ``<tool> --arg value`` runs it) and lists the commands in a notice instead of
+   shipping every schema. On its own ``bash`` also runs any program and reaches
+   files and the network, so ``-e`` loads ``omp_xd_guard.js``, an extension whose
+   ``tool_call`` handler blocks all of that and passes only one command line that
+   runs a device this session registered (``ANNEALAGE_XD_DEVICES``), with no pipe,
+   redirect, substitution or variable. ``--no-extensions`` stays, so
    project and user extensions and the ``extensions`` setting are still not
-   loaded (checked against a real omp 18.11.3). A device call is dispatched by
-   ``write`` into the same host tool, so the broker gate above still runs. omp
+   loaded (checked against a real omp 19.7.0). A device call is dispatched by
+   ``bash`` into the same host tool, so the broker gate above still runs. omp
    starts without an ``-e`` extension that fails to load, so ``start`` asks
    ``get_available_commands`` for the command the guard registers last and
    fails the session if it is not there. A guard that loads with no usable
    device list blocks every call. Three further conditions are fixed or refused at
-   launch. The settings that mount the tools (``tools.xdev`` on, ``tools.xdevDocs``
-   at ``catalog``) are forced by a ``--config`` overlay, which outranks a user's, a
-   profile's and a project's own, and ``start`` then reads ``get_state`` and fails
-   the session unless the only top-level tools are ``read`` and ``write``
-   (``tools.xdevDocs`` is forced to ``catalog`` but not attested: the prompt is
+   launch. The settings that mount the tools (``tools.commands`` on,
+   ``tools.commandDocs`` at ``catalog``) are forced by a ``--config`` overlay, which
+   outranks a user's, a profile's and a project's own, and ``start`` then reads
+   ``get_state`` and fails the session unless the only top-level tool is ``bash``
+   (``tools.commandDocs`` is forced to ``catalog`` but not attested: the prompt is
    text the caller's instructions can imitate, and a replaced prompt has no device
-   text). In ``instructions_mode="replace"`` omp's own account of ``xd://`` is
-   missing, so ``XD_REPLACE_NOTE``, which names no tool and no schema, is appended to
-   the replacement. A tool whose omp name is one omp answers itself
-   (``report_issue``, ``resolve``, ``reject``, ``propose``, checked in 18.4.5 and
-   18.11.3) is refused, as are two tools that share a name once ``_omp_name`` has
-   applied; a device omp answers itself would otherwise be reachable through the
+   text). In ``instructions_mode="replace"`` omp's own account of the commands is
+   missing from the prompt, so ``XD_REPLACE_NOTE``, which names no tool and no schema,
+   is appended to the replacement; the notice that lists the commands is not part of
+   the prompt, so it still arrives. A tool whose omp name is one omp answers itself
+   (``resolve``, ``reject``, ``propose``, ``report_issue``) or one the shell cannot
+   run as a command is refused, as are two tools that share a name once ``_omp_name``
+   has applied; a device omp answers itself would otherwise be reachable through the
    guard. The guard holds the device names it was launched with, so
    ``set_tool_table`` takes no new table on a deferred session, before or after
    start, and the tools arrive with the next session.
@@ -460,36 +463,38 @@ IDLE_COMPACT_AFTER = 8 * 60.0
 #: A conversation whose last assistant message is older than this has a cold prompt cache.
 COMPACT_COLD_AFTER = 15 * 60.0
 
-#: The built-in tools ``deferred_tools`` enables: the transport for ``xd://`` devices.
-_XD_TRANSPORT_TOOLS = ("read", "write")
+#: The built-in tool ``deferred_tools`` enables: omp runs the mounted host tools as its commands.
+_XD_TRANSPORT_TOOLS = ("bash",)
 #: The first upstream omp release whose ``ask`` tool sends ``form`` UI requests.
 MIN_FORMS_OMP = "19.6.0"
 #: The guard extension ``deferred_tools`` loads (``-e``), shipped beside this module.
 XD_GUARD = Path(__file__).with_name("omp_xd_guard.js")
 #: The command the guard registers last, once its handlers are in place; the proof it loaded.
 XD_GUARD_COMMAND = "annealage-xd-guard"
-#: What a ``deferred_tools`` session with a replaced system prompt is told about ``xd://``.
-#: omp writes its own account of the devices into the prompt it builds, and a replaced prompt
-#: has none, so without this the model would not know the tools exist. It names no tool and no
-#: schema, so it is the same for every run and can sit in a shared prefix.
+#: What a ``deferred_tools`` session with a replaced system prompt is told about its tools.
+#: omp writes its own account of the commands into the prompt it builds, and a replaced prompt
+#: has none, so without this the model would not know how to run the tools. It names no tool and
+#: no schema, so it is the same for every run and can sit in a shared prefix.
 XD_REPLACE_NOTE = (
-    "Your tools are not listed individually; they are xd:// devices reached through the read and "
-    "write tools. `read xd://` lists the tools you can call. `read xd://<tool>` returns one "
-    "tool's description and argument schema; read it before you first call that tool. To call a "
-    "tool, use `write` with path `xd://<tool>` and the arguments as one JSON object in `content`. "
-    "A call with invalid arguments returns the schema: correct it and call again. read and write "
-    "do nothing else in this session: any other path or URL is refused."
+    "Your tools are not listed individually; they are commands of the bash tool, and a notice "
+    "lists the commands you can run. Run `<tool> --help` for one tool's description and argument "
+    "schema; read it before you first call that tool. To call a tool, run `<tool> --arg value` "
+    "with one bash call, or pass the arguments as one JSON object with `<tool> --json '{...}'`. "
+    "A call with invalid arguments returns the usage: correct it and call again. bash does "
+    "nothing else in this session: one tool command per call, with no pipe, redirect, "
+    "substitution or variable, and any other program is refused."
 )
-#: A device name the guard accepts; ``omp_xd_guard.js`` holds the same pattern.
-_XD_DEVICE_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+#: A command word omp mounts a tool under (``tool-commands.ts``). A tool with another name stays
+#: top-level, and ``_confirm_xd_launch`` refuses the launch.
+_XD_DEVICE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 #: Device names omp answers itself, before it looks at the tools a host registered
-#: (``xd-protocol.ts``: ``report_issue`` and the three staged-action devices, the same
-#: in omp 18.4.5 and 18.11.3). A host tool with one of these names would be shadowed
-#: by omp's device and, past the guard, would reach it.
+#: (``resolve``, ``reject`` and ``propose`` are special commands of the bash transport,
+#: ``report_issue`` is the auto-QA tool, omp 19.7.0). A host tool with one of these names
+#: would be shadowed by omp's command and, past the guard, would reach it.
 _XD_RESERVED_DEVICES = frozenset(("report_issue", "resolve", "reject", "propose"))
-#: What ``deferred_tools`` adds to the ``--config`` overlay: the tools mount as
-#: devices, and the prompt lists them instead of inlining their schemas.
-_XD_SETTINGS = {"tools": {"xdev": True, "xdevDocs": "catalog"}}
+#: What ``deferred_tools`` adds to the ``--config`` overlay: the tools mount as bash
+#: commands, and the prompt lists them instead of inlining their schemas.
+_XD_SETTINGS = {"tools": {"commands": True, "commandDocs": "catalog"}}
 #: What every run forces through a ``--config`` overlay, which outranks the user's, the
 #: profile's and the project's settings (a project's ``.omp/settings`` outranks the
 #: agent directory's ``config.yml``, so only the overlay holds). It is the second layer:
@@ -565,18 +570,18 @@ class OmpSession:
     inside omp: the ``host_tool_call`` broker gate, grading and permission cards
     never see it, and omp runs with ``--auto-approve``.
 
-    ``deferred_tools=True`` presents the host tools as ``xd://`` devices instead of
-    top-level tools: the model reads ``xd://<tool>`` for a schema and writes JSON to
-    ``xd://<tool>`` to run it, so the prompt carries a short device listing rather than
-    every schema. It enables omp's built-in ``read`` and ``write`` (``--tools read,write``),
-    the transport, and loads the packaged guard extension (``omp_xd_guard.js``, ``-e``)
-    that blocks every use of them except discovery of, and calls to, this session's own
-    devices; ``--no-extensions`` still keeps project and user extensions out. The guard
-    is told the device names through ``ANNEALAGE_XD_DEVICES``. A ``--config`` overlay
-    forces ``tools.xdev`` and ``tools.xdevDocs=catalog``, ``start`` verifies both, and
-    ``set_tool_table`` refuses a new table (see the module docstring). It cannot be
+    ``deferred_tools=True`` presents the host tools as commands of omp's ``bash`` tool
+    instead of top-level tools: the model runs ``<tool> --help`` for a schema and
+    ``<tool> --arg value`` to run it, so the prompt carries a short listing rather than
+    every schema. It enables omp's built-in ``bash`` (``--tools bash``), the transport,
+    and loads the packaged guard extension (``omp_xd_guard.js``, ``-e``) that blocks every
+    use of it except one command line that runs one of this session's own devices;
+    ``--no-extensions`` still keeps project and user extensions out. The guard is told
+    the device names through ``ANNEALAGE_XD_DEVICES``. A ``--config`` overlay forces
+    ``tools.commands`` and ``tools.commandDocs=catalog``, ``start`` verifies the first,
+    and ``set_tool_table`` refuses a new table (see the module docstring). It cannot be
     combined with ``builtin_tools``: the guard has no top-level tool to allow beyond
-    the two.
+    ``bash``.
 
     ``ask_forms=True`` gives the model omp's ``ask`` tool and draws what it asks as a form
     in the browser. omp is launched ``--mode rpc-ui`` (the plain ``rpc`` mode has no tool
@@ -657,7 +662,7 @@ class OmpSession:
         # omp's own tools to leave enabled (``--tools``); none by default, which
         # is ``--no-tools``. They run inside omp, outside the broker.
         self._builtin_tools = tuple(builtin_tools)
-        # Host tools as ``xd://`` devices behind the packaged guard (class docstring).
+        # Host tools as bash commands behind the packaged guard (class docstring).
         self._deferred_tools = bool(deferred_tools)
         # The ``ask`` tool, with its forms drawn by the browser (class docstring).
         self._ask_forms = bool(ask_forms)
@@ -1987,12 +1992,12 @@ class OmpSession:
     def _confirm_xd_launch(self) -> None:
         """Refuse to go on unless omp started the way ``deferred_tools`` needs.
 
-        Two things can leave ``read`` and ``write`` open or the tools top-level without
-        a word, and both are checked here, before any prompt reaches the model.
+        Two things can leave ``bash`` open or the tools top-level without a word, and
+        both are checked here, before any prompt reaches the model.
 
         omp skips an ``-e`` extension that is missing, does not parse or throws while
-        loading, and starts without it, which here would leave ``read`` and ``write``
-        open to the filesystem and the network. The guard's factory ends by registering
+        loading, and starts without it, which here would leave ``bash`` open to the
+        filesystem and the network. The guard's factory ends by registering
         the ``annealage-xd-guard`` command, so its absence from
         ``get_available_commands`` means the handlers never ran either. The name alone
         proves nothing: a ``.omp/commands/annealage-xd-guard.md`` in the working
@@ -2002,13 +2007,14 @@ class OmpSession:
 
         The ``--config`` overlay outranks every settings file, but a setting is only
         read, never confirmed, by omp. ``get_state`` reports the tools the model is
-        offered: with ``tools.xdev`` on the only top-level tools are ``read`` and
-        ``write``, and with it off every host tool is a top-level tool as well. That
-        structured list is the one thing checked. ``tools.xdevDocs`` is forced to
-        ``catalog`` by the overlay but not attested: it only chooses whether omp's own
-        prompt inlines device schemas (a cost, not a reach), a replaced prompt carries
-        no device text at all, and the prompt is text the caller's own instructions can
-        imitate, so reading it back would prove nothing.
+        offered: with ``tools.commands`` on the only top-level tool is ``bash``, and
+        with it off, or with a tool name the shell cannot run as a command, the host
+        tools are top-level tools as well. That structured list is the one thing
+        checked. ``tools.commandDocs`` is forced to ``catalog`` by the overlay but not
+        attested: it only chooses whether omp's own prompt inlines command schemas (a
+        cost, not a reach), a replaced prompt carries no command text at all, and the
+        prompt is text the caller's own instructions can imitate, so reading it back
+        would prove nothing.
         """
         reply = self._client.request_raw("get_available_commands")
         commands = reply.get("commands") if isinstance(reply, dict) else None
@@ -2020,7 +2026,7 @@ class OmpSession:
         )
         if not loaded:
             raise RuntimeError(
-                "omp did not load the xd:// guard extension (%s), so read and write "
+                "omp did not load the xd guard extension (%s), so bash "
                 "would be unrestricted; refusing to run" % (XD_GUARD,)
             )
         state = self._client.request_raw("get_state")
@@ -2032,8 +2038,8 @@ class OmpSession:
         )
         if offered_names != set(_XD_TRANSPORT_TOOLS):
             raise RuntimeError(
-                "omp offers %s as top-level tools, not just read and write, so the tools are "
-                "not mounted as xd:// devices (tools.xdev); refusing to run"
+                "omp offers %s as top-level tools, not just bash, so the tools are "
+                "not mounted as bash commands (tools.commands); refusing to run"
                 % (
                     sorted(offered_names, key=str)
                     if offered_names is not None
@@ -2047,29 +2053,30 @@ class OmpSession:
             if self._deferred_tools:
                 return (
                     "ask_forms cannot be combined with deferred_tools: the guard allows "
-                    "no top-level tool beyond read and write"
+                    "no top-level tool beyond bash"
                 )
         if self._deferred_tools:
             if self._builtin_tools:
                 return (
                     "deferred_tools cannot be combined with builtin_tools: the guard "
-                    "allows no top-level tool beyond read and write"
+                    "allows no top-level tool beyond bash"
                 )
             seen = {}
             for name in self._tool_table:
                 device = _omp_name(name)
                 if not _XD_DEVICE_NAME.fullmatch(device):
                     return (
-                        "tool %r cannot be an xd:// device: its name has characters the guard refuses"
+                        "tool %r cannot be a bash command: omp mounts only names that start with a letter "
+                        "or underscore and have letters, digits, underscore, dot or hyphen after"
                         % (name,)
                     )
                 if device.lower() in _XD_RESERVED_DEVICES:
                     return (
-                        "tool %r cannot be an xd:// device: omp answers xd://%s itself, ahead "
+                        "tool %r cannot be a bash command: omp answers %s itself, ahead "
                         "of any tool the host registered" % (name, device)
                     )
                 if seen.setdefault(device.lower(), name) != name:
-                    return "tools %r and %r are both xd://%s once omp names them" % (
+                    return "tools %r and %r are both the command %s once omp names them" % (
                         seen[device.lower()],
                         name,
                         device,

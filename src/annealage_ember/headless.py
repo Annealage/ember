@@ -1423,22 +1423,21 @@ async def run_prompt(
     interactive equivalent: ``create_app`` never enables them.
 
     ``deferred_tools`` (omp only, default ``False``) presents the ``ToolSet`` as
-    ``xd://`` devices rather than top-level tools: the model reads ``xd://<tool>`` for
-    a schema and writes JSON to ``xd://<tool>`` to run it, and the prompt carries a
-    device listing instead of every schema. It turns on omp's ``read`` and ``write``
-    as that transport and loads a packaged guard extension that refuses every other
-    use of them: a read or write of a file, a ``local://`` path, a URL or any other
-    internal scheme, and any device that is not one of this run's tools, so no
-    filesystem or network reach is added. A device call still runs the ``ToolSet``
-    handler, so grading, ``grant`` and the permission broker apply to it exactly as to
-    a top-level call. ``RunResult.calls`` lists what omp reports, which is the
-    transport (``read``, ``write``) and not the device behind it.
+    commands of omp's ``bash`` tool rather than top-level tools: the model runs
+    ``<tool> --help`` for a schema and ``<tool> --arg value`` to run it, and the prompt
+    carries a command listing instead of every schema. It turns on omp's ``bash`` as that
+    transport and loads a packaged guard extension that refuses every other use of it:
+    any program that is not one of this run's tools, and any pipe, redirect, substitution,
+    variable or second command, so no filesystem or network reach is added. A tool call
+    still runs the ``ToolSet`` handler, so grading, ``grant`` and the permission broker
+    apply to it exactly as to a top-level call. ``RunResult.calls`` lists what omp
+    reports, which is the transport (``bash``) and not the tool behind it.
     ``--no-extensions`` still keeps project and user extensions out, and a ``--config``
     overlay forces the settings that mount the tools over any profile or project
     setting (the run fails before the prompt if omp does not report them in force).
-    With ``system_mode='replace'`` a short generic note on using ``xd://`` (no tool names or
-    schemas) is appended to the replacement, since omp's own account of it is not in a
-    replaced prompt.
+    With ``system_mode='replace'`` a short generic note on using the commands (no tool
+    names or schemas) is appended to the replacement, since omp's own account of them is
+    not in a replaced prompt.
     A tool named ``report_issue``, ``resolve``, ``reject`` or ``propose``, which omp
     answers itself, fails the run, as do two tools that share a name once omp names
     them. It cannot be combined with ``builtin_tools``, and the Claude backend refuses it.

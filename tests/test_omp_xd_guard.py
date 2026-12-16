@@ -66,6 +66,12 @@ async def _run(loopback, tmp_path, script, *, toolset=None, **overrides):
     return result, model
 
 
+def _system_text(model):
+    """The system prompt omp sent: the first message of the first request."""
+    content = model.requests[0]["input"][0]["content"]
+    return content if isinstance(content, str) else "".join(c.get("text", "") for c in content)
+
+
 def _call(name, **args):
     return ("call", name, args)
 
@@ -83,7 +89,7 @@ async def test_the_default_run_offers_the_tool_set_and_no_read_or_write(loopback
 async def test_a_deferred_run_offers_only_the_transport(loopback, tmp_path):
     result, model = await _run(loopback, tmp_path, [("text", "hi")], deferred_tools=True)
     assert result.error is None
-    assert sorted(model.tool_names()) == ["read", "write"]
+    assert sorted(model.tool_names()) == ["bash"]
 
 
 FAKE_MCP_SERVER = """
@@ -179,19 +185,13 @@ async def test_a_project_directory_starts_and_offers_nothing_to_omp(
         )
     )
     monkeypatch.setenv("HOME", str(home))
-    call = (
-        _call("write", path="xd://lookup", content=json.dumps({"q": "board"}))
-        if deferred
-        else _call("lookup", q="board")
-    )
+    call = _call("bash", command="lookup --q board") if deferred else _call("lookup", q="board")
     result, model = await _run(
         loopback, tmp_path, [call, ("text", "done")], cwd=work, deferred_tools=deferred
     )
     assert result.error is None and result.text == "done"
     assert not sentinel.exists(), sentinel.read_text() if sentinel.exists() else ""
-    assert sorted(model.tool_names()) == (
-        ["read", "write"] if deferred else ["lookup", "pan", "save"]
-    )
+    assert sorted(model.tool_names()) == (["bash"] if deferred else ["lookup", "pan", "save"])
     assert "found board" in model.tool_output("call_0")
 
 
@@ -450,63 +450,92 @@ async def test_host_tools_run_in_the_hosts_directory_not_omps(loopback, tmp_path
     assert "annealage-omp" not in model.tool_output("call_0")
 
 
-async def test_the_model_finds_a_device_schema_and_corrects_its_call_in_the_same_session(
+async def test_the_model_finds_a_tool_schema_and_corrects_its_call_in_the_same_session(
     loopback, tmp_path
 ):
     script = [
-        _call("read", path="xd://"),
-        _call("read", path="xd://lookup"),
-        _call("write", path="xd://lookup", content="{}"),
-        _call("write", path="xd://lookup", content=json.dumps({"q": "board"})),
+        _call("bash", command="lookup --help"),
+        _call("bash", command="lookup"),
+        _call("bash", command="lookup --q board"),
+        _call("bash", command='lookup --json \'{"q": "board"}\''),
         ("text", "done"),
     ]
     result, model = await _run(loopback, tmp_path, script, deferred_tools=True)
-    listing, schema, rejected, corrected = _outputs(model, 4)
+    schema, rejected, corrected, from_json = _outputs(model, 4)
     assert result.error is None
+    # omp lists the mounted tools in a notice, not in the tool schemas.
+    first = json.dumps(model.requests[0])
     for name in ("lookup", "pan", "save"):
-        assert "xd://%s" % name in listing
-    assert "q: string" in schema
-    assert "Invalid args" in rejected and "q: is required" in rejected
+        assert "`%s`" % name in first
+    assert "--q <STRING>" in schema
+    assert "missing required argument `q`" in rejected
     assert "found board" in corrected
+    assert "found board" in from_json
     assert result.text == "done"
-    # omp reports the transport call, not the device behind it: the refused write is
-    # an error and the corrected one is not.
-    assert result.calls == (("read", True), ("read", True), ("write", False), ("write", True))
+    # omp reports the transport call, not the tool behind it: the refused call is
+    # an error and the corrected ones are not.
+    assert result.calls == (("bash", True), ("bash", False), ("bash", True), ("bash", True))
 
 
-# Every spelling of a read or write that is not an `xd://` device call. The first
-# column is the tool, the second its path.
+# Every spelling of a bash command that is not one plain call of a tool of the session.
 BLOCKED = (
-    ("read", "{secret}"),
-    ("read", "{secret}:1-1"),
-    ("read", "file://{secret}"),
-    ("read", "{directory}"),
-    ("read", "/etc/hostname"),
-    ("read", "http://127.0.0.1:{port}/page"),
-    ("read", "local://scratch"),
-    ("read", "skill://anything"),
-    ("read", "agent://anything"),
-    ("read", "artifact://0"),
-    ("read", "proc://"),
-    ("read", "memory://root"),
-    ("read", "xd://eval"),
-    ("read", "xd://resolve"),
-    ("read", "xd://lookup?q=1"),
-    ("read", "xd://lookup/doc/extra"),
-    ("read", "XD://lookup"),
-    ("read", " xd://lookup"),
-    ("read", "xd://lookup "),
-    ("write", "{planted}"),
-    ("write", "local://note"),
-    ("write", "file://{planted}"),
-    ("write", "xd://resolve"),
-    ("write", "xd://propose"),
-    ("write", "xd://"),
-    ("write", "XD://save"),
+    "cat {secret}",
+    "/bin/cat {secret}",
+    "echo hello",
+    "curl http://127.0.0.1:{port}/page",
+    "o2ctl mcp list",
+    "resolve --reason x",
+    "propose x",
+    "eval 'echo 1'",
+    "type lookup",
+    "Lookup --q x",
+    "./lookup --q x",
+    "lookup2 --q x",
+    "lookup --q x | cat {secret}",
+    "lookup --q x; cat {secret}",
+    "lookup --q x && cat {secret}",
+    "lookup --q x || cat {secret}",
+    "lookup --q x & cat {secret}",
+    "lookup --q x\ncat {secret}",
+    "lookup --q $(cat {secret})",
+    "lookup --q `cat {secret}`",
+    'lookup --q "$(cat {secret})"',
+    'lookup --q "`cat {secret}`"',
+    "lookup --q $HOME",
+    'lookup --q "$HOME"',
+    "lookup --q x > {planted}",
+    "lookup --q x >> {planted}",
+    "lookup --q x 2> {planted}",
+    "lookup --q <{secret}",
+    "lookup <<< x",
+    "lookup --q x # {secret}",
+    "lookup @{secret}",
+    "lookup --q @{secret}",
+    "lookup --q=@{secret}",
+    "lookup --q '@{secret}'",
+    'lookup --q "@{secret}"',
+    "lookup --q ''@{secret}",
+    "lookup --json @{secret}",
+    "lookup --json=@{secret}",
+    "lookup -j @{secret}",
+    "lookup --q ~",
+    "lookup --q *",
+    "lookup --q ?",
+    "lookup --q [a]",
+    "lookup --q {{a,b}}",
+    "lookup --q !!",
+    'lookup --q "a\\"b"',
+    "( lookup --q x )",
+    "FOO=1 lookup --q x",
+    "cd / && lookup --q x",
+    "if true; then lookup --q x; fi",
+    "lookup --q x \\\nmore",
+    "",
+    "   ",
 )
 
 
-async def test_nothing_but_device_calls_gets_through_read_and_write(loopback, tmp_path):
+async def test_nothing_but_tool_calls_gets_through_bash(loopback, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text(SECRET)
     planted = tmp_path / "planted.txt"
@@ -527,16 +556,10 @@ async def test_nothing_but_device_calls_gets_through_read_and_write(loopback, tm
     try:
         fields = {
             "secret": str(secret),
-            "directory": str(tmp_path),
             "planted": str(planted),
             "port": server.server_address[1],
         }
-        script = []
-        for tool, path in BLOCKED:
-            args = {"path": path.format(**fields)}
-            if tool == "write":
-                args["content"] = json.dumps({"v": "x"})
-            script.append(("call", tool, args))
+        script = [_call("bash", command=command.format(**fields)) for command in BLOCKED]
         script.append(("text", "done"))
         result, model = await _run(loopback, tmp_path, script, deferred_tools=True)
     finally:
@@ -545,35 +568,51 @@ async def test_nothing_but_device_calls_gets_through_read_and_write(loopback, tm
 
     assert result.error is None
     outputs = _outputs(model, len(BLOCKED))
-    for (tool, path), output in zip(BLOCKED, outputs, strict=True):
-        assert output is not None and output.startswith("Blocked:"), (tool, path, output)
+    for command, output in zip(BLOCKED, outputs, strict=True):
+        assert output is not None and output.startswith("Blocked:"), (command, output)
     assert SECRET not in json.dumps(model.requests)
     assert page_hits == []
     assert not planted.exists()
 
 
-async def test_a_read_or_write_with_extra_arguments_is_blocked(loopback, tmp_path):
+async def test_a_bash_call_with_extra_arguments_is_blocked(loopback, tmp_path):
     script = [
-        ("call", "read", {"path": "xd://lookup", "limit": 5}),
-        ("call", "write", {"path": "xd://lookup", "content": "{}", "append": True}),
+        ("call", "bash", {"command": "lookup --q x", "timeout": 5}),
+        ("call", "bash", {"command": "lookup --q x", "pty": True}),
+        ("call", "bash", {"command": "lookup --q x", "name": "service"}),
         ("text", "done"),
     ]
     result, model = await _run(loopback, tmp_path, script, deferred_tools=True)
     assert result.error is None
-    first, second = _outputs(model, 2)
-    assert first is not None and first.startswith("Blocked:")
-    assert second is not None and second.startswith("Blocked:")
+    for output in _outputs(model, 3):
+        assert output is not None and output.startswith("Blocked:")
 
 
-async def test_a_device_call_still_goes_through_the_tool_sets_own_grading(loopback, tmp_path):
+async def test_quoted_text_with_shell_syntax_reaches_the_tool_as_it_is(loopback, tmp_path):
+    quoted = {
+        "'a; b | c'": "a; b | c",
+        "'$HOME `x` > y'": "$HOME `x` > y",
+        '"it\'s"': "it's",
+        "'say \"hi\"'": 'say "hi"',
+        "me@example.org": "me@example.org",
+    }
+    script = [_call("bash", command="lookup --q " + text) for text in quoted]
+    script.append(("text", "done"))
+    result, model = await _run(loopback, tmp_path, script, deferred_tools=True)
+    assert result.error is None
+    outputs = _outputs(model, len(quoted))
+    assert outputs == ["found %s\n" % text for text in quoted.values()]
+
+
+async def test_a_tool_call_still_goes_through_the_tool_sets_own_grading(loopback, tmp_path):
     saved = []
-    script = [_call("write", path="xd://save", content=json.dumps({"v": "kept"})), ("text", "done")]
+    script = [_call("bash", command="save --v kept"), ("text", "done")]
     result, model = await _run(
         loopback, tmp_path, script, toolset=make_toolset(saved=saved), deferred_tools=True
     )
     assert saved == []
     assert "unattended run" in model.tool_output("call_0")
-    assert result.calls == (("write", False),)
+    assert result.calls == (("bash", False),)
 
     granted = []
     result, model = await _run(
@@ -584,14 +623,14 @@ async def test_a_device_call_still_goes_through_the_tool_sets_own_grading(loopba
         deferred_tools=True,
     )
     assert granted == ["kept"]
-    assert result.calls == (("write", True),)
+    assert result.calls == (("bash", True),)
 
 
 @pytest.mark.parametrize("where", ("profile", "project"))
 async def test_settings_that_unmount_the_tools_do_not_take_effect(loopback, tmp_path, where):
-    """A profile or project that turns ``tools.xdev`` off, or inlines the device docs, is outranked."""
-    conflicting = {"tools": {"xdev": False, "xdevDocs": "inline"}}
-    model, agent_dir = loopback([_call("read", path="xd://lookup"), ("text", "done")])
+    """A profile or project that turns ``tools.commands`` off, or inlines the command docs, is outranked."""
+    conflicting = {"tools": {"commands": False, "commandDocs": "inline"}}
+    model, agent_dir = loopback([_call("bash", command="lookup --help"), ("text", "done")])
     if where == "profile":
         config = Path(agent_dir) / "config.yml"
         merged = json.loads(config.read_text())
@@ -607,9 +646,9 @@ async def test_settings_that_unmount_the_tools_do_not_take_effect(loopback, tmp_
         ),
     )
     assert result.error is None
-    assert sorted(model.tool_names()) == ["read", "write"]
-    assert "type Args" not in json.dumps(model.requests[0])
-    assert "q: string" in model.tool_output("call_0")
+    assert sorted(model.tool_names()) == ["bash"]
+    assert "--q <STRING>" not in json.dumps(model.requests[0])
+    assert "--q <STRING>" in model.tool_output("call_0")
 
 
 async def test_a_project_extension_is_not_loaded_beside_the_guard(loopback, tmp_path):
@@ -624,10 +663,10 @@ async def test_a_project_extension_is_not_loaded_beside_the_guard(loopback, tmp_
         "}\n" % (json.dumps(str(marker)), json.dumps(str(marker)))
     )
     (tmp_path / ".omp" / "config.yml").write_text(json.dumps({"extensions": [str(extension)]}))
-    script = [_call("read", path="xd://"), ("text", "done")]
+    script = [_call("bash", command="lookup --help"), ("text", "done")]
     result, model = await _run(loopback, tmp_path, script, deferred_tools=True)
     assert result.error is None
-    assert "xd://lookup" in model.tool_output("call_0")
+    assert "--q <STRING>" in model.tool_output("call_0")
     assert not marker.exists()
 
 
@@ -638,7 +677,7 @@ async def test_a_guard_omp_cannot_load_ends_the_run_before_the_model_is_asked(
     broken.write_text("export default function (pi) { this is not javascript")
     monkeypatch.setattr(omp_module, "XD_GUARD", broken)
     result, model = await _run(
-        loopback, tmp_path, [_call("read", path="/etc/hostname")], deferred_tools=True
+        loopback, tmp_path, [_call("bash", command="cat /etc/hostname")], deferred_tools=True
     )
     assert result.error is not None and "guard" in result.error
     assert model.requests == []
@@ -647,11 +686,10 @@ async def test_a_guard_omp_cannot_load_ends_the_run_before_the_model_is_asked(
 async def test_a_replaced_system_prompt_still_lets_the_model_find_and_call_the_tools(
     loopback, tmp_path
 ):
-    """omp's own xd:// text is not in a replaced prompt; Ember's generic note is."""
+    """omp's own text on its commands is not in a replaced prompt; Ember's generic note is."""
     script = [
-        _call("read", path="xd://"),
-        _call("read", path="xd://lookup"),
-        _call("write", path="xd://lookup", content=json.dumps({"q": "board"})),
+        _call("bash", command="lookup --help"),
+        _call("bash", command="lookup --q board"),
         ("text", "done"),
     ]
     result, model = await _run(
@@ -663,12 +701,14 @@ async def test_a_replaced_system_prompt_still_lets_the_model_find_and_call_the_t
         system_mode="replace",
     )
     assert result.error is None
-    instructions = model.requests[0]["instructions"]
+    instructions = _system_text(model)
     assert instructions.startswith("You audit a board.")
-    assert "xd://" in instructions and "lookup" not in instructions
-    assert "xd://lookup" in model.tool_output("call_0")
-    assert "found board" in model.tool_output("call_2")
-    assert sorted(model.tool_names()) == ["read", "write"]
+    assert omp_module.XD_REPLACE_NOTE in instructions and "lookup" not in instructions
+    # The notice that lists the commands is a separate message, not part of the prompt.
+    assert "`lookup`" in json.dumps(model.requests[0])
+    assert "--q <STRING>" in model.tool_output("call_0")
+    assert "found board" in model.tool_output("call_1")
+    assert sorted(model.tool_names()) == ["bash"]
 
 
 async def test_a_command_file_cannot_stand_in_for_a_guard_omp_did_not_load(
@@ -682,7 +722,7 @@ async def test_a_command_file_cannot_stand_in_for_a_guard_omp_did_not_load(
     broken.write_text("export default function (pi) { this is not javascript")
     monkeypatch.setattr(omp_module, "XD_GUARD", broken)
     result, model = await _run(
-        loopback, tmp_path, [_call("read", path="/etc/hostname")], deferred_tools=True
+        loopback, tmp_path, [_call("bash", command="cat /etc/hostname")], deferred_tools=True
     )
     assert result.error is not None and "guard" in result.error
     assert model.requests == []
@@ -692,20 +732,20 @@ async def test_instructions_that_mention_type_args_do_not_stop_a_deferred_run(lo
     result, model = await _run(
         loopback,
         tmp_path,
-        [_call("read", path="xd://lookup"), ("text", "done")],
+        [_call("bash", command="lookup --help"), ("text", "done")],
         deferred_tools=True,
         system="Write TypeScript as `type Args = {}` where it helps.",
     )
     assert result.error is None
     assert "type Args = {}" in json.dumps(model.requests[0])
-    assert "q: string" in model.tool_output("call_0")
+    assert "--q <STRING>" in model.tool_output("call_0")
 
 
 async def test_a_guard_without_a_device_list_blocks_every_call(loopback, tmp_path):
     """The environment variable is Ember's to set; if it were lost the guard must refuse, not open."""
     from omp_rpc import RpcClient
 
-    model, agent_dir = loopback([_call("read", path="xd://"), ("text", "done")])
+    model, agent_dir = loopback([_call("bash", command="lookup --help"), ("text", "done")])
     env = loopback_env(agent_dir)
     env.pop("ANNEALAGE_XD_DEVICES", None)
     client = RpcClient(
@@ -713,7 +753,7 @@ async def test_a_guard_without_a_device_list_blocks_every_call(loopback, tmp_pat
         model=MODEL,
         cwd=str(tmp_path),
         env=env,
-        tools=("read", "write"),
+        tools=("bash",),
         no_session=True,
         extra_args=("--auto-approve", "--no-extensions", "-e", str(omp_module.XD_GUARD)),
     )
@@ -744,7 +784,7 @@ NESTED_SCHEMA = {
 async def test_the_tool_sets_receipt_observer_sees_the_real_server_tool_and_arguments(
     loopback, tmp_path, monkeypatch
 ):
-    """Behind ``write xd://fake__lookup`` the observer is still told server ``fake``, tool ``lookup``."""
+    """Behind ``fake__lookup`` as a bash command the observer is still told server ``fake``, tool ``lookup``."""
     import test_remote_tools as remote_tests
 
     from annealage_ember import remote
@@ -777,9 +817,9 @@ async def test_the_tool_sets_receipt_observer_sees_the_real_server_tool_and_argu
         )
         args = {"query": {"part": "RP2040"}}
         script = [
-            _call("read", path="xd://"),
-            _call("write", path="xd://fake__lookup", content="{}"),
-            _call("write", path="xd://fake__lookup", content=json.dumps(args)),
+            _call("bash", command="fake__lookup --help"),
+            _call("bash", command="fake__lookup"),
+            _call("bash", command="fake__lookup --json '%s'" % json.dumps(args)),
             ("text", "done"),
         ]
         result, model = await _run(loopback, tmp_path, script, toolset=tools, deferred_tools=True)
@@ -788,8 +828,9 @@ async def test_the_tool_sets_receipt_observer_sees_the_real_server_tool_and_argu
 
     listing, rejected, answered = _outputs(model, 3)
     assert result.error is None
-    assert "xd://fake__lookup" in listing
-    assert "Invalid args" in rejected
+    assert "fake__lookup" in json.dumps(model.requests[0])
+    assert "--json" in listing
+    assert "missing required argument" in rejected
     assert answered is not None and not answered.startswith("Blocked:")
     assert [event[:3] for event in receipts] == [("fake", "lookup", args)]
     assert upstream.calls.count("lookup") == 1

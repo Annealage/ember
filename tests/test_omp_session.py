@@ -3969,7 +3969,7 @@ class XdFakeRpcClient(FakeRpcClient):
         {"name": "fast", "source": "builtin"},
         {"name": "annealage-xd-guard", "source": "extension"},
     )
-    top_level = ("read", "write")
+    top_level = ("bash",)
 
     def request_raw(self, command_type, **payload):
         if command_type == "get_available_commands":
@@ -4024,7 +4024,7 @@ async def test_a_tool_named_like_an_omp_device_cannot_be_deferred(name):
     try:
         assert session.agent_status() == AGENT_UNAVAILABLE
         assert built == []
-        assert "omp answers xd://%s itself" % name in _error_text(recorder)
+        assert "omp answers %s itself" % name in _error_text(recorder)
     finally:
         await session.close()
 
@@ -4038,7 +4038,7 @@ async def test_two_tools_that_become_one_device_name_cannot_be_deferred():
     try:
         assert session.agent_status() == AGENT_UNAVAILABLE
         assert built == []
-        assert "are both xd://%s once omp names them" % renamed in _error_text(recorder)
+        assert "are both the command %s once omp names them" % renamed in _error_text(recorder)
     finally:
         await session.close()
 
@@ -4049,7 +4049,7 @@ async def test_a_deferred_session_with_the_tools_mounted_starts():
     try:
         assert session.agent_status() == AGENT_READY
         (client,) = built
-        assert client.kwargs["tools"] == ("read", "write")
+        assert client.kwargs["tools"] == ("bash",)
         assert json.loads(client.kwargs["env"]["ANNEALAGE_XD_DEVICES"]) == ["lookup"]
     finally:
         await session.close()
@@ -4059,14 +4059,14 @@ async def test_a_deferred_session_with_the_tools_mounted_starts():
 @pytest.mark.parametrize(
     ("override", "expected"),
     (
-        ({"commands": ({"name": "fast", "source": "builtin"},)}, "did not load the xd:// guard"),
+        ({"commands": ({"name": "fast", "source": "builtin"},)}, "did not load the xd guard"),
         (
             # A .omp/commands/annealage-xd-guard.md in the working directory: the same name.
             {"commands": ({"name": "annealage-xd-guard", "source": "file"},)},
-            "did not load the xd:// guard",
+            "did not load the xd guard",
         ),
-        ({"top_level": ("read", "write", "lookup")}, "tools.xdev"),
-        ({"top_level": ()}, "tools.xdev"),
+        ({"top_level": ("bash", "lookup")}, "tools.commands"),
+        ({"top_level": ()}, "tools.commands"),
     ),
 )
 async def test_a_deferred_session_that_omp_did_not_set_up_as_asked_does_not_start(
@@ -4096,7 +4096,7 @@ async def test_a_deferred_session_launches_omp_with_the_settings_it_needs_outran
                 "methodOrder": ["soft"],
                 "experimentalContextManagement": False,
             },
-            "tools": {"intentTracing": False, "xdev": True, "xdevDocs": "catalog"},
+            "tools": {"intentTracing": False, "commands": True, "commandDocs": "catalog"},
         }
         assert "--no-extensions" in args and "-e" in args
     finally:
@@ -4151,7 +4151,7 @@ async def test_a_tool_table_offered_before_a_deferred_session_starts_is_not_take
 async def test_a_replaced_prompt_is_given_the_generic_xd_guidance_and_an_appended_one_is_not(
     mode, has_note
 ):
-    """omp writes its own account of xd:// into a prompt it builds; a replacement has none."""
+    """omp writes its own account of its tool commands into a prompt it builds; a replacement has none."""
     built = []
 
     def factory(**kwargs):
