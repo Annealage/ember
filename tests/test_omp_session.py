@@ -153,7 +153,7 @@ class FakeRpcClient:
     def get_session_stats(self):
         return SimpleNamespace(cost=self.cost, tokens=SimpleNamespace(**self.tokens))
 
-    def switch_session(self, session_path, *, provider=None, model_id=None):
+    def switch_session(self, *, session_path, provider=None, model_id=None):
         self.switch_calls.append(session_path)
         self.switch_models.append((provider, model_id))
         self.session_file = str(session_path)
@@ -2085,11 +2085,11 @@ async def test_usage_is_the_whole_conversation_s_from_the_start_of_a_resume_thro
     conversation = write_conversation(tmp_path / "conversation.jsonl")
     switch = FakeRpcClient.switch_session
 
-    def resume_with_history(self, session_path):
+    def resume_with_history(self, *, session_path):
         self.cost = 1.5
         self.tokens = {"input": 9000, "output": 1200, "cache_read": 30000, "cache_write": 800}
         self.context_usage = SimpleNamespace(tokens=41000, context_window=200000, percent=20.5)
-        return switch(self, session_path)
+        return switch(self, session_path=session_path)
 
     monkeypatch.setattr(FakeRpcClient, "switch_session", resume_with_history)
     session, fake, recorder, broker = await _started_session(
@@ -2306,7 +2306,7 @@ async def test_a_resume_moves_the_conversation_to_omps_directory_and_puts_it_bac
     original = conversation.read_bytes()
     seen = {}
 
-    def switch(self, session_path):
+    def switch(self, *, session_path):
         seen["header"] = json.loads(Path(session_path).read_text().splitlines()[0])
         if omp_refuses:
             raise RpcCommandError("Invalid session file")
@@ -2338,7 +2338,7 @@ async def test_a_conversation_omp_cannot_open_is_reported_and_the_session_starts
 ):
     broken = write_conversation(tmp_path / "broken.jsonl")
 
-    def refuse(self, session_path):
+    def refuse(self, *, session_path):
         raise RpcCommandError("Invalid session file")
 
     monkeypatch.setattr(FakeRpcClient, "switch_session", refuse)
@@ -3195,8 +3195,10 @@ class ResumingModelClient(FakeRpcClient):
             self.model = SimpleNamespace(provider=provider, id=model_id)
         self.prompt_runtimes = []
 
-    def switch_session(self, session_path, *, provider=None, model_id=None):
-        result = super().switch_session(session_path, provider=provider, model_id=model_id)
+    def switch_session(self, *, session_path, provider=None, model_id=None):
+        result = super().switch_session(
+            session_path=session_path, provider=provider, model_id=model_id
+        )
         if provider:
             self.model = SimpleNamespace(provider=provider, id=model_id)
         else:
@@ -3351,10 +3353,12 @@ async def test_resume_reapplies_the_model_omp_resolved_for_the_role(tmp_path, ro
 )
 async def test_resume_selection_failure_never_admits_a_turn(tmp_path, failure):
     class FailedSelection(ResumingModelClient):
-        def switch_session(self, session_path, *, provider=None, model_id=None):
+        def switch_session(self, *, session_path, provider=None, model_id=None):
             if failure == "model_not_applied":
                 provider = model_id = None
-            return super().switch_session(session_path, provider=provider, model_id=model_id)
+            return super().switch_session(
+                session_path=session_path, provider=provider, model_id=model_id
+            )
 
         def set_model(self, provider, model_id):
             if failure == "model_rpc":
@@ -4426,7 +4430,7 @@ async def test_strict_resume_never_starts_a_new_conversation_on_failure(tmp_path
     clients = []
 
     class ResumeClient(FakeRpcClient):
-        def switch_session(self, session_path, **kwargs):
+        def switch_session(self, *, session_path, **kwargs):
             self.switch_calls.append(session_path)
             if failure == "refused":
                 raise RpcCommandError("cannot open conversation")
@@ -4476,9 +4480,9 @@ async def test_strict_resume_after_tool_result_uses_restored_native_conversation
             self.session_id = "01a1bcff-23d0-721e-a922-e8707eae2c5e"
             self.opened_body = None
 
-        def switch_session(self, session_path, **kwargs):
+        def switch_session(self, *, session_path, **kwargs):
             self.opened_body = conversation_body(session_path)
-            return super().switch_session(session_path, **kwargs)
+            return super().switch_session(session_path=session_path, **kwargs)
 
     def factory(**kwargs):
         client = Transport(**kwargs)
@@ -4593,8 +4597,8 @@ async def test_strict_resume_rejects_a_different_native_identity(tmp_path, misma
     clients = []
 
     class IdentityClient(FakeRpcClient):
-        def switch_session(self, path, **kwargs):
-            result = super().switch_session(path, **kwargs)
+        def switch_session(self, *, session_path, **kwargs):
+            result = super().switch_session(session_path=session_path, **kwargs)
             self.session_id = "different-id"
             return result
 

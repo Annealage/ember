@@ -819,9 +819,9 @@ class DurableRpcClient(FakeRpcClient):
         state.thinking_level = self.thinking_level
         return state
 
-    def switch_session(self, path, **_model):
-        self.switches.append(path)
-        self.session_file = str(path)
+    def switch_session(self, *, session_path, **_model):
+        self.switches.append(session_path)
+        self.session_file = str(session_path)
         self.model = SimpleNamespace(provider="prov", id="model")
         self.thinking_level = "high"
         return SimpleNamespace(cancelled=False)
@@ -975,7 +975,7 @@ async def test_native_resume_failure_never_submits_into_fresh_conversation(
     state_dir = tmp_path / "conversation"
     first = await run_prompt("original", **make_args(tmp_path, state_dir=state_dir))
 
-    def refuse(self, path, **_model):
+    def refuse(self, *, session_path, **_model):
         if failure == "rpc_error":
             raise RuntimeError("native switch failed")
         return SimpleNamespace(cancelled=failure == "cancelled")

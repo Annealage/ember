@@ -2127,7 +2127,7 @@ class OmpSession:
                 # conversation whose saved model this profile cannot use.
                 kwargs = {"provider": model[0], "model_id": model[1]} if model else {}
                 result = await self._run_blocking(
-                    self._client.switch_session, session_file, **kwargs
+                    self._client.switch_session, session_path=session_file, **kwargs
                 )
                 if getattr(result, "cancelled", False):
                     reason = "omp cancelled the switch to %s" % session_file
