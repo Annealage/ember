@@ -119,6 +119,10 @@ compactions run inside omp and do not pass through any of this; the session only
 end (``auto_compaction_end``) as one ``completed``, ``failed`` or ``skipped`` ``Compaction``
 event, so a host that acts on a completed compaction sees each exactly once.
 
+Text that does reach ``prompt`` and starts with ``/`` is sent behind a backslash so omp does not run
+it as its own command, and a prompt omp answers with ``agentInvoked: false`` (it handled the text
+itself and started no agent) ends its turn at once (``TurnEnd``), because no ``agent_end`` will.
+
 **System prompt replacement.** ``instructions_mode='replace'`` (headless ``system_mode``)
 writes the instructions and the renamed-tools note to a file and passes omp ``--system-prompt
 <path>`` through ``extra_args`` (``omp_rpc`` has no keyword for it) instead of
@@ -1133,6 +1137,9 @@ class OmpSession:
                 None, turn_images.expand_turn_blocks, blocks, self.cwd
             )
             message, images = _to_omp_prompt(expanded)
+            # A user message beginning with a slash must not invoke an omp command.
+            if message.startswith("/"):
+                message = "\\" + message
             if self._automation_attempt_id is not None and (
                 self._automation_interrupted or self._closing
             ):
@@ -1149,18 +1156,26 @@ class OmpSession:
                 # gets the check just before the call.
                 gate = getattr(self._client, "send_gate", None)
                 if check is None:
-                    return self._client.prompt(message, images=images)
+                    return _prompt_invoked(self._client, message, images)
                 if gate is None:
                     refusal = check()
                     if refusal:
                         raise RuntimeError(refusal)
-                    return self._client.prompt(message, images=images)
+                    return _prompt_invoked(self._client, message, images)
                 with gate(check):
-                    return self._client.prompt(message, images=images)
+                    return _prompt_invoked(self._client, message, images)
 
             stage = "send"
-            await self._run_blocking(send_prompt)
+            invoked = await self._run_blocking(send_prompt)
             self._emit(InputState(input_id, turn, "provider_ack"))
+            if not invoked:
+                # omp took the text as a command of its own and ran no agent: no
+                # ``agent_start``, no ``agent_end``, so nothing else would end this turn.
+                self._running = False
+                self._active_input_id = None
+                self._emit(TurnEnd(turn=turn, stop_reason="end_turn", cost_usd=None))
+                self._arm_idle_compaction()
+                await self._send_next_queued()
         except Exception as exc:
             if isinstance(exc, (TimeoutError, RpcTimeoutError)):
                 self.last_request_timeout = "prompt"
@@ -3784,6 +3799,31 @@ def _write_agent_dir(
 # turn_images.expand_turn_blocks produces, the same shape SdkSession sends
 # untouched) to the RPC ``prompt`` command's ``message``/``images`` shape.
 # ---------------------------------------------------------------------------
+
+
+def _prompt_invoked(client, message: str, images) -> bool:
+    """Send ``message`` as an omp ``prompt`` and say whether omp ran an agent for it.
+
+    omp answers a prompt that is one of its own slash commands with
+    ``agentInvoked: false`` and starts no run, so no ``agent_end`` ever follows.
+    ``RpcClient.prompt`` drops that answer, so the command is sent through
+    ``_submit_prompt``, which returns it, as the durable path does. A client
+    without it (a test's fake) can only be asked to prompt, and is taken to
+    have run an agent.
+    """
+    submit = getattr(client, "_submit_prompt", None)
+    if submit is None:
+        client.prompt(message, images=images)
+        return True
+    return bool(
+        submit(
+            "prompt",
+            client._next_request_id(),
+            message=message,
+            images=list(images) if images is not None else None,
+            streamingBehavior=None,
+        )
+    )
 
 
 def _to_omp_prompt(blocks: list):
