@@ -134,7 +134,7 @@ globalThis.jobEnded = true;
 const serverFetcher = async () => ({ status: globalThis.jobEnded ? 503 : 200, json: async () => ({ error: { type: "job_ended" } }) });
 const stubs = {
   chat: noTurns,
-  initChat: (o) => { log.chat++; log.chatSend = o.send; return { handleHello() {}, handleLive() {}, handleEvent() {}, handleRefused: (r, id) => log.refused.push([r, id]), adoptSent() {} }; },
+  initChat: (o) => { log.chat++; log.chatSend = o.send; return { handleHello() {}, handleLive() {}, handleEvent() {}, handleRefused: (r, id, command) => log.refused.push([r, id, command]), adoptSent() {} }; },
   initPause: () => ({ setPausedFromServer() {} }),
   initReview: () => ({ onEvent: {}, onLive() {}, onFallback() {} }),
   initSettings: () => ({ load() {} }),
@@ -215,6 +215,10 @@ results.rejectedTurn = await caseOf({ turns: [{ ...ok, stopReason: "rejected" }]
 results.noJobEnded = await caseOf({ turns: [ok] }, false);
 stubs.chat = { ...noTurns, turns: [ok] }; globalThis.jobEnded = true;
 await idleSession();
+// A refusal reaches the pane whole: a refused turn names its client id, a refused slash command its name.
+log.refused.length = 0;
+handlersOf.onRefused("busy", null, "compact"); handlersOf.onRefused("not sent", "c9", null);
+results.refusalForwarded = [...log.refused];
 
 // standalone: connects at once, never admits, no button
 log.ws = 0; log.admissions.length = 0; elements.sessionStart.hidden = false;
@@ -428,3 +432,7 @@ def test_a_busy_admission_is_asked_again_a_couple_of_times_and_then_reported(res
     assert [c for c in ok["calls"] if c.startswith("POST")] == ["POST /p/a/agent/session"] * 3
     bad = results["busyForever"]
     assert bad["calls"].count("POST /p/a/agent/session") == 3 and "409" in bad["error"]
+
+
+def test_a_refusal_reaches_the_pane_with_its_client_id_and_command(results):
+    assert results["refusalForwarded"] == [["busy", None, "compact"], ["not sent", "c9", None]]

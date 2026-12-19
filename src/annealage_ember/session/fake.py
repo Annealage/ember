@@ -25,6 +25,7 @@ from .base import (
     FORM_OMP_CANCELLED,
     FORM_SUBMITTED,
     AgentEvent,
+    CommandRefused,
     FormRequest,
     FormResolved,
     SandboxStatus,
@@ -67,6 +68,11 @@ class FakeSession:
         self.decided_requests: Set[str] = set()
         self.interrupted = 0
         self.set_model_calls: List[str] = []
+        # The instructions of each ``/compact`` and the count of ``/clear`` it was given; a test
+        # sets ``command_refusal`` to the sentence both are to refuse with.
+        self.compact_calls: List[str] = []
+        self.clear_calls = 0
+        self.command_refusal: Optional[str] = None
         self.started = 0
         self.closed = 0
         self.viewer_counts: List[int] = []
@@ -141,6 +147,16 @@ class FakeSession:
 
     async def set_model(self, model: str) -> None:
         self.set_model_calls.append(model)
+
+    async def compact_conversation(self, instructions: str = "") -> None:
+        if self.command_refusal is not None:
+            raise CommandRefused(self.command_refusal)
+        self.compact_calls.append(instructions)
+
+    async def clear_conversation(self) -> None:
+        if self.command_refusal is not None:
+            raise CommandRefused(self.command_refusal)
+        self.clear_calls += 1
 
     # -- lifecycle -----------------------------------------------------------
     # Recorded rather than merely accepted, so a test can assert that whatever

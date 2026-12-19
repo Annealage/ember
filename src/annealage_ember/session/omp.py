@@ -119,6 +119,20 @@ compactions run inside omp and do not pass through any of this; the session only
 end (``auto_compaction_end``) as one ``completed``, ``failed`` or ``skipped`` ``Compaction``
 event, so a host that acts on a completed compaction sees each exactly once.
 
+**Slash commands.** The page's ``/compact [instructions]`` and ``/clear`` arrive as ``command``
+frames and reach ``compact_conversation`` and ``clear_conversation``, never ``prompt``. Both are
+refused with ``CommandRefused`` (the page shows its sentence) unless the session is ready and idle:
+no turn, queued input, automated attempt, model-profile change or waiting card, and no compaction
+or clear already running. A running turn is not interrupted for them. ``/compact`` is
+``_run_idle_compaction(manual=...)``: the same barrier, cold-summary-model switch and restore, with
+the instructions passed to ``compact`` as omp's custom instructions, no context-size threshold (omp
+says "Nothing to compact" for a conversation too small, reported as ``skipped``), and
+``Compaction`` events marked ``trigger="manual"``. A failed or refused one releases the barrier, so
+the next message is sent. ``/clear`` is omp's ``new_session`` behind that barrier: the process,
+model and tools stay, the new conversation file replaces the remembered one, usage restarts
+under a new epoch, and ``SessionReset`` tells the page; it is refused for a conversation bound to
+a saved identity (``strict_resume``, ``expected_native_session_id``).
+
 Text that does reach ``prompt`` and starts with ``/`` is sent behind a backslash so omp does not run
 it as its own command, and a prompt omp answers with ``agentInvoked: false`` (it handled the text
 itself and started no agent) ends its turn at once (``TurnEnd``), because no ``agent_end`` will.
@@ -397,6 +411,7 @@ from .base import (
     AgentRetrying,
     AgentRuntimeResolved,
     AgentStatus,
+    CommandRefused,
     Compaction,
     InputState,
     RequestUsage,
@@ -3178,7 +3193,21 @@ class OmpSession:
             return
         self._compact_task = asyncio.ensure_future(self._run_idle_compaction())
 
-    async def _run_idle_compaction(self, startup: bool = False) -> None:
+    async def _run_idle_compaction(
+        self, startup: bool = False, manual: Optional[str] = None
+    ) -> None:
+        """Compact the conversation behind the input barrier (``_compact_task``), restoring the
+        session model if a summary model was switched in. ``manual`` is ``None`` for the idle and
+        readiness compactions; for ``/compact`` it is the human's instructions (possibly empty),
+        which go to omp's ``compact`` and mark every event ``trigger="manual"``. A manual one
+        skips the context-size checks (omp says whether there is anything to compact) and says
+        "Manual" where an idle one says "Idle"; cold or warm decides the summary model for both."""
+        trigger = "manual" if manual is not None else None
+        label = "Manual" if manual is not None else "Idle"
+
+        def event(state, reason, context_tokens):
+            return Compaction(state, reason, context_tokens, trigger=trigger)
+
         tokens = self._context_tokens
         switch = None
         running = False
@@ -3188,21 +3217,21 @@ class OmpSession:
             state = await self._run_blocking(self._client.get_state)
             tokens = _token_count(getattr(getattr(state, "context_usage", None), "tokens", None))
             if getattr(state, "is_streaming", False):
-                self._emit(Compaction("skipped", "Backend is streaming", tokens))
+                self._emit(event("skipped", "Backend is streaming", tokens))
                 return
             if getattr(state, "is_compacting", False):
-                self._emit(Compaction("skipped", "Backend is already compacting", tokens))
+                self._emit(event("skipped", "Backend is already compacting", tokens))
                 return
-            if tokens is None:
-                self._emit(Compaction("skipped", "Context size unknown", None))
+            if manual is None and tokens is None:
+                self._emit(event("skipped", "Context size unknown", None))
                 return
-            if tokens < self._idle_compact_tokens:
-                self._emit(Compaction("skipped", "Context below idle threshold", tokens))
+            if manual is None and tokens < self._idle_compact_tokens:
+                self._emit(event("skipped", "Context below idle threshold", tokens))
                 return
             guard = self.compaction_guard or self.send_guard
             check = guard() if guard is not None else None
             if check is not None and check():
-                self._emit(Compaction("skipped", "Maintenance guard refused compaction", tokens))
+                self._emit(event("skipped", "Maintenance guard refused compaction", tokens))
                 return
             cold = bool(self._compaction_summary_model) and await self._is_cold()
             if startup and not cold:
@@ -3210,24 +3239,22 @@ class OmpSession:
             if cold:
                 switch = self._model_snapshot(state)
                 if switch is None:
-                    self._emit(
-                        Compaction("failed", "Session model unknown; not compacting", tokens)
-                    )
+                    self._emit(event("failed", "Session model unknown; not compacting", tokens))
                     return
                 try:
                     await self._run_blocking(
                         self._client.set_model, *self._model_ref(self._compaction_summary_model)
                     )
                 except Exception as exc:
-                    self._emit(Compaction("failed", "Summary model unavailable", tokens))
+                    self._emit(event("failed", "Summary model unavailable", tokens))
                     sys.stderr.write("warning: compaction summary model not set: %r\n" % (exc,))
                     return
             self._emit(
-                Compaction(
+                event(
                     "running",
-                    "Idle compaction started (local summary)"
+                    "%s compaction started (local summary)" % label
                     if cold
-                    else "Idle compaction started",
+                    else "%s compaction started" % label,
                     tokens,
                 )
             )
@@ -3235,11 +3262,11 @@ class OmpSession:
             running = True
             try:
                 await asyncio.get_running_loop().run_in_executor(
-                    self._compact_executor, self._compact_call, check
+                    self._compact_executor, self._compact_call, check, manual
                 )
             except RpcTimeoutError as exc:
                 # The response waiter timed out, not necessarily the native request.
-                self._emit(Compaction("unknown", "Compaction timed out; outcome unknown", tokens))
+                self._emit(event("unknown", "Compaction timed out; outcome unknown", tokens))
                 outcome_reported = True
                 sys.stderr.write("warning: idle compaction outcome unknown: %r\n" % (exc,))
                 await self._wait_for_compaction_settlement()
@@ -3251,12 +3278,12 @@ class OmpSession:
                     outcome_reported = True
                     return
             await self._emit_usage(await self._read_usage())
-            self._emit(Compaction("completed", "Idle compaction completed", self._context_tokens))
+            self._emit(event("completed", "%s compaction completed" % label, self._context_tokens))
             outcome_reported = True
         except asyncio.CancelledError:
             if not outcome_reported:
                 self._emit(
-                    Compaction(
+                    event(
                         "unknown" if running else "skipped",
                         "Compaction cancelled; outcome unknown"
                         if running
@@ -3268,13 +3295,20 @@ class OmpSession:
         except Exception as exc:
             if not outcome_reported:
                 if isinstance(exc, SendRefused):
-                    self._emit(
-                        Compaction("skipped", "Maintenance guard refused compaction", tokens)
-                    )
+                    self._emit(event("skipped", "Maintenance guard refused compaction", tokens))
                 elif isinstance(exc, RpcCommandError):
-                    self._emit(Compaction("failed", "Backend refused compaction", tokens))
+                    nothing = manual is not None and "nothing to compact" in str(exc).lower()
+                    self._emit(
+                        event(
+                            "skipped" if nothing else "failed",
+                            "Nothing to compact: the conversation is too small"
+                            if nothing
+                            else "Backend refused compaction",
+                            tokens,
+                        )
+                    )
                 else:
-                    self._emit(Compaction("failed", "Idle compaction failed", tokens))
+                    self._emit(event("failed", "%s compaction failed" % label, tokens))
             if self._closing:
                 return
             if _process_gone(exc):
@@ -3304,9 +3338,11 @@ class OmpSession:
                 sys.stderr.write("warning: cannot determine compaction state: %r\n" % (exc,))
             await asyncio.sleep(_COMPACT_SETTLE_POLL)
 
-    def _compact_call(self, check) -> None:
+    def _compact_call(self, check, instructions: Optional[str] = None) -> None:
         """``compact`` on the compaction pool's thread: the send gate re-asks ``check`` at the write
-        (as for a prompt) and the wait is the compaction's own, not an ordinary request's."""
+        (as for a prompt) and the wait is the compaction's own, not an ordinary request's.
+        ``instructions`` (a manual compaction's, when not empty) are omp's custom instructions for
+        the summary."""
         client = self._client
         with contextlib.ExitStack() as stack:
             extended = getattr(client, "extended_timeout", None)
@@ -3315,7 +3351,10 @@ class OmpSession:
             gate = getattr(client, "send_gate", None)
             if check is not None and gate is not None:
                 stack.enter_context(gate(check))
-            client.compact()
+            if instructions:
+                client.compact(instructions)
+            else:
+                client.compact()
 
     def _model_ref(self, model: str) -> tuple:
         """``(provider, model id)`` for ``set_model``: the bare id on this session's own provider
@@ -3363,6 +3402,97 @@ class OmpSession:
             return True
         age = _assistant_age(messages, time.time())
         return age is None or age > self._compaction_cold_after
+
+    # -- slash commands ---------------------------------------------------------
+
+    def _command_refusal(self) -> Optional[str]:
+        """Why ``/compact`` or ``/clear`` cannot run now, as the sentence the human is shown, or
+        ``None``. Both change the conversation under the input barrier (``_compact_task``), so
+        neither may start while a turn, a queued input, an automated attempt or a model-profile
+        change is in progress, or while a card waits on the human."""
+        if self._closing or self._client is None or self._status != AGENT_READY:
+            return "The agent is not ready."
+        if self._compact_task is not None:
+            return "The conversation is already being compacted or cleared; try again when it finishes."
+        if (
+            self._running
+            or self._input_queue
+            or self._automation_waiters
+            or self._automation_attempt_id is not None
+        ):
+            return "A turn is running. Wait for it to finish, or stop it, then try again."
+        if self._profile_pending is not None or self._profile_task is not None:
+            return "The agent is applying model settings; try again in a moment."
+        if self._people_pending():
+            return "The agent is waiting for an answer to a request; answer it first."
+        return None
+
+    async def compact_conversation(self, instructions: str = "") -> None:
+        """``/compact``: start a compaction now, steered by ``instructions`` when given.
+
+        The same task as the idle one (``_run_idle_compaction(manual=...)``), so input waits behind
+        it, a cold conversation is summarised by the summary model and the session model is put
+        back after. Returns once it has started; its events carry ``trigger="manual"``. Refused
+        with ``CommandRefused`` while ``_command_refusal`` says so."""
+        refusal = self._command_refusal()
+        if refusal is not None:
+            raise CommandRefused(refusal)
+        self._cancel_idle_compaction()
+        self._compact_task = asyncio.ensure_future(
+            self._run_idle_compaction(manual=(instructions or "").strip())
+        )
+
+    async def clear_conversation(self) -> None:
+        """``/clear``: omp's ``new_session``, announced as ``SessionReset``.
+
+        omp keeps its process, model, thinking level and tools and starts an empty conversation in
+        a new file, which becomes the one a later ``-c`` resumes. Behind the same barrier as a
+        compaction; returns once the new conversation is running. A conversation bound to a
+        required identity (``strict_resume`` or ``expected_native_session_id``) is not cleared."""
+        refusal = self._command_refusal()
+        if refusal is None and (self._strict_resume or self.expected_native_session_id is not None):
+            refusal = "This conversation is bound to a saved identity and cannot be cleared."
+        if refusal is not None:
+            raise CommandRefused(refusal)
+        self._cancel_idle_compaction()
+        task = asyncio.ensure_future(self._run_clear())
+        self._compact_task = task
+        await asyncio.shield(task)
+
+    async def _run_clear(self) -> None:
+        try:
+            try:
+                result = await self._run_blocking(self._client.new_session)
+            except Exception as exc:
+                if _process_gone(exc):
+                    self._fail(exc)
+                    raise CommandRefused(
+                        "The agent stopped before it could start a new conversation."
+                    ) from exc
+                raise CommandRefused("The agent could not start a new conversation.") from exc
+            if getattr(result, "cancelled", False):
+                raise CommandRefused(
+                    "The agent declined to start a new conversation; this one is unchanged."
+                )
+            state = None
+            try:
+                state = await self._run_blocking(self._client.get_state)
+            except Exception as exc:
+                sys.stderr.write("warning: could not read the new omp conversation: %r\n" % (exc,))
+            epoch = self._usage_epoch
+            if state is not None:
+                self._remember_sdk_session(state.session_id)
+                self._remember_session_file(state.session_file)
+            if self._usage_epoch == epoch:
+                self._start_usage_epoch()
+            self._context_tokens = None
+            self._emit(SessionReset(reason="the conversation was cleared"))
+            self._usage = await self._read_usage()
+            await self._emit_usage(self._usage, state)
+        finally:
+            self._compact_task = None
+            if not self._closing:
+                await self._send_next_queued()
 
     # -- helpers -------------------------------------------------------------
 

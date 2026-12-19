@@ -43,6 +43,14 @@ names. A version-1 page left open across the upgrade would take that
 history as new and show every message twice, so it is closed with
 ``CLOSE_VERSION_MISMATCH`` and told to reload instead.
 
+The inbound ``command`` frame (``{"type": "command", "name": "compact" |
+"clear", "args": ""}``) carries a built-in slash command the page recognised in
+the composer (``static/chat.js``). It is not a turn: it has no ``client_id``, takes
+no turn number, never enters the durable input log and reaches no model prompt.
+A command the session cannot run is answered with a ``refused`` frame carrying
+the same ``name`` in ``command``. Adding it did not change ``PROTOCOL_VERSION``,
+for the reason the ``pause`` frame did not.
+
 Recent-turn history is opt-in with ``hello.history_turns``. Version 2
 clients omitting it still receive the original full replay, so adding
 ``history_page`` and ``history`` requires no version bump.
@@ -249,7 +257,9 @@ def build_ping(t) -> dict:
     return {"v": PROTOCOL_VERSION, "type": "ping", "t": t}
 
 
-def build_refused(reason: str, client_id: Optional[str] = None) -> dict:
+def build_refused(
+    reason: str, client_id: Optional[str] = None, command: Optional[str] = None
+) -> dict:
     """Tells the client one inbound frame was refused, and why.
 
     Not part of plan section 3.3's catalogue; see this module's docstring
@@ -263,10 +273,17 @@ def build_refused(reason: str, client_id: Optional[str] = None) -> dict:
     it (a ``user_turn`` event with the same ``client_id``) or refuses it,
     and a refusal it cannot match would leave that message pending, to be
     shown against whatever turn came next.
+
+    ``command`` is the refused ``command`` frame's ``name``, so the page can
+    show the reason as the answer to the command the human typed and give
+    the text back, instead of guessing which request an uncorrelated refusal
+    belongs to.
     """
     frame = {"v": PROTOCOL_VERSION, "type": "refused", "reason": reason}
     if client_id is not None:
         frame["client_id"] = client_id
+    if command is not None:
+        frame["command"] = command
     return frame
 
 
@@ -502,6 +519,25 @@ def _check_set_model(frame: dict) -> Optional[str]:
     return None
 
 
+#: The built-in slash commands the server runs, which the page sends as
+#: ``command`` frames. ``/help`` and ``/status`` are answered in the page from
+#: what it already holds and never reach the server.
+COMMANDS = ("compact", "clear")
+#: ``command.args`` is free text (``/compact``'s summary instructions).
+MAX_COMMAND_ARGS = 8000
+
+
+def _check_command(frame: dict) -> Optional[str]:
+    if frame.get("name") not in COMMANDS:
+        return "command.name must be one of %s" % ", ".join(COMMANDS)
+    args = frame.get("args", "")
+    if not isinstance(args, str) or len(args) > MAX_COMMAND_ARGS:
+        return "command.args must be a string of at most %d characters" % MAX_COMMAND_ARGS
+    if args and frame["name"] != "compact":
+        return "command %s takes no arguments" % frame["name"]
+    return None
+
+
 @dataclasses.dataclass(frozen=True)
 class FrameSpec:
     """The shape of one inbound frame type: the keys it may carry and must
@@ -547,6 +583,7 @@ _INBOUND_SPECS = {
     "result": FrameSpec({"id", "result"}, {"id", "result"}),
     "error": FrameSpec({"id", "error"}, {"id", "error"}, _check_error),
     "interrupt": FrameSpec(set(), set()),
+    "command": FrameSpec({"name", "args"}, {"name"}, _check_command),
     "pause": FrameSpec({"paused"}, {"paused"}, _check_pause),
     "set_model": FrameSpec({"model"}, {"model"}, _check_set_model),
 }

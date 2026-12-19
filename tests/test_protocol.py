@@ -301,6 +301,9 @@ VALID_FRAMES = [
     {"v": PROTOCOL_VERSION, "type": "pause", "paused": True},
     {"v": PROTOCOL_VERSION, "type": "pause", "paused": False},
     {"v": PROTOCOL_VERSION, "type": "set_model", "model": "claude-opus-4"},
+    {"v": PROTOCOL_VERSION, "type": "command", "name": "clear"},
+    {"v": PROTOCOL_VERSION, "type": "command", "name": "compact"},
+    {"v": PROTOCOL_VERSION, "type": "command", "name": "compact", "args": "keep the pinout"},
 ]
 
 
@@ -359,6 +362,7 @@ def test_validate_inbound_rejects_frame_with_no_type_at_all():
         {"v": PROTOCOL_VERSION, "type": "error", "id": "c_1"},
         {"v": PROTOCOL_VERSION, "type": "view"},
         {"v": PROTOCOL_VERSION, "type": "set_model"},
+        {"v": PROTOCOL_VERSION, "type": "command"},
     ],
 )
 def test_validate_inbound_rejects_frame_missing_a_required_key(frame):
@@ -519,3 +523,33 @@ def test_validate_inbound_rejects_an_empty_set_model():
     ok, reason = validate_inbound({"v": PROTOCOL_VERSION, "type": "set_model", "model": ""})
     assert ok is False
     assert "non-empty string" in reason
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"v": PROTOCOL_VERSION, "type": "command", "name": "help"},
+        {"v": PROTOCOL_VERSION, "type": "command", "name": "Compact"},
+        {"v": PROTOCOL_VERSION, "type": "command", "name": 3},
+        {"v": PROTOCOL_VERSION, "type": "command", "name": "compact", "args": 5},
+        {"v": PROTOCOL_VERSION, "type": "command", "name": "compact", "args": "x" * 8001},
+        {"v": PROTOCOL_VERSION, "type": "command", "name": "clear", "args": "now"},
+        {"v": PROTOCOL_VERSION, "type": "command", "name": "clear", "client_id": "c1"},
+    ],
+)
+def test_validate_inbound_rejects_a_command_that_is_not_a_built_in_one(frame):
+    ok, reason = validate_inbound(frame)
+    assert ok is False
+    assert isinstance(reason, str) and reason
+
+
+def test_a_refused_command_names_the_command():
+    frame = build_refused("a turn is running", command="compact")
+    assert frame == {
+        "v": PROTOCOL_VERSION,
+        "type": "refused",
+        "reason": "a turn is running",
+        "command": "compact",
+    }
+    assert _roundtrip(frame) == frame
+    assert "command" not in build_refused("no")

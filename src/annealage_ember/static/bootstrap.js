@@ -228,9 +228,9 @@ export function bootstrapAgentPage({
         pause.setPausedFromServer(paused);
         if (hooks.onPaused) hooks.onPaused(paused);
       },
-      onRefused: (reason) => {
-        chat.handleRefused(reason);
-        if (hooks.onRefused) hooks.onRefused(reason);
+      onRefused: (reason, clientId, command) => {
+        chat.handleRefused(reason, clientId, command);
+        if (hooks.onRefused) hooks.onRefused(reason, clientId, command);
       },
     });
   }

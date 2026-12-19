@@ -116,6 +116,12 @@ class FakeRpcClient:
         self.compact_calls = 0
         self.compact_hook = None
         self.compact_error = None
+        # compact()'s custom instructions, one entry per call (None when it was given none).
+        self.compact_instructions = []
+        # new_session(): how often it was asked, the error it raises, and whether omp cancels it.
+        self.new_session_calls = 0
+        self.new_session_error = None
+        self.new_session_cancelled = False
         # get_messages(): omp's history (wire dicts) and the error it raises.
         self.messages = []
         self.messages_error = None
@@ -143,12 +149,26 @@ class FakeRpcClient:
 
     def compact(self, custom_instructions=None):
         self.compact_calls += 1
+        self.compact_instructions.append(custom_instructions)
         if self.compact_hook is not None:
             self.compact_hook()
         if self.compact_error is not None:
             raise self.compact_error
         self.context_usage = SimpleNamespace(tokens=3000, context_window=200000, percent=1.5)
         return SimpleNamespace(tokens_before=150000)
+
+    def new_session(self, parent_session=None):
+        self.new_session_calls += 1
+        if self.new_session_error is not None:
+            raise self.new_session_error
+        if self.new_session_cancelled:
+            return SimpleNamespace(cancelled=True)
+        self.session_id = "omp-sess-new-%d" % self.new_session_calls
+        self.session_file = "/sessions/%s.jsonl" % self.session_id
+        self.context_usage = None
+        self.cost = 0.0
+        self.tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        return SimpleNamespace(cancelled=False)
 
     def get_session_stats(self):
         return SimpleNamespace(cost=self.cost, tokens=SimpleNamespace(**self.tokens))

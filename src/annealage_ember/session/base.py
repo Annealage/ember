@@ -84,6 +84,14 @@ class SandboxStatus:
     missing: Tuple[str, ...] = ()
 
 
+class CommandRefused(Exception):
+    """A built-in slash command (``compact_conversation``, ``clear_conversation``)
+    that the session cannot run now: a turn is running, the agent is not ready,
+    the conversation is bound to a hosted identity. ``str(exc)`` is the whole
+    sentence the human is shown, so it names the reason and what to do instead.
+    ``http/ws.py`` answers the command frame with it as a ``refused`` frame."""
+
+
 class UnknownRequest(Exception):
     """Raised when a ``permission`` frame names no request awaiting a decision:
     never asked, or already resolved by another connection's decision, a
@@ -477,13 +485,19 @@ class RequestUsage(AgentEvent):
 
 @dataclasses.dataclass(frozen=True)
 class Compaction(AgentEvent):
-    """An automatic idle-compaction decision or outcome, safe to persist and replay."""
+    """A compaction decision or outcome, safe to persist and replay.
+
+    ``trigger`` is ``"manual"`` for one the human asked for with ``/compact``
+    and absent otherwise, so the page can say how a manual compaction ended
+    without treating every idle or automatic one as news.
+    """
 
     kind: ClassVar[str] = "compaction"
     state: str
     reason: str
     context_tokens: Optional[int]
     at: int = dataclasses.field(default_factory=stamp_ms, compare=False)
+    trigger: Optional[str] = None
 
     def to_wire(self) -> dict:
         data = super().to_wire()
@@ -697,8 +711,9 @@ class AgentRuntimeResolved(AgentEvent):
 
 @dataclasses.dataclass(frozen=True)
 class SessionReset(AgentEvent):
-    """Emitted when a requested resume (``-c``/``-r``) fails and the
-    session falls back to starting fresh instead (plan section 3.4)."""
+    """Emitted when the conversation the page shows is replaced by a new one:
+    a requested resume (``-c``/``-r``) failed and the session fell back to
+    starting fresh (plan section 3.4), or the human ran ``/clear``."""
 
     kind: ClassVar[str] = "session_reset"
     reason: str
@@ -1027,6 +1042,18 @@ class AgentSession(Protocol):
       (``tools.ok(..., end_turn=True)``, via ``ViewerBus.request_end_turn``).
       Called from inside the tool's handler, before its result reaches the
       backend; the session stops the turn once that result is delivered.
+    - ``compact_conversation(instructions="")`` and ``clear_conversation()``:
+      the ``/compact`` and ``/clear`` commands of an inbound ``command``
+      frame. Neither is a turn: they reach no model prompt and take no turn
+      number. ``compact_conversation`` starts a compaction behind the same
+      input barrier an idle one uses and returns once it has started; its
+      progress and outcome are ``Compaction`` events with
+      ``trigger="manual"``, and ``instructions`` (possibly empty) steer the
+      summary. ``clear_conversation`` returns once the new conversation is
+      running and has announced it with ``SessionReset``. Both raise
+      ``CommandRefused`` while the session cannot take them. Only omp has
+      them; ``ws.py`` answers a command to a backend without it with a
+      refusal that says so.
     - ``set_tool_table(table)``: replace the tools the model sees mid-session
       (``ToolServer.host_tool_table()``'s shape), returning True if the
       backend took them; used when a remote MCP server that was unreachable at

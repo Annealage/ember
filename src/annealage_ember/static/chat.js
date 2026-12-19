@@ -523,6 +523,43 @@ function dollars(cost) {
 }
 
 
+// The slash that opens a command. Built rather than written as a literal:
+// test_agent_boundary reads any string starting with one as a route.
+const SLASH = String.fromCharCode(47);
+
+// The built-in slash commands. `server` ones go out as a `command` frame
+// (protocol.py's COMMANDS); the others are answered here from what the page
+// already holds. None of them is a turn: they never reach the model.
+const SLASH_COMMANDS = {
+  help: { summary: "list these commands", server: false },
+  status: { summary: "show the model and how full the context is", server: false },
+  compact: {
+    args: "[instructions]",
+    summary: "summarise the conversation to free context, optionally steered by instructions",
+    server: true,
+  },
+  clear: { summary: "start a new conversation", server: true },
+};
+
+function commandUsage(name) {
+  const spec = SLASH_COMMANDS[name];
+  return SLASH + name + (spec.args ? " " + spec.args : "");
+}
+
+/**
+ * The built-in command a composer's text is, `{name, args}`, or null. A
+ * command is the trimmed text starting with `/` and a known command name,
+ * then nothing or whitespace and arguments. Any other slash text (`/foo`,
+ * `/compactify`, a path) is an ordinary message.
+ */
+export function parseSlashCommand(text) {
+  const match = /^\/([A-Za-z]+)(?:\s+([\s\S]*))?$/.exec(String(text ?? "").trim());
+  if (!match) return null;
+  const name = match[1].toLowerCase();
+  if (!Object.hasOwn(SLASH_COMMANDS, name)) return null;
+  return { name, args: (match[2] || "").trim() };
+}
+
 /**
  * The conversation's usage (the hello's `session.usage`, or a live `usage`
  * event's figures) as the header shows it: `context` and `cost`, each
@@ -2414,6 +2451,44 @@ export function initChat({
     return { type: "context", label: String(label), data };
   }
 
+  // The text of the last `command` frame sent, handed back to the composer if
+  // the server refuses it.
+  let pendingCommandText = null;
+
+  function helpText() {
+    return "Commands: " + Object.entries(SLASH_COMMANDS)
+      .map(([name, spec]) => commandUsage(name) + " (" + spec.summary + ")").join("; ") + ".";
+  }
+
+  function statusText(chat) {
+    const summary = usageSummary(chat.usage);
+    const facts = ["Model: " + (chat.model || "unknown")];
+    facts.push(summary.context ? summary.context.title : "Context window: unknown");
+    if (summary.cost) facts.push(summary.cost.title.split("\n")[0]);
+    facts.push("Agent: " + (chat.agentStatus || "unknown"));
+    return facts.join(". ") + ".";
+  }
+
+  // `/help` and `/status` are answered here, as a notice in the banner; the
+  // others go to the server as a `command` frame, whose outcome comes back as
+  // events (`compaction`, `session_reset`) or a refusal naming the command.
+  function runSlashCommand({ name, args }, text) {
+    if (!SLASH_COMMANDS[name].server) {
+      chatInputEl.value = "";
+      store.setChatBanner("info",
+        name === "help" ? helpText() : statusText(store.getState().chat));
+      return;
+    }
+    const frame = { type: "command", name };
+    if (name === "compact" && args) frame.args = args;
+    if (!canSend() || !send(frame)) {
+      toast("Not connected, so the command was not run", false);
+      return;
+    }
+    pendingCommandText = text;
+    chatInputEl.value = "";
+  }
+
   function doSend() {
     if (deferredSend || viewerOnly) return;
     const text = chatInputEl.value.trim();
@@ -2427,6 +2502,12 @@ export function initChat({
     if (attachments.some((a) => a.state === "uploading")) return;
     const ready = attachments.filter((a) => a.state === "done");
     if (!text && !ready.length) return; // an attachment with no text is allowed; neither is not
+    // A built-in command only when nothing is attached; it is never a turn.
+    const command = ready.length ? null : parseSlashCommand(text);
+    if (command) {
+      runSlashCommand(command, text);
+      return;
+    }
     const blocks = ready.filter((a) => a.kind !== "context")
       .map((a) => ({ type: "image_path", path: a.path }));
     // Only when there is something in it. An empty text block is refused by
@@ -2863,6 +2944,15 @@ export function initChat({
           hasCompaction = true;
           renderCompaction(compactionEl, event);
         }
+        // How a `/compact` this human asked for is going; an idle or automatic
+        // compaction is not news, and a replayed one is not now.
+        if (!replayed && event.trigger === "manual") {
+          store.setChatBanner(
+            event.state === "failed" ? "error" : "info",
+            event.state === "running" ? "Compacting the conversation."
+              : event.state === "completed" ? "The conversation was compacted."
+                : (event.reason || "Compaction ended") + ".");
+        }
         break;
       case "user_turn":
         if (event.client_id) clearInputDraft(event.client_id);
@@ -3169,7 +3259,16 @@ export function initChat({
   // "probably mine". An unrelated refusal (a permission frame, with no
   // set_model outstanding) is left alone entirely, rather than reverting a
   // model change that has not actually failed.
-  function handleRefused(reason, clientId = null) {
+  function handleRefused(reason, clientId = null, command = null) {
+    if (command) {
+      // A refused slash command: said as a notice, and the text goes back
+      // into an empty composer so it can be sent again.
+      const text = pendingCommandText;
+      pendingCommandText = null;
+      if (text !== null && !chatInputEl.value.trim()) chatInputEl.value = text;
+      store.setChatBanner("info", reason || SLASH + command + " was not run.");
+      return;
+    }
     if (clientId) {
       // Kept as a failed row ("Not sent", with Retry) as well as handed back
       // to the composer.

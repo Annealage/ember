@@ -43,6 +43,7 @@ from ..session.base import (
     AGENT_CONNECTING,
     AGENT_READY,
     AUTOMATION_SOURCES,
+    CommandRefused,
     PauseChanged,
     TurnEnd,
     UnknownRequest,
@@ -82,6 +83,7 @@ _HOSTED_FRAME_OPS = {
     "withdraw": "project.exec",
     "input_status": "project.exec",
     "interrupt": "project.exec",
+    "command": "project.exec",
     "result": "project.exec",
     "error": "project.exec",
     "permission": "project.write",
@@ -259,7 +261,7 @@ def register_ws(
     connection opens and as each frame arrives rather than once here: its
     ``session`` is the live session, ``None`` in viewer-only mode, and a
     connection or an agent frame (``turn``, ``interrupt``, ``permission``,
-    ``set_model``) reaching an app its idle timer closed resumes one first,
+    ``set_model``, ``command``) reaching an app its idle timer closed resumes one first,
     and one reaching an app whose session went down (a failed start, a dead
     backend) replaces it (``holder.ensure(retry=True)``), so a reload after
     fixing what stopped the agent starts it again. Its ``bus`` is the
@@ -779,6 +781,7 @@ _AGENT_FRAMES = frozenset(
         "permission",
         "form_answer",
         "set_model",
+        "command",
     )
 )
 
@@ -1303,6 +1306,8 @@ async def _dispatch(
                             )
             elif kind == "set_model":
                 await session.set_model(frame["model"])
+            elif kind == "command":
+                await _run_command(ws, frame, session, bus)
             elif kind == "form_answer":
                 answer_form = getattr(session, "answer_form", None)
                 if answer_form is None:
@@ -1375,6 +1380,47 @@ async def _dispatch(
             )
         return
     await ws.send(json.dumps(protocol.build_refused("unhandled frame type: %s" % kind)))
+
+
+#: Where each ``command`` frame's name goes on a session: an optional member
+#: (``AgentSession``'s docstring), so a backend without it refuses the command.
+_COMMAND_METHODS = {"compact": "compact_conversation", "clear": "clear_conversation"}
+
+
+async def _run_command(ws, frame, session, bus):
+    """Run one built-in slash command (``/compact``, ``/clear``) on the session.
+
+    Never a turn: it is not counted by ``ViewerBus.begin_turn``, not logged as
+    a ``user_turn`` and not put in the durable inbox, so no backend sees it as
+    model input. Whatever it does is announced by the events the session
+    emits (``Compaction``, ``SessionReset``); the only reply made here is a
+    ``refused`` frame, with the command's name, when it cannot run. A hosted
+    job's conversation is the central feed's to keep, so a command that would
+    change it from the page is refused there.
+    """
+    name = frame["name"]
+
+    async def refuse(reason):
+        await ws.send(json.dumps(protocol.build_refused(reason, command=name)))
+
+    if getattr(bus, "runtime", "resident") == "job":
+        await refuse("/%s is not available in a hosted conversation" % name)
+        return
+    method = getattr(session, _COMMAND_METHODS[name], None)
+    if method is None:
+        await refuse("/%s is not supported by this backend" % name)
+        return
+    arguments = (frame.get("args", ""),) if name == "compact" else ()
+    try:
+        # Under the lock a turn's admission holds, so a message arriving as the
+        # command starts is queued behind it by the session, not raced against it.
+        if bus is not None:
+            async with bus.turn_submission_lock:
+                await method(*arguments)
+        else:
+            await method(*arguments)
+    except CommandRefused as exc:
+        await refuse(str(exc))
 
 
 async def submit_internal_turn(

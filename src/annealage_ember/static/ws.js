@@ -740,7 +740,7 @@ export function initWs({
       // chat.js uses it only to reset optimistic UI that has no other way to
       // learn a change was rejected.
       toast(REFUSED_TOAST, false);
-      onRefused(frame.reason || "", frame.client_id || null);
+      onRefused(frame.reason || "", frame.client_id || null, frame.command || null);
     }
     // "ping": nothing to do beyond the liveness reset above, which every
     // inbound frame already did. An unrecognised type from a same-version

@@ -119,7 +119,7 @@ globalThis.document = {
 };
 
 const dir = process.argv[2];
-const { initChat, usageSummary, agentActivity } = await import(pathToFileURL(dir + "/chat.js").href);
+const { initChat, usageSummary, agentActivity, parseSlashCommand } = await import(pathToFileURL(dir + "/chat.js").href);
 const { store } = await import(pathToFileURL(dir + "/store.js").href);
 
 const sent = [];
@@ -1283,6 +1283,72 @@ for (const [name, nextSession, nextPrincipal, nextProject] of [
     turns: sent.slice(beforeScopeLive).filter((frame) => frame.type === "turn"), toast: el("toast").textContent });
 }
 
+// Built-in slash commands: handled by the pane or sent as a `command` frame, never
+// as a turn; any other slash text is an ordinary message.
+chat.handleHello({ id: "cmd-session", agent: "ready", usage: {
+  cost_usd: 0.25, tokens: {}, context: { used_tokens: 24000, window_tokens: 200000 } } });
+store.setChatModel("titan/qwen");
+store.clearChatBanner();
+store.clearChatAttachments();
+canSendNow = true;
+input.value = "";
+const slash = (text) => {
+  sent.length = 0;
+  store.clearChatBanner();
+  const pendingBefore = store.getState().chat.pendingUser.length;
+  input.value = text;
+  el("chatSend").listeners.click[0]();
+  const banner = store.getState().chat.banner;
+  return { frames: [...sent], composer: input.value, banner: banner && banner.text,
+    newPending: store.getState().chat.pendingUser.length - pendingBefore };
+};
+out.slashHelp = slash("/help");
+out.slashStatus = slash("  /status ");
+out.slashCompact = slash("/compact keep the pinout notes");
+out.slashCompactBare = slash("/compact");
+out.slashClear = slash("/CLEAR");
+out.slashParsed = ["/compact x", "/compact", "/clear", "/status", "/help", "/foo", "/compactify",
+  "compact", " /compact  a\nb ", "/", "//clear", "/ compact"].map((t) => [t, parseSlashCommand(t)]);
+store.clearChatBanner();
+out.slashUnknown = slash("/foo bar");
+out.slashPath = slash("/etc/passwd is odd");
+const attachmentId = store.reserveChatAttachment("upload");
+store.completeChatAttachment(attachmentId, { path: "uploads/a.png", url: "u", bytes: 1, mediaType: "image/png" });
+out.slashWithAttachment = slash("/compact");
+store.clearChatAttachments();
+// A server refusal names the command: shown as a notice, the text back in the empty composer.
+slash("/compact keep this");
+chat.handleRefused("A turn is running. Wait for it to finish, or stop it, then try again.", null, "compact");
+out.slashRefused = { banner: store.getState().chat.banner.text, composer: input.value };
+input.value = "typed since";
+slash("/clear");
+input.value = "typed since";
+chat.handleRefused("/clear is not supported by this backend", null, "clear");
+out.slashRefusedKeepsTyped = input.value;
+// A manual compaction's progress is a notice for the live event only.
+store.clearChatBanner();
+const compactionBanner = (event, replayed = false) => {
+  store.clearChatBanner();
+  chat.handleEvent({ kind: "compaction", context_tokens: 100, at: 1, ...event }, { replayed });
+  const banner = store.getState().chat.banner;
+  return banner && [banner.kind, banner.text];
+};
+out.manualCompaction = {
+  running: compactionBanner({ state: "running", reason: "Manual compaction started", trigger: "manual" }),
+  completed: compactionBanner({ state: "completed", reason: "Manual compaction completed", trigger: "manual" }),
+  failed: compactionBanner({ state: "failed", reason: "Backend refused compaction", trigger: "manual" }),
+  skipped: compactionBanner({ state: "skipped", reason: "Nothing to compact: the conversation is too small", trigger: "manual" }),
+  replayed: compactionBanner({ state: "completed", reason: "Manual compaction completed", trigger: "manual" }, true),
+  idle: compactionBanner({ state: "completed", reason: "Idle compaction completed" }),
+};
+canSendNow = false;
+out.slashWhileConnecting = slash("/compact");
+canSendNow = true;
+online = false;
+out.slashOffline = slash("/clear");
+online = true;
+store.clearChatBanner();
+
 sent.length = 0;
 const modelLessRoot = {
   nodeType: 9,
@@ -1318,6 +1384,76 @@ def observed(tmp_path_factory):
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
+
+
+def test_slash_help_and_status_are_answered_in_the_page_and_never_sent(observed):
+    help_ = observed["slashHelp"]
+    assert help_["frames"] == [] and help_["composer"] == "" and help_["newPending"] == 0
+    for usage in ("/help", "/status", "/compact [instructions]", "/clear"):
+        assert usage in help_["banner"]
+    status = observed["slashStatus"]
+    assert status["frames"] == [] and status["composer"] == "" and status["newPending"] == 0
+    assert status["banner"].startswith("Model: titan/qwen. Context window: ")
+    assert "(12%)" in status["banner"]
+    assert "Cost so far: $0.2500" in status["banner"] and status["banner"].endswith("Agent: ready.")
+
+
+def test_slash_compact_and_clear_go_out_as_command_frames_not_turns(observed):
+    compact = observed["slashCompact"]
+    assert compact["frames"] == [
+        {"type": "command", "name": "compact", "args": "keep the pinout notes"}
+    ]
+    assert compact["composer"] == "" and compact["newPending"] == 0 and compact["banner"] is None
+    assert observed["slashCompactBare"]["frames"] == [{"type": "command", "name": "compact"}]
+    # The name is matched without regard to case, and the text around it trimmed.
+    assert observed["slashClear"]["frames"] == [{"type": "command", "name": "clear"}]
+    assert observed["slashClear"]["newPending"] == 0
+
+
+def test_only_a_known_command_name_with_nothing_attached_is_a_command(observed):
+    parsed = dict(observed["slashParsed"])
+    assert parsed["/compact x"] == {"name": "compact", "args": "x"}
+    assert parsed["/compact"] == {"name": "compact", "args": ""}
+    assert parsed[" /compact  a\nb "] == {"name": "compact", "args": "a\nb"}
+    assert parsed["/clear"] == {"name": "clear", "args": ""}
+    for text in ("/foo", "/compactify", "compact", "/", "//clear", "/ compact"):
+        assert parsed[text] is None
+    for key, text in (("slashUnknown", "/foo bar"), ("slashPath", "/etc/passwd is odd")):
+        sent = observed[key]
+        assert [f["type"] for f in sent["frames"]] == ["turn"]
+        assert sent["frames"][0]["blocks"] == [{"type": "text", "text": text}]
+        assert sent["newPending"] == 1
+    attached = observed["slashWithAttachment"]
+    assert [f["type"] for f in attached["frames"]] == ["turn"]
+    assert attached["frames"][0]["blocks"] == [
+        {"type": "image_path", "path": "uploads/a.png"},
+        {"type": "text", "text": "/compact"},
+    ]
+
+
+def test_a_refused_command_is_a_notice_and_gives_the_text_back_to_an_empty_composer(observed):
+    assert observed["slashRefused"] == {
+        "banner": "A turn is running. Wait for it to finish, or stop it, then try again.",
+        "composer": "/compact keep this",
+    }
+    assert observed["slashRefusedKeepsTyped"] == "typed since"
+
+
+def test_only_a_live_manual_compaction_raises_a_notice(observed):
+    assert observed["manualCompaction"] == {
+        "running": ["info", "Compacting the conversation."],
+        "completed": ["info", "The conversation was compacted."],
+        "failed": ["error", "Backend refused compaction."],
+        "skipped": ["info", "Nothing to compact: the conversation is too small."],
+        "replayed": None,
+        "idle": None,
+    }
+
+
+def test_a_command_that_cannot_be_sent_stays_in_the_composer(observed):
+    for key, text in (("slashWhileConnecting", "/compact"), ("slashOffline", "/clear")):
+        result = observed[key]
+        assert result["frames"] == [] and result["composer"] == text
 
 
 def test_durable_delivery_replays_each_input_and_resend_requires_confirmation(observed):
