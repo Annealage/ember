@@ -38,6 +38,7 @@ MODELS_FILE_NAME = "models.yml"
 AUTH_FILE_NAME = "agent.db"
 #: Where the platform mounts omp's auth directory; the auth file must resolve inside it.
 AUTH_MOUNT = Path("/annealage/omp-auth")
+MODELS_MOUNT = Path("/annealage/omp-auth-models")
 #: Credential environment variables omp would pick up; none may be present in a hosted worker.
 #: ``ANNEALAGE_INFERENCE_TOKEN`` is the retired proxy token.
 AMBIENT_CREDENTIAL_ENV = (
@@ -327,5 +328,11 @@ def hosted_profile(
         if gateway:
             (agent_dir / MODELS_FILE_NAME).write_text(yaml.safe_dump(merged), encoding="utf-8")
         elif models is not None:
+            # Kubernetes replaces the revision behind the mounted name. Only
+            # follow that stable name at the root of the trusted models mount.
+            if models_mount is not None:
+                mounted = Path(models_mount).resolve() / MODELS_FILE_NAME
+                if Path(source[MODELS_FILE_ENV].strip()) == mounted:
+                    models = mounted
             (agent_dir / MODELS_FILE_NAME).symlink_to(models)
         yield HostedProfile(agent_dir=agent_dir, session_dir=session_dir)
