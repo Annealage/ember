@@ -120,6 +120,28 @@ def test_a_mounted_models_file_is_linked_beside_the_auth_file(tmp_path, mounts):
     assert (mount / "models.yml").exists()
 
 
+def test_resident_profile_follows_projected_models_updates(tmp_path, mounts):
+    mount, _, env = mounts
+    config = tmp_path / "config"
+    config.mkdir()
+    for revision in ("first", "second"):
+        (config / revision).mkdir()
+        (config / revision / "models.yml").write_text(revision)
+    (config / "..data").symlink_to("first")
+    (config / "models.yml").symlink_to("..data/models.yml")
+    env = {**env, MODELS_FILE_ENV: str(config / "models.yml")}
+    with hosted_profile(env, mount=mount, models_mount=config, parent=tmp_path) as profile:
+        models = profile.agent_dir / "models.yml"
+        assert models.read_text() == "first"
+        (config / "next").symlink_to("second")
+        (config / "next").replace(config / "..data")
+        (config / "first/models.yml").unlink()
+        (config / "first").rmdir()
+        assert models.read_text() == "second"
+    assert not profile.agent_dir.exists()
+    assert (config / "models.yml").read_text() == "second"
+
+
 def test_a_models_file_in_a_sibling_mount_needs_that_mount_named(tmp_path, mounts):
     mount, usage, env = mounts
     sibling = tmp_path / "omp-config"
