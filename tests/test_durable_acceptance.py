@@ -489,9 +489,11 @@ def test_interrupt_persists_restored_images(tmp_path):
         log = EventLog(str(tmp_path / "events.jsonl"))
         store = Inbox(log, tmp_path / "pending", "session")
         image = {"type": "image", "data": "YWJj", "mimeType": "image/png"}
+        stops = []
 
         class Session:
             async def interrupt(self):
+                assert stops == [3]
                 return SimpleNamespace(
                     steering=(SimpleNamespace(text="queued", images=(image,)),),
                     follow_up=(SimpleNamespace(text="later", images=None),),
@@ -511,6 +513,7 @@ def test_interrupt_persists_restored_images(tmp_path):
                 raise AssertionError("restored input is emitted as an event")
 
         bus = SimpleNamespace(durable_enabled=True, durable_inbox=store, turn=3)
+        bus.on_user_interrupt = stops.append
         await ws._dispatch(
             Socket(),
             SimpleNamespace(),

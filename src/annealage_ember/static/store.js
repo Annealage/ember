@@ -85,8 +85,8 @@
  *                 other tab and every replay alike, so it shows once
  *                 wherever it is seen. Null for a turn with no such event
  *                 (a history from before the server logged them).
- *                 `errors` retains `{remediation, stderr}` records on their
- *                 original turn, including replay, independently of the banner.
+ *                 `errors` retains `{remediation, stderr, at, diagnostic}` on
+ *                 the original turn, including replay, independently of the banner.
  *                 `pendingUser` is `[{clientId, blocks, state, reason, resent,
  *                 sentAt}]`, the turns this tab has sent that the server has
  *                 neither logged (a `user_turn` with the same `client_id`)
@@ -126,13 +126,13 @@
  *                 shows "Not connected" rather than "Starting"). `banner` is the most
  *                 recent `session_reset`, `agent_error` or `attention` event
  *                 (or an info line the pane raised itself) as
- *                 `{kind, text, detail, source}`, or null once dismissed; an
+ *                 `{kind, text, detail, source, diagnostic}`, or null once dismissed; an
  *                 agent error (`source: "agent"`) clears on live readiness,
  *                 input acknowledgement or model activity, not a user send.
  *                 An `attention` clears when the human's next turn arrives.
- *                 `detail` is
- *                 the backend's own text under the message (an
- *                 `agent_error`'s stderr), or null. A `session_reset`
+ *                 For agent errors `text` and `detail` retain the backend's
+ *                 remediation and stderr. Only the allowlisted `diagnostic`
+ *                 is for display. A `session_reset`
  *                 also clears `turns` (`resetChatTurns`), because the new
  *                 session's turn numbers start over from 1.
  *                 `model` mirrors the hello frame's `session.model` (the
@@ -654,13 +654,14 @@ function appendChatThinkingDelta(turn, text, truncated = false, at = null) {
 
 // Kept on its original turn even after the active banner has recovered.
 // Reconnecting replay may revisit an error already shown in this tab.
-function addChatTurnError(turn, remediation, stderr, at = null) {
+function addChatTurnError(turn, remediation, stderr, at = null, diagnostic = null) {
   commit(() => {
     const chat = state.chat;
     const { turns, idx } = ensureTurn(chat, turn);
     const errors = turns[idx].errors;
-    if (errors.some((e) => e.remediation === remediation && e.stderr === stderr)) return;
-    const error = Object.freeze({ remediation, stderr, at: stampOf(at) });
+    if (errors.some((e) => e.remediation === remediation && e.stderr === stderr
+        && e.diagnostic?.code === diagnostic?.code && e.diagnostic?.faultCode === diagnostic?.faultCode)) return;
+    const error = Object.freeze({ remediation, stderr, at: stampOf(at), diagnostic });
     const nextTurns = Object.freeze(turns.map((t, i) => (
       i === idx ? Object.freeze({ ...t, errors: Object.freeze([...errors, error]) }) : t
     )));
@@ -963,9 +964,9 @@ function setChatUsage(usage) {
   }, ["chat"]);
 }
 
-function setChatBanner(kind, text, detail = null, source = null) {
+function setChatBanner(kind, text, detail = null, source = null, diagnostic = null) {
   commit(() => {
-    const banner = Object.freeze({ kind, text, detail: detail || null, source });
+    const banner = Object.freeze({ kind, text, detail: detail || null, source, diagnostic });
     state = { ...state, chat: Object.freeze({ ...state.chat, banner }) };
   }, ["chat"]);
 }

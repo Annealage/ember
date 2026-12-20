@@ -959,6 +959,24 @@ async def test_a_turn_s_sender_given_by_login_is_the_human_with_that_login():
     assert (bus.turn_human, bus.turn_by) == (Human(), None)
 
 
+async def test_only_committed_turns_notify_the_submission_observer_once():
+    bus = ViewerBus(ViewerRegistry(), url="http://127.0.0.1:1/")
+    submitted = []
+
+    def observe(turn):
+        submitted.append((turn, bus.turn_by, bus.abort_unsubmitted_turn(turn)))
+
+    bus.on_turn_submitted = observe
+    bus.begin_turn([], automation_source="loom_root_continuation")
+    assert bus.abort_unsubmitted_turn(1)
+    assert not bus.mark_turn_submitted(1)
+    bus.begin_turn([], by="sam@example.com")
+    assert submitted == []
+    assert bus.mark_turn_submitted(1)
+    assert not bus.mark_turn_submitted(1)
+    assert submitted == [(1, "sam@example.com", False)]
+
+
 async def test_automatic_turn_origin_is_visible_before_sweep_and_abort_restores_turn():
     from annealage_ember.session.base import UserTurn
 

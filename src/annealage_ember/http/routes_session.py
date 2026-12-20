@@ -68,6 +68,7 @@ def register_session_routes(app, *, auth, holder, events=None, runtime="resident
         if human is None:
             return refusal()
         bus = getattr(holder, "bus", None)
+        turn_inbox.note_user_interrupt(bus)
         if runtime == "resident" and bus is not None:
             bus.resident_cancel_generation = getattr(bus, "resident_cancel_generation", 0) + 1
         task = asyncio.ensure_future(holder.cancel())

@@ -155,6 +155,13 @@ def pending(bus):
     return len(inbox) if inbox is not None else 0
 
 
+def note_user_interrupt(bus):
+    """Tell the product which turn the user stopped, before the backend can report it."""
+    notify = getattr(bus, "on_user_interrupt", None)
+    if notify is not None:
+        notify(bus.turn)
+
+
 async def stop_for(bus, reason):
     """Drop every waiting message of ``bus`` (``None``: nothing to drop)."""
     inbox = getattr(bus, "turn_inbox", None)

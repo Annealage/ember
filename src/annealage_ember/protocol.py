@@ -190,9 +190,10 @@ def build_hello(
     turn rather than waiting behind it (the omp backend), so the page can
     label its Send button for what it will do.
 
-    ``agent_error``, while the agent is not ready, is the latest
-    ``AgentError`` as ``{"remediation", "stderr"}`` (None otherwise): why the
-    agent is down, for a page opened after it went down. The page takes no
+    ``agent_error`` is the latest unrecovered ``AgentError`` (None otherwise):
+    ``remediation`` and ``stderr``, with ``turn``, ``stop_cause``, ``fault_code``
+    and ``will_retry`` when known.
+    This tells a newly opened page why the agent stopped. The page takes no
     banner from a replayed ``agent_error`` event, which may be an earlier
     process's, so the current one has to come from here.
 

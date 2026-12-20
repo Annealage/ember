@@ -470,6 +470,30 @@ modelInput.value = "haiku";
 blurModel();
 out.modelSent = sent.filter((f) => f.type === "set_model").map((f) => f.model);
 
+// Live and restored stops use the same safe explanation. A replay updates
+// history without replacing the hello's current error.
+for (const p of store.getState().chat.pendingUser) store.dropChatUserTurn(p.clientId);
+chat.handleHello({ id: "pause", agent: "ready" });
+const pausedError = { kind: "agent_error", turn: 4, stop_cause: "viewer_pause",
+  stderr: "Bearer private-token", remediation: "private path", fault_code: "private-code" };
+const agentNotice = () => {
+  const details = el("chatBannerText").inserted.find((n) => n.tagName === "details");
+  return [el("chatBannerText").textContent, details.hidden, details.children[1].textContent, statusNow()];
+};
+chat.handleEvent({ kind: "user_turn", turn: 4, blocks: [] });
+chat.handleEvent(pausedError);
+chat.handleEvent({ kind: "turn_end", turn: 4, stop_reason: "interrupted" });
+out.pausedLive = agentNotice();
+chat.handleEvent({ kind: "agent_error", fault_code: "agent_login_missing" });
+chat.handleEvent(pausedError);
+out.idleFailure = agentNotice()[0];
+chat.handleHello({ id: "reload", agent: "unavailable", agent_error: pausedError });
+chat.handleEvent({ ...pausedError, stop_cause: "provider" }, { replayed: true });
+out.pausedReload = agentNotice();
+chat.handleHello({ id: "reload", agent: "ready", agent_error: null });
+chat.handleEvent({ kind: "turn_end", turn: 4, stop_reason: "interrupted" }, { replayed: true });
+out.replayedStop = [statusNow(), store.getState().chat.banner];
+
 // Recovery requires backend acknowledgement or actual model output, never
 // a send, queue entry, terminal failure, or old output replayed on reconnect.
 chat.handleHello({ id: "recovery", agent: "ready" });
@@ -526,6 +550,13 @@ chat.handleEvent({ kind: "input_state", turn: 3, state: "queued" }, { replayed: 
 chat.handleEvent(failure, { replayed: true });
 out.replayedHistory = store.getState().chat.turns.map((t) => [t.turn, t.errors.length]);
 out.bannerAfterHistory = store.getState().chat.banner;
+chat.handleEvent({ ...pausedError, turn: 1, stop_cause: "rate_limit",
+  fault_code: "provider_rate_limited" });
+out.delayedBanner = store.getState().chat.banner;
+out.delayedErrors = store.getState().chat.turns.map((t) => [t.turn, t.errors.length]);
+out.delayedCard = recoveryRow(1).children[1].children[1].children[1].children.map((n) => n.textContent);
+chat.handleEvent({ ...pausedError, turn: 2, stop_cause: "private-token" });
+out.unknownAgentError = agentNotice().slice(0, 3);
 
 // Hundreds of calls are one initially closed disclosure inside their turn.
 for (let i = 0; i < 120; i++) {
@@ -1671,7 +1702,7 @@ def test_native_touch_selection_marks_message_text_not_rows_or_controls(observed
 
 def test_native_touch_selection_marks_disclosure_text_not_controls(observed):
     assert observed["thinkingNativeSelection"] == {"text": True, "summary": True, "card": False}
-    assert observed["errorNativeSelection"] == {"summary": True, "card": False, "body": 1}
+    assert observed["errorNativeSelection"] == {"summary": True, "card": False, "body": 2}
     assert observed["toolNativeSelection"] == {"body": 1, "summary": True, "card": False}
 
 
@@ -2032,6 +2063,38 @@ def test_products_can_omit_the_live_model_picker(observed):
     }
 
 
+def test_pause_has_the_same_safe_explanation_live_and_after_reload(observed):
+    assert (
+        observed["pausedLive"]
+        == observed["pausedReload"]
+        == [
+            "A viewer paused the agent during this turn.",
+            False,
+            "Turn 4 · Code: viewer_pause",
+            {"text": "Stopped: a viewer paused the agent", "state": "stopped"},
+        ]
+    )
+    assert observed["replayedStop"] == [
+        {"text": "Stopped: the model provider reported an error", "state": "stopped"},
+        None,
+    ]
+
+
+def test_delayed_error_uses_its_own_turn_and_only_known_codes_are_disclosed(observed):
+    assert observed["idleFailure"] == "Authentication failed. Check the agent’s sign-in."
+    assert observed["delayedBanner"] is None
+    assert observed["delayedErrors"] == [[1, 2], [2, 1], [3, 0]]
+    assert observed["delayedCard"] == [
+        "The model provider’s rate limit was reached. Try again later.",
+        "Turn 1 · Code: rate_limit · provider_rate_limited",
+    ]
+    assert observed["unknownAgentError"] == [
+        "The agent reported an error.",
+        False,
+        "Turn 2 · Code: error",
+    ]
+
+
 def test_recovery_needs_live_backend_activity_and_preserves_error_history(observed):
     assert observed["errorAfterSend"] == "Check credentials"
     assert observed["errorWhileQueued"] == "Check credentials"
@@ -2041,9 +2104,17 @@ def test_recovery_needs_live_backend_activity_and_preserves_error_history(observ
     assert observed["errorAfterRecoveredHello"] is None
     assert observed["unrelatedErrorSurvives"] == "Export failed"
     assert observed["errorHistory"] == [
-        {"remediation": "Check credentials", "stderr": "No API key found", "at": None}
+        {
+            "remediation": "Check credentials",
+            "stderr": "No API key found",
+            "at": None,
+            "diagnostic": {"code": "error", "turn": 1, "faultCode": None},
+        }
     ]
-    assert observed["errorHistoryVisible"] == ["The agent could not start. Try again."]
+    assert observed["errorHistoryVisible"] == [
+        "The agent reported an error.",
+        "Turn 1 · Code: error",
+    ]
     assert observed["replayedHistory"] == [[1, 1], [2, 1], [3, 0]]
     assert observed["bannerAfterHistory"] is None
 

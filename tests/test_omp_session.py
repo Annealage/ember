@@ -1936,6 +1936,7 @@ async def test_terminal_assistant_error_message_emits_agent_error_and_keeps_usag
         # Held until omp has said it is not retrying: the turn's end.
         fake.push_agent_end()
         error = await _next_of(recorder, AgentError)
+        assert error.turn == 1
         assert error.stderr == ("Codex error event: Invalid schema for function create_footprint")
         assert usage.tokens_input == 5
         assert usage.cost_usd == pytest.approx(0.001)
@@ -2037,7 +2038,8 @@ async def test_retries_exhausted_with_nothing_held_publishes_omps_final_error():
         fake.push_message_end(_assistant({"input": 5, "output": 0}, errorMessage=STALL))
         fake.push_auto_retry_start(STALL)
         fake.push_auto_retry_end(False, attempt=10, final_error="Retry cancelled")
-        assert (await _next_of(recorder, AgentError)).stderr == "Retry cancelled"
+        error = await _next_of(recorder, AgentError)
+        assert (error.turn, error.stderr) == (1, "Retry cancelled")
     finally:
         await session.close()
 
@@ -2061,7 +2063,24 @@ async def test_a_failure_nobody_retries_is_published_when_the_turn_ends_and_abor
         fake.push_message_end(
             _assistant({"input": 1, "output": 0}, errorMessage="aborted", stopReason="aborted")
         )
-        assert (await _next_of(recorder, AgentError)).stderr == "aborted"
+        error = await _next_of(recorder, AgentError)
+        assert (error.turn, error.stop_cause, error.stderr) == (2, "interrupted", "aborted")
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_native_abort_update_preserves_host_timeout_evidence():
+    session, fake, recorder, broker = await _started_session()
+    try:
+        await session.submit_turn(_text("one"))
+        await session.interrupt_for_timeout()
+        fake.push_message_update(
+            {"type": "error", "reason": "aborted", "error": {"stopReason": "aborted"}}
+        )
+        error = await _next_of(recorder, AgentError)
+        assert (error.turn, error.stop_cause) == (1, "interrupted")
+        assert error.interruption_reason == "host_timeout_abort"
     finally:
         await session.close()
 
@@ -3503,7 +3522,7 @@ async def test_omp_dying_mid_turn_ends_the_session_the_turn_and_the_queue(monkey
         assert ends == [(1, "backend_exited"), (2, "rejected")]
         states = [(e.turn, e.state) for e in seen if isinstance(e, InputState)]
         assert (1, "uncertain") in states and (2, "rejected") in states
-        assert any(isinstance(e, AgentError) for e in seen)
+        assert [e.turn for e in seen if isinstance(e, AgentError)] == [1]
     finally:
         await session.close()
 

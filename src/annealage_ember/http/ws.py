@@ -882,6 +882,7 @@ async def _serve_connection(
         if not job and bus is not None and kind == "interrupt":
             bus.resident_cancel_generation = getattr(bus, "resident_cancel_generation", 0) + 1
         if job and bus is not None and kind == "interrupt":
+            turn_inbox.note_user_interrupt(bus)
             stop = hosted_authority.interrupt(bus, holder.session)
             barrier = turn_inbox.chain_stop(bus, stop, turn_inbox.stop_for(bus, _INTERRUPTED))
             barrier.add_done_callback(_report_dispatch_failure)
@@ -1275,12 +1276,14 @@ async def _dispatch(
         try:
             if kind == "interrupt":
                 if durable is None:
+                    turn_inbox.note_user_interrupt(bus)
                     await turn_inbox.stop_for(bus, _INTERRUPTED)
                     await session.interrupt()
                 else:
                     async with _input_boundary(bus):
                         turn = bus.turn
                         ident = await _interrupt_intent(durable, turn)
+                        turn_inbox.note_user_interrupt(bus)
                         restored = await session.interrupt()
                         if not restored:
                             await _recover_interrupts(bus)

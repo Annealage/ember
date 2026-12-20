@@ -1274,7 +1274,9 @@ class OmpSession:
             # The raw text names the server's profile path and advice for a person at
             # that machine; the page gets the short sentence, the operator the log.
             sys.stderr.write("warning: omp refused a message (%s): %s\n" % (code, reason))
-        self._emit(AgentError(stderr=shown or reason, remediation=remediation, fault_code=code))
+        self._emit(
+            AgentError(stderr=shown or reason, remediation=remediation, fault_code=code, turn=turn)
+        )
         if ends_turn:
             self._running = False
             if self._active_input_id is not None:
@@ -2631,11 +2633,11 @@ class OmpSession:
                 self._emit if aborted else self._hold_error,
                 AgentError(
                     stderr=error,
-                    **_error_view(error),
+                    turn=turn if self._running else None,
+                    **_error_view(error, aborted=aborted),
                     interruption_reason=(
                         "host_timeout_abort"
-                        if self._timeout_interrupt_turn == turn
-                        and message.get("stopReason") == "aborted"
+                        if aborted and self._timeout_interrupt_turn == turn
                         else None
                     ),
                 ),
@@ -2705,7 +2707,12 @@ class OmpSession:
     def _on_auto_retry_end(self, event) -> None:
         """Reader thread. A retry saga that did not recover ends the turn with
         its error: the one held, else omp's own final error."""
-        self._loop.call_soon_threadsafe(self._retries_ended, event.success, event.final_error)
+        self._loop.call_soon_threadsafe(
+            self._retries_ended,
+            event.success,
+            event.final_error,
+            self._turn if self._running else None,
+        )
 
     def _retry_settled(self, state: str) -> None:
         """``recovered`` once a request after the retry answered, else ``failed``.
@@ -2715,7 +2722,9 @@ class OmpSession:
             self._retry_waiting = False
             self._emit(AgentRetrying(state=state))
 
-    def _retries_ended(self, success: bool, final_error: Optional[str]) -> None:
+    def _retries_ended(
+        self, success: bool, final_error: Optional[str], turn: Optional[int]
+    ) -> None:
         if success:
             self._retry_settled("recovered")
             return
@@ -2724,6 +2733,7 @@ class OmpSession:
             self._held_errors.append(
                 AgentError(
                     stderr=final_error,
+                    turn=turn,
                     **_error_view(final_error),
                 )
             )
@@ -2795,15 +2805,17 @@ class OmpSession:
             else:
                 message = "the model reported an error"
             aborted = assistant_event.get("reason") == "aborted"
+            turn = self._turn
             self._loop.call_soon_threadsafe(
                 self._emit if aborted else self._hold_error,
                 AgentError(
                     stderr=message,
-                    **_error_view(message),
+                    turn=turn if self._running else None,
+                    **_error_view(message, aborted=aborted),
                     interruption_reason=(
                         "host_timeout_abort"
-                        if self._timeout_interrupt_turn == self._turn
-                        and assistant_event.get("reason") == "aborted"
+                        if self._timeout_interrupt_turn == turn
+                        and aborted
                         and isinstance(error, dict)
                         and error.get("stopReason") == "aborted"
                         else None
@@ -3608,6 +3620,7 @@ class OmpSession:
             self._profile_status = {"status": "error", "error": str(exc) or type(exc).__name__}
         if self._forms is not None:
             self._forms.shutdown()
+        turn = self._turn if self._running else None
         self._set_status(AGENT_UNAVAILABLE)
         if self._active_input_id is not None:
             self._emit(InputState(self._active_input_id, self._turn, "uncertain", str(exc)))
@@ -3627,6 +3640,7 @@ class OmpSession:
             AgentError(
                 stderr="%s: %s" % (type(exc).__name__, exc),
                 remediation=remediation or _remediation_for(exc),
+                turn=turn,
                 viewer=viewer,
                 role_resolution_error=True if role_resolution_error else None,
             )
@@ -3676,13 +3690,14 @@ def _nonempty_string(value) -> Optional[str]:
 _RETRY_AFTER_MS = re.compile(r"retry-after-ms=(\d+)")
 
 
-def _error_view(stderr: str) -> dict:
+def _error_view(stderr: str, *, aborted: bool = False) -> dict:
     """``AgentError`` fields for a model error: a provider rate limit (429) says so
     and when to retry, so a turn it ended is not read as an ordinary stop."""
     if "429" not in stderr or "rate_limit" not in stderr:
         return {
             "remediation": "the model reported an error during this turn; "
-            "the session otherwise remains ready"
+            "the session otherwise remains ready",
+            **({"stop_cause": "interrupted"} if aborted else {}),
         }
     found = _RETRY_AFTER_MS.search(stderr)
     wait_ms = int(found.group(1)) if found else None

@@ -1031,10 +1031,16 @@ class ViewerBus:
         return True
 
     def mark_turn_submitted(self, turn: int) -> bool:
-        """Discard the rollback snapshot once the turn is durably logged."""
+        """Commit a logged turn, then call the optional synchronous on_turn_submitted(turn)."""
         if self._turn != turn or self._unsubmitted_turn is None:
             return False
         self._unsubmitted_turn = None
+        notify = getattr(self, "on_turn_submitted", None)
+        if notify is not None:
+            try:
+                notify(turn)
+            except Exception as exc:
+                sys.stderr.write("warning: a turn-submitted callback failed: %r\n" % (exc,))
         return True
 
     def attention(self, title: str, body: str) -> None:

@@ -26,6 +26,7 @@ adding its routes and the background tasks that watch its files.
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import inspect
 import os
@@ -1349,8 +1350,9 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
     latest ``AgentError`` is kept the same way, as
     ``session_info["agent_error"]``, and dropped once the agent is ready,
     acknowledges an input, or produces model activity. A user message being
-    sent or queued is not recovery. A new page learns the current failure
-    from ``hello``, since replayed history raises no banner.
+    sent or queued is not recovery. A delayed error for an older turn stays
+    in history without replacing the current snapshot. A new page learns the
+    current failure from ``hello``, since replayed history raises no banner.
     The latest ``Usage`` is kept as ``session_info["usage"]`` for the same
     reason: the page takes its usage from the ``hello`` and live events only;
     a ``SessionReset`` clears it, since the new conversation has used nothing
@@ -1366,8 +1368,12 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
 
     # The last AgentError written to stderr, as (remediation, stderr).
     journaled = [None]
+    ended_turn = None
 
     def publish(event):
+        nonlocal ended_turn
+        if isinstance(event, TurnEnd) and event.stop_reason != "steered":
+            ended_turn = event.turn
         if bus is not None and (
             isinstance(event, SessionReset)
             or isinstance(event, TurnEnd)
@@ -1389,6 +1395,11 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
                 bus.hosted_turn_ops = ()
                 bus.hosted_turn_secret = None
         if isinstance(event, AgentError):
+            classify = getattr(bus, "classify_agent_error", None)
+            if classify is not None:
+                cause = classify(event)
+                if cause is not None and cause != event.stop_cause:
+                    event = dataclasses.replace(event, stop_cause=cause)
             _journal_agent_error(event, journaled)
             session_events = getattr(bus, "session_events", None)
             if session_events is not None:
@@ -1419,11 +1430,23 @@ def _event_publisher(registry, event_log, session_info=None, bus=None):
                 if value is not None:
                     runtime[field] = value
             session_info["resolved_runtime"] = runtime
-        if session_info is not None and isinstance(event, AgentError):
-            session_info["agent_error"] = {
-                "remediation": event.remediation,
-                "stderr": event.stderr,
-            }
+        if (
+            session_info is not None
+            and isinstance(event, AgentError)
+            and (event.turn is None or bus is None or event.turn >= bus.turn)
+            and not (
+                event.turn is not None
+                and event.turn == ended_turn
+                and session_info.get("agent_error")
+                and "turn" not in session_info["agent_error"]
+            )
+        ):
+            error = {"remediation": event.remediation, "stderr": event.stderr}
+            for field in ("turn", "stop_cause", "fault_code", "will_retry"):
+                value = getattr(event, field)
+                if value is not None:
+                    error[field] = value
+            session_info["agent_error"] = error
         recovered = (
             isinstance(event, AgentStatus)
             and event.status == AGENT_READY

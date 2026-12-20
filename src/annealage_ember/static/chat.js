@@ -84,10 +84,44 @@ function localAttachmentRefusal(file, pdfTaken) {
   return null;
 }
 
-// What the owner reads when the agent cannot start, or a message is not
-// delivered: fixed words, never the backend's or the server's own text.
-const AGENT_START_FAILED_REASON = "the agent could not start";
-const AGENT_START_FAILED = "The agent could not start. Try again.";
+// Never interpolate provider text into the banner, status or disclosure.
+const STOP = Object.freeze({
+  startup: { reason: "the agent could not start", message: "The agent could not start. Try again." },
+  viewer_pause: { reason: "a viewer paused the agent", message: "A viewer paused the agent during this turn." },
+  cancelled: { reason: "the turn was cancelled", message: "This turn was cancelled." },
+  shutdown: { reason: "the session shut down", message: "The session shut down during this turn." },
+  auth: { reason: "authentication failed", message: "Authentication failed. Check the agent’s sign-in." },
+  interrupted: { reason: "the turn was interrupted", message: "This turn was interrupted." },
+  provider: { reason: "the model provider reported an error", message: "The model provider reported an error." },
+  rate_limit: { reason: "the model provider rate limit was reached", message: "The model provider’s rate limit was reached. Try again later." },
+  backend_exited: { reason: "the agent process exited", message: "The agent process exited unexpectedly." },
+  rejected: { reason: "the message was rejected", message: "The message was rejected." },
+  not_sent: { reason: "the message was not sent", message: "The message was not sent." },
+  revoked: { reason: "access was revoked", message: "Access was revoked." },
+  error: { reason: "the agent reported an error", message: "The agent reported an error." },
+  retrying: { reason: "the agent is retrying", message: "The agent reported an error and is retrying." },
+});
+
+function agentDiagnostic(event, turn = null) {
+  const faultCode = ["agent_login_missing", "provider_rate_limited"].includes(event.fault_code)
+    ? event.fault_code : null;
+  const code = event.will_retry ? "retrying"
+    : typeof event.stop_cause === "string" && Object.hasOwn(STOP, event.stop_cause) ? event.stop_cause
+    : faultCode === "agent_login_missing" ? "auth"
+    : faultCode === "provider_rate_limited" ? "rate_limit"
+    : event.stop_cause || turn ? "error" : "startup";
+  return Object.freeze({ code, turn: Number.isSafeInteger(turn) && turn > 0 ? turn : null, faultCode });
+}
+
+function diagnosticText({ code, turn, faultCode }) {
+  return (turn ? "Turn " + turn + " · " : "") + "Code: " + code + (faultCode ? " · " + faultCode : "");
+}
+
+function showAgentError(event, diagnostic) {
+  store.setChatBanner("error", event.remediation || "The agent reported an error.",
+    event.stderr, "agent", diagnostic);
+}
+
 const DELIVERY_FAILED = "The message was not delivered. Try again.";
 
 // How an upload action ended, as its row in the conversation says it.
@@ -365,15 +399,16 @@ export function agentActivity(state, starts = null, describeTool = defaultDescri
     };
   }
   const jobEnded = job.state === "succeeded";
+  const diagnostic = chat.banner?.source === "agent" && chat.banner.diagnostic;
+  if (!jobEnded && diagnostic && diagnostic.code !== "retrying" && chat.agentStatus === "unavailable") {
+    return { ...none, state: "stopped", finishedAt: lastEnd, reason: STOP[diagnostic.code].reason };
+  }
   if (!jobEnded && chat.agentStatus !== "ready") {
     if (chat.closed && Object.hasOwn(CLOSE_FAILURE, chat.closed.reason)) {
       return {
         ...none, state: "stopped", finishedAt: chat.closed.at,
         reason: CLOSE_FAILURE[chat.closed.reason],
       };
-    }
-    if (chat.agentStatus === "unavailable" && chat.banner && chat.banner.source === "agent") {
-      return { ...none, state: "stopped", finishedAt: lastEnd, reason: AGENT_START_FAILED_REASON };
     }
   }
   if (!jobEnded) {
@@ -398,6 +433,18 @@ export function agentActivity(state, starts = null, describeTool = defaultDescri
     // socket not up yet), shown neutrally.
     if (chat.agentStatus === "connecting") {
       return chat.agentKnown ? { ...none, state: "working" } : { ...none, state: "idle", notConnected: true };
+    }
+    // Replay never announces old failures in the banner. A terminal
+    // interruption still isn't a successfully finished turn.
+    const last = chat.turns.at(-1);
+    const interrupted = last?.stopReason === "interrupted" || last?.stopReason === "aborted";
+    const failure = diagnostic || ((interrupted || last?.stopReason === "error")
+      && last.errors.at(-1)?.diagnostic);
+    if (failure && failure.code !== "retrying") {
+      return { ...none, state: "stopped", finishedAt: lastEnd, reason: STOP[failure.code].reason };
+    }
+    if (interrupted) {
+      return { ...none, state: "stopped", finishedAt: lastEnd, reason: STOP.interrupted.reason };
     }
   }
   return { ...none, state: "idle", finishedAt: lastEnd ?? (jobEnded ? job.at : null) };
@@ -1455,11 +1502,15 @@ export function initChat({
       const details = document.createElement("details");
       details.className = "turnerror";
       const summary = document.createElement("summary");
-      summary.textContent = AGENT_START_FAILED;
+      const diagnostic = error.diagnostic || agentDiagnostic({}, t.turn);
+      summary.textContent = STOP[diagnostic.code].message;
       const errorTime = buildFeedTime();
       setFeedTime(errorTime, error.at);
       summary.appendChild(errorTime);
       details.appendChild(summary);
+      const body = document.createElement("div");
+      body.textContent = diagnosticText(diagnostic);
+      details.appendChild(body);
       inspectDisclosure(details);
       rec.errorsEl.appendChild(details);
     }
@@ -2270,9 +2321,18 @@ export function initChat({
     emitWindowEvent("ember:failure-action", { action: failureAction });
   });
   bannerTextEl.after(failureActionBtn);
+  const bannerDetails = document.createElement("details");
+  const detailsLabel = document.createElement("summary");
+  detailsLabel.textContent = "Details";
+  const detailsBody = document.createElement("div");
+  bannerDetails.append(detailsLabel, detailsBody);
+  bannerTextEl.after(bannerDetails);
 
   function renderBanner(chat) {
     const failure = store.getState().connectionFailure;
+    const diagnostic = !failure && chat.banner?.source === "agent" && chat.banner.diagnostic;
+    bannerDetails.hidden = !diagnostic;
+    if (!diagnostic) bannerDetails.open = false;
     if (failure) {
       bannerEl.hidden = false;
       bannerEl.dataset.kind = "error";
@@ -2290,8 +2350,15 @@ export function initChat({
     if (chat.banner) {
       bannerEl.hidden = false;
       bannerEl.dataset.kind = chat.banner.kind;
-      // The agent's own words (remediation, stderr) stay in the store; the owner reads fixed ones.
-      setNativeTouchText(bannerTextEl, chat.banner.source === "agent" ? AGENT_START_FAILED : chat.banner.text);
+      if (diagnostic) {
+        const text = diagnosticText(diagnostic);
+        if (detailsBody.textContent !== text) {
+          bannerDetails.open = false;
+          detailsBody.textContent = text;
+        }
+      }
+      setNativeTouchText(bannerTextEl, chat.banner.source === "agent"
+        ? STOP[diagnostic?.code || "startup"].message : chat.banner.text);
     } else {
       bannerEl.hidden = true;
     }
@@ -2640,8 +2707,8 @@ export function initChat({
   // Client ids sent on the connection being opened (a held message released
   // at live), which its hello and replay cannot account for: not unconfirmed.
   const adopted = new Set();
-  // AgentError predates turn ids. Track the executing turn through the
-  // transcript, including replay; queued inputs must not steal its errors.
+  // Legacy errors lack turn ids. Track the executing turn through replay;
+  // queued inputs must not steal its errors.
   let activityTurn = 0;
 
   function clearAgentErrorBanner() {
@@ -2714,11 +2781,7 @@ export function initChat({
       // agent_error event that said so is history in this connection's
       // replay, which raises no banner.
       if (session.agent_error) {
-        store.setChatBanner(
-          "error",
-          session.agent_error.remediation || "The agent reported an error.",
-          session.agent_error.stderr, "agent",
-        );
+        showAgentError(session.agent_error, agentDiagnostic(session.agent_error, session.agent_error.turn));
       } else {
         clearAgentErrorBanner();
       }
@@ -3161,17 +3224,17 @@ export function initChat({
           store.setChatClosed({ reason: event.reason, detail: event.detail, at: event.at ?? null });
         }
         break;
-      case "agent_error":
-        // The store keeps what the agent said; the page shows fixed words.
-        store.addChatTurnError(
-          meta.history ? historyActivityTurn : activityTurn,
-          event.remediation || "", event.stderr || "", event.at ?? null,
-        );
-        if (!replayed) {
-          store.setChatBanner(
-            "error", event.remediation || "The agent reported an error.", event.stderr, "agent");
+      case "agent_error": {
+        const turn = event.turn ?? (current?.complete ? null : trackedTurn);
+        const diagnostic = agentDiagnostic(event, turn);
+        if (turn != null) store.addChatTurnError(turn, event.remediation || "", event.stderr || "", event.at ?? null, diagnostic);
+        // A delayed failure belongs in history, not over a newer turn's work.
+        const sessionFailure = current?.complete && store.getState().chat.banner?.diagnostic?.turn === null;
+        if (!replayed && !(event.turn != null && (event.turn < trackedTurn || sessionFailure))) {
+          showAgentError(event, diagnostic);
         }
         break;
+      }
       default:
         // "viewer_primary" and any future kind: no rendering in this pane yet.
         break;

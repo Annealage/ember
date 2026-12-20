@@ -742,6 +742,9 @@ class AgentError(AgentEvent):
 
     ``fault_code="provider_rate_limited"`` is a 429 from the model provider;
     ``retry_after_ms`` is then the provider's own wait, when it gave one.
+
+    ``turn`` identifies the failing turn even when publication is delayed.
+    ``stop_cause`` is a machine-readable explanation, not provider text.
     """
 
     kind: ClassVar[str] = "agent_error"
@@ -755,6 +758,8 @@ class AgentError(AgentEvent):
     retry_after_ms: Optional[int] = None
     #: When the event was built, epoch milliseconds (see ``stamp_ms``).
     at: int = dataclasses.field(default_factory=stamp_ms, compare=False)
+    turn: Optional[int] = None
+    stop_cause: Optional[str] = None
 
 
 @dataclasses.dataclass(frozen=True)

@@ -111,6 +111,19 @@ def make_feed(monkeypatch, native):
     return feed, front
 
 
+async def test_classified_error_reaches_local_viewers_but_not_the_project_feed(monkeypatch, native):
+    from annealage_ember.session.base import AgentError
+
+    feed, front = make_feed(monkeypatch, native)
+    registry, log = Registry(), EventLog()
+    error = AgentError(stderr="private detail", remediation="retry", turn=1, stop_cause="provider")
+    feed.publish(registry, log, error)
+    await feed.settled()
+    assert registry.frames[0]["event"] == error.to_wire()
+    assert log.replay(0).events[0][1] == error.to_wire()
+    assert front.posts == []
+
+
 async def test_a_long_streamed_reply_writes_no_per_delta_rows_and_still_reaches_open_pages(
     monkeypatch, native
 ):

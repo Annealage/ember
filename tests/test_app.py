@@ -422,6 +422,75 @@ async def test_a_page_opened_while_the_agent_is_down_is_told_why(served_dir):
     assert app.agent_session is retried and up["session"]["agent_error"] is None
 
 
+async def test_classified_error_keeps_its_turn_and_evidence_in_replay_and_hello(served_dir):
+    from annealage_ember.session.base import AgentError, TurnEnd
+
+    def classify(event):
+        return "viewer_pause" if event.turn == 1 else None
+
+    app, session = _app_with_fake_session(served_dir)
+    app.agent_bus.classify_agent_error = classify
+    app.agent_bus.begin_turn([])
+    session.emit(TurnEnd(turn=1, stop_reason="interrupted", cost_usd=None))
+    error = AgentError(
+        stderr="native detail", remediation="retry", turn=1, stop_cause="interrupted"
+    )
+    session.emit(error)
+    expected = {**error.to_wire(), "stop_cause": "viewer_pause"}
+    records = [wire for _, wire in app.agent_event_log.replay(0).events]
+    assert records[-2]["kind"] == "turn_end"
+    assert records[-1] == expected
+    assert (await _hello_of(app))["session"]["agent_error"] == {
+        "turn": 1,
+        "stop_cause": "viewer_pause",
+        "stderr": "native detail",
+        "remediation": "retry",
+    }
+    app.agent_bus.begin_turn([])
+    session.emit(AgentError(stderr="other", remediation="retry", turn=2, stop_cause="interrupted"))
+    assert (await _hello_of(app))["session"]["agent_error"]["stop_cause"] == "interrupted"
+
+
+async def test_delayed_error_stays_in_history_without_replacing_the_current_hello(served_dir):
+    from annealage_ember.session.base import AgentError, TextDelta, TurnEnd
+
+    app, session = _app_with_fake_session(served_dir)
+    bus = app.agent_bus
+    bus.begin_turn([])
+    delayed = AgentError(stderr="old", remediation="retry", turn=bus.turn, stop_cause="cancelled")
+    bus.begin_turn([])
+    session.emit(TextDelta(turn=bus.turn, text="Working."))
+    session.emit(delayed)
+    assert (await _hello_of(app))["session"]["agent_error"] is None
+
+    session.emit(
+        AgentError(
+            stderr="login missing",
+            remediation="sign in",
+            turn=bus.turn,
+            fault_code="agent_login_missing",
+            will_retry=False,
+        )
+    )
+    session.emit(delayed)
+    assert (await _hello_of(app))["session"]["agent_error"] == {
+        "turn": 2,
+        "stderr": "login missing",
+        "remediation": "sign in",
+        "fault_code": "agent_login_missing",
+        "will_retry": False,
+    }
+    errors = [
+        wire for _, wire in app.agent_event_log.replay(0).events if wire["kind"] == "agent_error"
+    ]
+    assert [wire["turn"] for wire in errors] == [1, 2, 1]
+
+    session.emit(TurnEnd(turn=bus.turn, stop_reason="interrupted", cost_usd=None))
+    session.emit(AgentError(stderr="", remediation="", fault_code="agent_login_missing"))
+    session.emit(AgentError(stderr="", remediation="", turn=bus.turn, stop_cause="cancelled"))
+    assert (await _hello_of(app))["session"]["agent_error"]["fault_code"] == "agent_login_missing"
+
+
 @pytest.mark.parametrize("recovery", ["provider_ack", "text_delta", "tool_use"])
 async def test_backend_activity_clears_the_error_for_reconnecting_clients(served_dir, recovery):
     from annealage_ember.session.base import (

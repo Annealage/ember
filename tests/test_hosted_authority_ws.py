@@ -616,9 +616,12 @@ async def test_a_manual_interrupt_goes_through_the_bounded_stop_and_the_grant_en
         bus = app.agent_bus
         held = await _send(app, "alice", "first")
         assert bus.hosted_turn_live
+        stops = []
+        bus.on_user_interrupt = lambda turn: stops.append((turn, session.interrupted))
         interrupter = await _Held(app, "alice").open([HELLO, {"type": "interrupt"}])
         await asyncio.sleep(0.2)
         assert session.interrupted == 1  # once, by the stop lifecycle
+        assert stops == [(1, 0)]
         assert not bus.hosted_turn_live and bus.hosted_stopping == 0
         await interrupter.close()
         await held.close()
