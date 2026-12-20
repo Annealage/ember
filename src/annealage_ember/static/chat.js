@@ -1787,9 +1787,6 @@ export function initChat({
         rec = buildPendingRow({ ...input, sentAt: input.at });
         rec.row.className = "turn unboundturn";
         rec.userEl.className = "msg user";
-        const note = document.createElement("div");
-        note.textContent = "Sent while the agent was working. It reads this at its next step.";
-        rec.userEl.appendChild(note);
         unboundRows.set(input.clientId, rec);
         chatLogEl.appendChild(rec.row);
       }

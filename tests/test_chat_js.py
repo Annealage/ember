@@ -1135,7 +1135,6 @@ const unboundRow = [...el("chatLog").children].reverse().find((r) => r.className
 out.unbound = {
   text: unboundRow.children[0].children[0].textContent,
   state: unboundRow.children[0].children[3].textContent,
-  note: unboundRow.children[0].children[5].textContent,
   associated: store.getState().chat.turns.some((t) => t.clientId === "steer"
     || t.segments.some((s) => s.clientId === "steer")),
 };
@@ -1563,7 +1562,6 @@ def test_durable_delivery_replays_each_input_and_resend_requires_confirmation(ob
     assert observed["unbound"] == {
         "text": "steer",
         "state": "Submitted",
-        "note": "Sent while the agent was working. It reads this at its next step.",
         "associated": False,
     }
     assert observed["unboundResend"] == {"label": "Submitted; session lost", "button": "Resend"}
