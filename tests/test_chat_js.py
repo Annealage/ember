@@ -72,6 +72,7 @@ class El {
   getAttribute(name) { return this.attributes?.[name] ?? null; }
   removeAttribute(name) { if (this.attributes) delete this.attributes[name]; }
   focus() {}
+  scrollIntoView(options) { this.scrollIntoViewOptions = options; }
   getBoundingClientRect() { return this.rect || { top: 0, bottom: 0 }; }
   blur() {}
   querySelector(sel) {
@@ -126,7 +127,10 @@ const sent = [];
 let online = true;
 let canSendNow = true;
 const describeTool = (name, input) => (name === "mcp__loom__edit_file"
-  ? { label: "Editing the circuit", detail: `Edit the circuit (part ${input.ref})` } : undefined);
+  ? { label: "Editing the circuit", detail: `Edit the circuit (part ${input.ref})` }
+  : name === "supervisor_stage_review"
+    ? { label: "Starting a stage review", detail: "Reviewing Controller, Ethernet and root." }
+    : undefined);
 const chat = initChat({ describeTool, canSend: () => canSendNow, send: (frame) => { if (!online) return false; sent.push(frame); return true; } });
 const input = el("chatInput");
 const sendMessage = (text) => { input.value = text; el("chatSend").listeners.click[0](); };
@@ -577,6 +581,10 @@ tools.scrollTop = 92;
 const firstCard = tools.children[0];
 firstCard.open = true;
 firstCard.listeners.toggle[0]();
+out.programmaticExpansionScroll = [
+  tools.scrollIntoViewOptions ?? null,
+  firstCard.children[0].scrollIntoViewOptions ?? null,
+];
 out.toolNativeSelection = {
   body: firstCard.children.length,
   summary: firstCard.children[0].childNodes[0].nodeType === 3,
@@ -608,7 +616,31 @@ chat.handleEvent({ kind: "tool_use", turn: 11, tool_use_id: "stage-review",
   name: "supervisor_stage_review", input: {} });
 chat.handleEvent({ kind: "tool_result", tool_use_id: "stage-review", is_error: false, text: "review recorded" });
 const stageReviewRow = [...el("chatLog").children].find((row) => row.dataset.turn === "11");
-out.singleToolSummary = stageReviewRow.children[1].children[0].children[0].children[0].textContent;
+const stageReviewGroup = stageReviewRow.children[1].children[0].children[0];
+const stageReviewGroupTail = document.createElement("div");
+stageReviewGroup.appendChild(stageReviewGroupTail);
+const openByUser = (details) => {
+  details.querySelector("summary").listeners.click[0]({ isTrusted: true });
+  details.open = true;
+  details.listeners.toggle[0]();
+};
+openByUser(stageReviewGroup);
+const stageReviewCard = stageReviewGroup.children[1].children[0];
+stageReviewCard.open = true;
+stageReviewCard.listeners.toggle[0]();
+stageReviewCard.open = false;
+stageReviewCard.listeners.toggle[0]();
+const stageReviewCardTail = document.createElement("div");
+stageReviewCard.appendChild(stageReviewCardTail);
+openByUser(stageReviewCard);
+out.stageReviewExpansion = {
+  group: stageReviewGroup.children[1].scrollIntoViewOptions,
+  groupTail: stageReviewGroupTail.scrollIntoViewOptions ?? null,
+  card: stageReviewCard.children[1].scrollIntoViewOptions,
+  cardTail: stageReviewCardTail.scrollIntoViewOptions ?? null,
+  detail: stageReviewCard.children[1].textContent,
+};
+out.singleToolSummary = stageReviewGroup.children[0].textContent;
 out.followingScrollTop = log.scrollTop;
 
 // The owner sees neither a tool's name, its input nor its result: not in the
@@ -749,6 +781,8 @@ chat.handleEvent({ kind: "thinking_delta", turn: 30, text: " more", truncated: t
 chat.handleEvent({ kind: "text_delta", turn: 30, text: "answer" }, { replayed: true });
 chat.handleEvent({ kind: "thinking_delta", turn: 30, text: "again" });
 const thinkingNodes = [...segmentContainer(30).children];
+const thinkingInitiallyClosed = !thinkingNodes[0].open;
+openByUser(thinkingNodes[0]);
 out.thinkingNativeSelection = {
   text: thinkingNodes[0].children[1].childNodes[0].dataset.nativeTouchSelection === "",
   summary: thinkingNodes[0].children[0].childNodes[0].nodeType === 3,
@@ -756,8 +790,11 @@ out.thinkingNativeSelection = {
 };
 out.thinkingBlocks = {
   order: thinkingNodes.map((n) => n.className),
+  initiallyClosed: thinkingInitiallyClosed,
   opened: !!thinkingNodes[0].open,
   body: thinkingNodes[0].children[1].textContent,
+  bodyReveal: thinkingNodes[0].children[1].scrollIntoViewOptions ?? null,
+  noteReveal: thinkingNodes[0].children[2].scrollIntoViewOptions ?? null,
   noteHidden: thinkingNodes[0].children[2].hidden,
   bannerKept: store.getState().chat.banner && store.getState().chat.banner.text,
 };
@@ -2129,12 +2166,20 @@ def test_long_tool_stream_is_grouped_in_its_turn_and_keeps_inspection_state(obse
         "nextTurnTools": 0,
     }
     assert observed["inspectionPreserved"] == [True, True, 92, 240]
+    assert observed["programmaticExpansionScroll"] == [None, None]
     assert observed["anchoredScrollTop"] == 300
     assert observed["followingScrollTop"] == 2000
 
 
-def test_single_tool_run_shows_a_neutral_label_on_the_collapsed_row(observed):
-    assert observed["singleToolSummary"] == "Agent action"
+def test_single_tool_run_shows_its_safe_label_and_reveals_open_content(observed):
+    assert observed["singleToolSummary"] == "Starting a stage review"
+    assert observed["stageReviewExpansion"] == {
+        "group": {"block": "nearest"},
+        "groupTail": None,
+        "card": {"block": "nearest"},
+        "cardTail": None,
+        "detail": "Reviewing Controller, Ethernet and root.",
+    }
 
 
 def test_the_owner_sees_neither_a_tools_name_nor_its_input_nor_its_result(observed):
@@ -2207,8 +2252,11 @@ def test_different_tools_get_their_own_line_and_only_repeats_are_counted(observe
 def test_thinking_is_a_closed_block_in_event_order_and_never_raises_activity(observed):
     thinking = observed["thinkingBlocks"]
     assert thinking["order"] == ["thinking", "text", "thinking"]
-    assert thinking["opened"] is False
+    assert thinking["initiallyClosed"] is True
+    assert thinking["opened"] is True
     assert thinking["body"] == "weigh it more"
+    assert thinking["bodyReveal"] == {"block": "nearest"}
+    assert thinking["noteReveal"] is None
     assert thinking["noteHidden"] is False
     assert thinking["bannerKept"] == "Check credentials"
 

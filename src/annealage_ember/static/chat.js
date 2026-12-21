@@ -1221,13 +1221,23 @@ export function initChat({
     if (chatLogEl.scrollTop < 160 && !stickToBottom && !historyError) loadHistory();
   });
 
-  // Opening an inspector is an explicit reading action, not a request to
-  // jump to the newest output. Scrolling to the bottom resumes following.
+  // Reveal content only when you open a disclosure, not when the page opens it
+  // for you. Scrolling to the bottom resumes following the stream.
   function inspectDisclosure(details, visible = () => true, onOpen = null) {
+    let userOpened = false;
+    details.querySelector("summary").addEventListener("click", (event) => {
+      userOpened = event.isTrusted && !details.open;
+    });
     details.addEventListener("toggle", () => {
+      const reveal = userOpened;
+      userOpened = false;
       if (details.open && visible()) {
         stickToBottom = false;
-        if (onOpen) onOpen();
+        const content = onOpen?.();
+        if (reveal) {
+          const target = content || details;
+          target.scrollIntoView({ block: "nearest" });
+        }
       }
     });
   }
@@ -1242,7 +1252,10 @@ export function initChat({
     const summary = document.createElement("summary");
     card.appendChild(summary);
     const rec = { card, summary, tool, detailEl: null, detail: "", time: buildFeedTime() };
-    inspectDisclosure(card, () => group.open, () => updateToolCard(rec, rec.tool));
+    inspectDisclosure(card, () => group.open, () => {
+      updateToolCard(rec, rec.tool);
+      return rec.detailEl || card;
+    });
     return rec;
   }
 
@@ -1450,7 +1463,7 @@ export function initChat({
           segmentRec.time = buildFeedTime();
           summary.appendChild(segmentRec.time);
           el.append(summary, segmentRec.body, segmentRec.note);
-          inspectDisclosure(el);
+          inspectDisclosure(el, () => true, () => segmentRec.body);
         }
         if (segment.kind === "tools") {
           segmentRec.time = buildFeedTime();
@@ -1459,7 +1472,10 @@ export function initChat({
           segmentRec.toolsEl.className = "tools";
           el.appendChild(segmentRec.summary);
           el.appendChild(segmentRec.toolsEl);
-          inspectDisclosure(el, () => true, () => updateToolRun(segmentRec, segmentRec.value));
+          inspectDisclosure(el, () => true, () => {
+            updateToolRun(segmentRec, segmentRec.value);
+            return segmentRec.toolsEl;
+          });
         }
         rec.segments[index] = segmentRec;
         rec.segmentsEl.appendChild(el);
@@ -1511,7 +1527,7 @@ export function initChat({
       const body = document.createElement("div");
       body.textContent = diagnosticText(diagnostic);
       details.appendChild(body);
-      inspectDisclosure(details);
+      inspectDisclosure(details, () => true, () => body);
       rec.errorsEl.appendChild(details);
     }
 
