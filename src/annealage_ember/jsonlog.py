@@ -800,8 +800,20 @@ def install_hooks(logger, loop=None):
                 and all(p.isidentifier() for p in name.split("."))
             ):
                 extra["missing_module"] = name
-        logger.error(
-            message, exc_info=(type(exception), exception, exception.__traceback__), extra=extra
+        if not logger.isEnabledFor(logging.ERROR):
+            return
+        # Built here so that file and line name the raising frame, not this one.
+        path, line, function = "(unknown file)", 0, None
+        traceback = exception.__traceback__
+        while traceback is not None:
+            code = traceback.tb_frame.f_code
+            path, line, function = code.co_filename, traceback.tb_lineno, code.co_name
+            traceback = traceback.tb_next
+        exc_info = (type(exception), exception, exception.__traceback__)
+        logger.handle(
+            logger.makeRecord(
+                logger.name, logging.ERROR, path, line, message, (), exc_info, function, extra
+            )
         )
 
     previous_sys, previous_thread = sys.excepthook, threading.excepthook

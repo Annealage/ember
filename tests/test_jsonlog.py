@@ -301,6 +301,8 @@ def test_unhandled_hooks_omit_messages_and_restore(monkeypatch):
         "ValueError",
         "OSError",
     ]
+    # The thread's exception was raised here, not in the hook.
+    assert events[1]["file"].endswith("test_jsonlog.py") and events[1]["line"] > 0
 
 
 def _stream():
