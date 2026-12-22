@@ -6,10 +6,12 @@ nothing and writes nothing. A library only calls ``logging.getLogger``.
 
 Messages, exception messages and extra fields are free text. Credentials are
 redacted by :func:`redact`, which the collector runs again as a second pass.
-Matching is by shape and by name. To keep ordinary diagnostics intact, a value
-after a name ending ``token``, a signature or ``key`` parameter, a header or a
-bare ``Bearer`` must also look like a credential (see ``_shaped``). A credential
-in an unknown format, or short and word-like, gets through. Prompts and project content are not
+Matching is by shape and by name. Whatever follows ``Bearer`` or a scheme in an
+authorisation header, or is quoted as a header's value, is redacted. To keep
+ordinary diagnostics intact, a value after a name ending ``token``, a signature
+or ``key`` parameter, an unquoted header without a scheme or a lowercase
+``bearer`` must also look like a credential (see ``_shaped``). A credential in
+an unknown format, or short and word-like, gets through. Prompts and project content are not
 detected; code must not log them.
 
 A redaction also writes an error record (``error_code`` ``log_redacted``)
@@ -97,7 +99,9 @@ _SECRET_FIELD = re.compile(
     r"|^(?:authorization|proxy_authorization|cookie|set_cookie|private_key)$"
 )
 _NOT_SECRETS = frozenset(("none", "null", "true", "false", "''", '""'))
-_AUTH_SCHEME = re.compile(r"(?:bearer|basic|digest|token|apikey)[ \t]+[^\s\"',;]{6}", re.I)
+_AUTH_SCHEME = re.compile(r"(?:bearer|basic|digest|token|apikey)[ \t]+(?P<v>[^\s\"',;]+)", re.I)
+# What prose puts after a scheme name.
+_SCHEME_WORDS = frozenset(("auth", "authentication", "scheme", "token", "tokens"))
 _UNQUOTED_CHARS = 8192
 
 
@@ -133,7 +137,7 @@ _PATTERNS = tuple(
             % _UNQUOTED_CHARS,
             re.I,
         ),
-        ("bearer", r"\bbearer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{8,})", re.I),
+        ("bearer", r"\b(?P<n>(?i:bearer))[ \t]+(?P<v>[A-Za-z0-9._~+/=-]+)", 0),
         (
             "key_prefix",
             r"(?<![A-Za-z0-9])(?P<v>(?:sk-|gh[pousr]_|github_pat_|xox[abposr]-|tskey-|hf_)[A-Za-z0-9_-]{16,}"
@@ -167,14 +171,24 @@ _PATTERNS = tuple(
 )
 
 
-def _is_secret(pattern, name, value):
-    """Whether what a pattern found is worth redacting."""
+def _is_secret(pattern, name, value, quoted):
+    """Whether what a pattern found is worth redacting.
+
+    ``name`` is what introduced the value, as written.
+    """
     if not value or value.startswith(_REDACTED) or value.lower() in _NOT_SECRETS:
         return False
     if pattern == "bearer":
-        return _shaped(value)
+        # The scheme as a header spells it; lowercase is usually prose.
+        return value.strip(".").lower() not in _SCHEME_WORDS and (
+            name != "bearer" or _shaped(value)
+        )
+    name = name.lower()
     if pattern == "header":
-        if name.endswith("authorization") and _AUTH_SCHEME.match(value):
+        scheme = name.endswith("authorization") and _AUTH_SCHEME.match(value)
+        if scheme and scheme["v"].strip(".").lower() not in _SCHEME_WORDS:
+            return True
+        if quoted:
             return True
         if name.endswith("cookie") and "=" in value:
             return True
@@ -219,7 +233,8 @@ class _Cleaner:
             groups = match.groupdict()
             group = "v" if groups["v"] is not None else "qv"
             start, end = match.span(group)
-            if start < done or not _is_secret(name, (groups.get("n") or "").lower(), match[group]):
+            introduced = groups.get("n") or ""
+            if start < done or not _is_secret(name, introduced, match[group], group == "qv"):
                 continue
             if name == "header" and end - start == _UNQUOTED_CHARS:
                 newline = value.find("\n", start)
@@ -258,9 +273,12 @@ class _Cleaner:
                     and isinstance(item, (str, bytes, dict, list, tuple))
                     and item
                     and item != _REDACTED
-                    # next_token and the like are often cursors.
+                    # next_token and the like are often cursors; x_..._token is a header.
                     and not (
-                        field.endswith("token") and isinstance(item, str) and not _shaped(item)
+                        field.endswith("token")
+                        and not field.startswith(("x_", "cf_"))
+                        and isinstance(item, str)
+                        and not _shaped(item)
                     )
                 ):
                     self.patterns.add("field")
@@ -427,6 +445,8 @@ def _serialise(event):
 
 class StreamRedactor:
     """The collector's pass over one producer's byte stream.
+
+    The caller bounds the size of each chunk it reads.
 
     :meth:`feed` returns the lines that are safe to store: each complete event,
     redacted again, followed by an error record the first time this stream's

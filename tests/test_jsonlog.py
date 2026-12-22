@@ -83,6 +83,8 @@ def test_credential_is_redacted_once(text):
         "input_tokens=12345 output_tokens: 7 max_tokens=4096",
         "invalid token: expired",
         "the bearer authentication scheme",
+        "invalid Bearer token",
+        "Authorization: Bearer token missing",
         "task-0123456789abcdefghij",
         "token=None",
         "authorization: denied for user 12",
@@ -320,6 +322,26 @@ def test_collector_passes_a_full_source_event_through_unchanged():
     [sent] = sink.events()
     [line] = _stream().feed(sink.raw)
     assert json.loads(line) == sent
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Bearer abcdefghijkl",
+        "sent Bearer abc.",
+        "Authorization: bearer abc",
+        "Authorization: Basic abcd",
+        "{'X-Agent-Token': 'abcdef'}",
+        "Proxy-Authorization: 'abcdef'",
+        {"x-agent-token": "abcdef"},
+    ],
+)
+def test_short_word_like_credential_in_explicit_context_is_redacted(value):
+    clean, patterns = jsonlog.redact(value)
+    assert "abc" not in json.dumps(clean) and patterns
+    data = json.dumps({"message": "m", "attributes": {"v": value}}).encode()
+    [line, report] = _stream().feed(data + b"\n")
+    assert b"abc" not in line and json.loads(report)["error_code"] == "log_redacted"
 
 
 def test_collector_redacts_reassembled_frames_and_reports_once():
