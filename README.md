@@ -1029,6 +1029,32 @@ With hosted authentication, the front controls the session over HTTP. `GET /agen
 
 `create_app(..., activity_sink=callback)` optionally reports hosted turn activity without model text or tool arguments. The synchronous callback receives `{"kind": ..., "turn": ...}` for `turn_started`, `turn_finished`, `text_delta` and `thinking_delta`; `tool_use` and `tool_result` also carry `tool_use_id`. Text and thinking are sampled at most once per second per turn, while turn and tool transitions are not sampled. Tool results are reported only for observed tool uses, including results that arrive after the turn end. The callback must enqueue and return without blocking. Delivery is best effort: a missing event or a silent model/tool is not proof that work is idle or finished. The host owns any per-process identity, sequence and persistence.
 
+### Logging
+
+`annealage_ember.jsonlog` writes stdlib `logging` records as JSON lines and redacts credentials from them. It uses only the standard library. Importing it installs nothing, and libraries keep calling `logging.getLogger`. The host creates a handler on a descriptor that nothing else writes to and adds it to the loggers it has checked, rather than to the root logger.
+
+```python
+from annealage_ember import jsonlog
+
+handler = jsonlog.JsonHandler(
+    log_fd, service="loom", component="app", environment="prod", release=release
+)
+logging.getLogger("loom").addHandler(handler)
+
+with jsonlog.bind(session_id=session_id, turn=turn):
+    logger.info("turn started")
+```
+
+Each event has `schema_version`, `timestamp`, `severity`, `service`, `component`, `environment`, `message`, `instance`, `sequence`, `logger`, `file` and `line`. Correlation fields (`jsonlog.CORRELATION`) from `bind()`, `extra=` or the handler's keyword arguments are top-level; the handler's take precedence. Other `extra=` fields go under `attributes`, and an exception chain goes under `error` as type, module, message and frames. `exception_messages=False` omits the messages, for code whose provider errors can carry project content. Records are at most 16 KiB and are marked `truncated` when cut.
+
+`jsonlog.redact(value)` returns the clean value and the ids of the patterns that matched. The handler applies it before queuing, and a collector applies it again. It covers authorisation, cookie and API key headers, bearer tokens, private keys, common API key prefixes, JWTs, URL passwords, signed URL parameters, credential assignments and arguments, and fields named `token`, `secret`, `password` or similar. A credential in another format gets through. Redaction does not detect prompts or project content. A redaction writes an `error_code: "log_redacted"` record with the logger, file, line and pattern, once per call site and pattern per process.
+
+A background thread writes from a bounded queue, so a slow reader never blocks the caller. Records that do not fit are dropped and counted in `log_records_dropped`, and the gap shows in `sequence`. `close()` (also run by `logging.shutdown`) waits at most `flush_timeout`, 2 seconds by default. A process that ends with `os._exit` or a signal loses what is queued.
+
+`jsonlog.in_context(function)` carries bound fields to a thread or executor. A long-lived asyncio task keeps the fields it was created with, so bind inside it per turn or job. `jsonlog.install_hooks(logger, loop)` is opt-in and records unhandled `sys`, thread and asyncio exceptions without their messages, then calls the previous hook. That hook usually prints the full traceback to stderr, which is outside the redacted stream.
+
+A `structlog` application passes `structlog.stdlib.LoggerFactory()` loggers and the `structlog.stdlib.render_to_log_kwargs` processor, which keeps the caller's file and line.
+
 ## Development
 
     uv sync --extra dev --extra codex

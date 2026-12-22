@@ -32,6 +32,7 @@ Layout:
     net.py         bind modes, tokens, Origin/Host allowlists, banner
     backends.py    which agent backends are installed, and choosing one
     diagnostics.py what doctor and GET /settings report
+    jsonlog.py     JSON log handler and credential redaction for hosts
     session/       AgentSession, generic events, the Claude, Codex, omp and
                    fake sessions, permissions, workspace trust, secret paths,
                    turn images, the event log, the Codex stdio MCP bridge
