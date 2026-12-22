@@ -6,21 +6,29 @@ nothing and writes nothing. A library only calls ``logging.getLogger``.
 
 Messages, exception messages and extra fields are free text. Credentials are
 redacted by :func:`redact`, which the collector runs again as a second pass.
-Matching is by shape and by field name, so a credential in an unknown format
-with no telling name gets through. Prompts and project content are not
+Matching is by shape and by name. To keep ordinary diagnostics intact, a value
+after a name ending ``token``, a signature or ``key`` parameter, a header or a
+bare ``Bearer`` must also look like a credential (see ``_shaped``). A credential
+in an unknown format, or short and word-like, gets through. Prompts and project content are not
 detected; code must not log them.
 
 A redaction also writes an error record (``error_code`` ``log_redacted``)
 naming the logger, file, line and pattern, never the value, once per call site
 and pattern per process.
 
-Logging never blocks or fails the caller. Records are redacted and serialised on
-the calling thread and written by a daemon thread from a bounded queue. A full
-queue or a failed write drops the record and counts it; ``sequence`` numbers
-show the gap and ``log_records_dropped`` carries the count so far.
+The collector reads each producer's stream through a :class:`StreamRedactor`,
+which frames on newlines, redacts whole events again and rejects, without
+repeating, anything that is not one.
+
+Logging does not fail the caller or wait for the reader. Records are redacted
+and serialised on the calling thread, at a bounded CPU cost, and written by a
+daemon thread from a bounded queue. A full queue or a failed write drops the
+record and counts it; ``sequence`` numbers show the gap and
+``log_records_dropped`` carries the count so far.
 ``Handler.handleError`` is never used, because it prints the raw message and
-arguments. One record can exceed ``PIPE_BUF``, so no other writer may share the
-descriptor.
+arguments. One record can exceed ``PIPE_BUF``, so each descriptor takes one
+handler in one process. A forked child's records are dropped until it builds its
+own handler on its own descriptor.
 
 Objects other than plain data, paths and exceptions are written as
 ``<unsupported>`` without calling their ``repr`` or ``str``. Exceptions are
@@ -45,7 +53,15 @@ import uuid
 from collections import deque
 from types import MappingProxyType
 
-__all__ = ["JsonHandler", "redact", "bind", "bound", "in_context", "install_hooks"]
+__all__ = [
+    "JsonHandler",
+    "StreamRedactor",
+    "redact",
+    "bind",
+    "bound",
+    "in_context",
+    "install_hooks",
+]
 
 SCHEMA_VERSION = 1
 RECORD_BYTES = 16 * 1024
@@ -77,11 +93,29 @@ _STANDARD = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime", 
 _NO_MESSAGE = "_jsonlog_no_message"
 
 _SECRET_FIELD = re.compile(
-    r"(?:api_?key|token|secret|password|passwd)$|^(?:authorization|proxy_authorization|cookie|set_cookie|private_key)$"
+    r"(?:api_?key|secret_?access_?key|token|secret|password|passwd)$"
+    r"|^(?:authorization|proxy_authorization|cookie|set_cookie|private_key)$"
 )
 _NOT_SECRETS = frozenset(("none", "null", "true", "false", "''", '""'))
+_AUTH_SCHEME = re.compile(r"(?:bearer|basic|digest|token|apikey)[ \t]+[^\s\"',;]{6}", re.I)
+_UNQUOTED_CHARS = 8192
 
-# (pattern id, expression). The secret is group "v" (or "qv" inside quotes).
+
+def _shaped(value):
+    """Whether ``value`` looks like a credential rather than a word."""
+    value = value.strip(" \t.,;:!?")
+    if len(value) >= 16:
+        return True
+    return len(value) >= 6 and (
+        any(c.isdigit() or c in "+/=_~@#$%^*" for c in value)
+        or (any(c.islower() for c in value) and any(c.isupper() for c in value[1:]))
+    )
+
+
+_NAMES = r"(?:api[_-]?key|secret[_-]?access[_-]?key|token|secret|password|passwd|private[_-]key)"
+
+# (pattern id, expression). The secret is group "v" (or "qv" inside quotes) and
+# group "n" is the name that introduced it.
 _PATTERNS = tuple(
     (name, re.compile(expression, flags))
     for name, expression, flags in (
@@ -92,11 +126,14 @@ _PATTERNS = tuple(
         ),
         (
             "header",
-            r"""(?:authorization|set-cookie|cookie|x-api-key)(?:\\?["'])?[ \t]*[:=][ \t]*"""
-            r"""(?:b?(?P<q>\\?["'])(?P<qv>[^\r\n]*?)(?P=q)|(?P<v>[^\r\n]+))""",
+            r"""(?P<n>authorization|set-cookie|cookie|x-api-key"""
+            r"""|(?<![A-Za-z0-9-])(?:[A-Za-z0-9]{1,32}-){1,6}(?:token|secret))"""
+            r"""(?:\\?["'])?[ \t]*[:=][ \t]*"""
+            r"""(?:b?(?P<q>\\?["'])(?P<qv>[^\r\n]*?)(?P=q)|(?=(?P<v>[^\r\n]{1,%d})))"""
+            % _UNQUOTED_CHARS,
             re.I,
         ),
-        ("bearer", r"\bbearer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{12,})", re.I),
+        ("bearer", r"\bbearer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{8,})", re.I),
         (
             "key_prefix",
             r"(?<![A-Za-z0-9])(?P<v>(?:sk-|gh[pousr]_|github_pat_|xox[abposr]-|tskey-|hf_)[A-Za-z0-9_-]{16,}"
@@ -111,35 +148,56 @@ _PATTERNS = tuple(
         ("url_password", r"""://[^/\s:@"']{0,256}:(?P<v>[^/\s@"']{1,512})(?=@)""", 0),
         (
             "assignment",
-            r"""(?:api[_-]?key|token|secret|password|passwd|signature|credential|[?&]sig)="""
+            r"""(?P<n>""" + _NAMES + r"""|signature|credential|(?<=[?&])(?:sig|key))="""
             r"""(?P<v>[^\s"'&;,)}<>]+)""",
             re.I,
         ),
         (
             "quoted_assignment",
-            r"""(?:api[_-]?key|token|secret|password|passwd|private[_-]key)"""
+            r"""(?P<n>""" + _NAMES + r""")"""
             r"""(?:\\?["'][ \t]*[:=][ \t]*|[ \t]*[:=][ \t]*(?=\\?["']))\\?["'](?P<v>[^"'\\\r\n]+)""",
             re.I,
         ),
         (
             "cli_argument",
-            r"""--(?:[a-z0-9]{1,32}-){0,4}(?:api-?key|token|secret|password)[ \t]+(?P<v>[^\s"'-][^\s"']*)""",
+            r"""--(?:[a-z0-9]{1,32}-){0,4}(?P<n>api-?key|token|secret|password)[ \t]+(?P<v>[^\s"'-][^\s"']*)""",
             re.I,
         ),
     )
 )
 
 
+def _is_secret(pattern, name, value):
+    """Whether what a pattern found is worth redacting."""
+    if not value or value.startswith(_REDACTED) or value.lower() in _NOT_SECRETS:
+        return False
+    if pattern == "bearer":
+        return _shaped(value)
+    if pattern == "header":
+        if name.endswith("authorization") and _AUTH_SCHEME.match(value):
+            return True
+        if name.endswith("cookie") and "=" in value:
+            return True
+        words = value.split(None, 1)
+        return bool(words) and _shaped(words[0])
+    if name.endswith(("token", "sig", "signature", "credential")) or name == "key":
+        return _shaped(value)
+    return True
+
+
 class _Cleaner:
     """One bounded redaction pass: shared size budget and the patterns hit."""
 
-    def __init__(self):
+    def __init__(self, nodes=_NODES, depth=_DEPTH, string_chars=_STRING_CHARS):
         self.patterns = set()
         self.truncated = False
-        self._nodes = _NODES
+        self._nodes = nodes
+        self._depth = depth
+        self._string_chars = string_chars
         self._chars = _SCAN_TOTAL
 
-    def text(self, value, limit=_STRING_CHARS):
+    def text(self, value, limit=None):
+        limit = limit or self._string_chars
         allowed = min(_SCAN_CHARS, self._chars)
         if len(value) > allowed:
             # Cut at whitespace so that no credential is left half there,
@@ -149,32 +207,32 @@ class _Cleaner:
             value = value[:cut] if cut > 0 else "<oversized>"
         self._chars -= min(len(value), self._chars)
         for name, pattern in _PATTERNS:
-            value = pattern.sub(lambda match, name=name: self._replace(name, match), value)
+            value = self._apply(name, pattern, value)
         if len(value) > limit:
             self.truncated = True
             value = value[:limit]
         return value
 
-    def _replace(self, name, match):
-        group = "v" if match["v"] is not None else "qv"
-        secret = match[group]
-        if (
-            not secret
-            or secret.startswith(_REDACTED)
-            or secret.lower() in _NOT_SECRETS
-            or (name == "bearer" and secret.isalpha())
-            or (name == "assignment" and secret.isdigit() and len(secret) < 8)
-        ):
-            return match[0]
-        self.patterns.add(name)
-        start, end = match.span(group)
-        base = match.start()
-        return match[0][: start - base] + _REDACTED + match[0][end - base :]
+    def _apply(self, name, pattern, value):
+        kept, done = [], 0
+        for match in pattern.finditer(value):
+            groups = match.groupdict()
+            group = "v" if groups["v"] is not None else "qv"
+            start, end = match.span(group)
+            if start < done or not _is_secret(name, (groups.get("n") or "").lower(), match[group]):
+                continue
+            if name == "header" and end - start == _UNQUOTED_CHARS:
+                newline = value.find("\n", start)
+                end = len(value) if newline < 0 else newline
+            kept += (value[done:start], _REDACTED)
+            done = end
+            self.patterns.add(name)
+        return "".join((*kept, value[done:])) if done else value
 
     def value(self, value, depth=0):
         """``value`` as redacted JSON data. Calls no method of an unknown type."""
         self._nodes -= 1
-        if self._nodes < 0 or depth > _DEPTH:
+        if self._nodes < 0 or depth > self._depth:
             self.truncated = True
             return "<truncated>"
         if value is None or isinstance(value, bool):
@@ -194,11 +252,16 @@ class _Cleaner:
                     self.truncated = True
                     break
                 key = self.key(key)
+                field = key.lower().replace("-", "_")
                 if (
-                    _SECRET_FIELD.search(key.lower().replace("-", "_"))
+                    _SECRET_FIELD.search(field)
                     and isinstance(item, (str, bytes, dict, list, tuple))
                     and item
                     and item != _REDACTED
+                    # next_token and the like are often cursors.
+                    and not (
+                        field.endswith("token") and isinstance(item, str) and not _shaped(item)
+                    )
                 ):
                     self.patterns.add("field")
                     out[key] = _REDACTED
@@ -231,7 +294,8 @@ class _Cleaner:
 
 def redact(value):
     """``(clean, pattern_ids)`` for a string or a structure of plain data."""
-    cleaner = _Cleaner()
+    # Node and depth room for a whole event, so that a second pass keeps it.
+    cleaner = _Cleaner(nodes=RECORD_BYTES, depth=16)
     clean = cleaner.value(value)
     return clean, frozenset(cleaner.patterns)
 
@@ -268,10 +332,18 @@ def in_context(function):
     return run
 
 
-def _label(value):
-    """Logger names, file paths and function names: redacted and restricted."""
-    clean, _ = redact(value if isinstance(value, str) else "")
+def _label(value, cleaner=None):
+    """Names, paths and configured labels: redacted and restricted.
+
+    Pass the record's ``cleaner`` for a redaction here to be reported.
+    """
+    clean = (cleaner or _Cleaner()).text(str.__str__(value) if isinstance(value, str) else "")
     return re.sub(r"[^A-Za-z0-9_./<>\[\] -]", "?", clean)[-256:]
+
+
+def _source(service, component, environment):
+    values = {"service": service, "component": component, "environment": environment}
+    return {key: _label(value)[:64] for key, value in values.items()}
 
 
 def _timestamp(seconds):
@@ -292,7 +364,10 @@ def _exceptions(cleaner, first, with_message):
             break
         seen.add(id(exception))
         kind = type(exception)
-        entry = {"type": _label(kind.__qualname__), "module": _label(kind.__module__)}
+        entry = {
+            "type": _label(kind.__qualname__, cleaner),
+            "module": _label(kind.__module__, cleaner),
+        }
         if with_message:
             entry["message"] = cleaner.exception_message(exception)
         frames = deque(maxlen=_FRAMES)
@@ -301,9 +376,9 @@ def _exceptions(cleaner, first, with_message):
             code = traceback.tb_frame.f_code
             frames.append(
                 {
-                    "file": _label(code.co_filename),
+                    "file": _label(code.co_filename, cleaner),
                     "line": traceback.tb_lineno,
-                    "function": _label(code.co_name),
+                    "function": _label(code.co_name, cleaner),
                 }
             )
             traceback = traceback.tb_next
@@ -331,8 +406,117 @@ def _serialise(event):
             event["truncated"] = True
         line = (json.dumps(event, separators=(",", ":")) + "\n").encode()
         if len(line) <= RECORD_BYTES:
-            break
-    return line
+            return line
+    # Still too big, from the other fields: keep only bounded ones.
+    short = {
+        key: _label(event.get(key))[:64]
+        for key in ("service", "component", "environment", "instance")
+    }
+    sequence = event.get("sequence")
+    short.update(
+        schema_version=SCHEMA_VERSION,
+        timestamp=_timestamp(time.time()),
+        severity="ERROR",
+        message="log record too large",
+        error_code="log_oversized",
+        sequence=sequence if type(sequence) is int and 0 <= sequence < 2**64 else 0,
+        truncated=True,
+    )
+    return (json.dumps(short, separators=(",", ":")) + "\n").encode()
+
+
+class StreamRedactor:
+    """The collector's pass over one producer's byte stream.
+
+    :meth:`feed` returns the lines that are safe to store: each complete event,
+    redacted again, followed by an error record the first time this stream's
+    call site and pattern need it. A line that is over ``RECORD_BYTES`` or is
+    not an event is replaced by a fixed ``log_rejected`` record. Nothing of an
+    unfinished line is returned. The envelope is not validated, and ``service``,
+    ``logger``, ``file`` and ``line`` remain the producer's claims; the caller
+    attaches tenancy and workload identity. ``reported`` may be one set shared
+    by several streams.
+    """
+
+    def __init__(self, *, service, environment, component="collector", reported=None):
+        self._source = _source(service, component, environment)
+        self._instance = uuid.uuid4().hex
+        self._sequence = 0
+        self._reported = set() if reported is None else reported
+        self._buffer = b""
+        self._oversized = False
+
+    def feed(self, chunk):
+        *lines, rest = (self._buffer + chunk).split(b"\n")
+        out = []
+        for line in lines:
+            if self._oversized:
+                self._oversized = False
+            elif line:
+                out.extend(self._line(line))
+        if self._oversized:
+            rest = b""
+        elif len(rest) >= RECORD_BYTES:
+            # Report it once and skip to the next newline.
+            out.append(self._own("log line rejected", "log_rejected"))
+            self._oversized, rest = True, b""
+        self._buffer = rest
+        return out
+
+    def close(self):
+        """A stream that ends inside a line lost an event."""
+        partial, self._buffer = self._buffer, b""
+        return [self._own("log line rejected", "log_rejected")] if partial else []
+
+    def _own(self, message, error_code, **more):
+        self._sequence += 1
+        return _serialise(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "timestamp": _timestamp(time.time()),
+                "severity": "ERROR",
+                **self._source,
+                "message": message,
+                "instance": self._instance,
+                "sequence": self._sequence,
+                "error_code": error_code,
+                **more,
+            }
+        )
+
+    def _line(self, line):
+        try:
+            if len(line) >= RECORD_BYTES:
+                raise ValueError("oversized")
+            event = json.loads(line)
+            if not isinstance(event, dict) or not isinstance(event.get("message"), str):
+                raise ValueError("not an event")
+            # Room for any event a JsonHandler can have written.
+            cleaner = _Cleaner(nodes=RECORD_BYTES, depth=16, string_chars=RECORD_BYTES)
+            clean = cleaner.value(event)
+            if cleaner.truncated:
+                clean["truncated"] = True
+            out = [_serialise(clean)]
+            where = {key: _label(clean.get(key)) for key in ("logger", "file")}
+            number = clean.get("line")
+            where["line"] = number if type(number) is int else 0
+            for pattern in sorted(cleaner.patterns):
+                site = (where["file"], where["line"], pattern)
+                if site in self._reported or len(self._reported) >= _REPORTED_SITES:
+                    continue
+                self._reported.add(site)
+                out.append(
+                    self._own(
+                        "credential redacted by the collector",
+                        "log_redacted",
+                        producer_service=_label(clean.get("service")),
+                        attributes={"pattern": pattern},
+                        **where,
+                    )
+                )
+            return out
+        except Exception:
+            return [self._own("log line rejected", "log_rejected")]
 
 
 class JsonHandler(logging.Handler):
@@ -362,7 +546,7 @@ class JsonHandler(logging.Handler):
             raise ValueError(f"not correlation fields: {', '.join(sorted(unknown))}")
         super().__init__()
         self._fd = fd
-        self._source = {"service": service, "component": component, "environment": environment}
+        self._source = _source(service, component, environment)
         self._fields = fields
         self._exception_messages = exception_messages
         self._queue_size = queue_size
@@ -371,7 +555,6 @@ class JsonHandler(logging.Handler):
         self._start()
 
     def _start(self):
-        """Fresh queue and writer; also run in a forked child, which has neither."""
         self._pid = os.getpid()
         self._instance = uuid.uuid4().hex
         self._sequence = 0
@@ -386,7 +569,9 @@ class JsonHandler(logging.Handler):
 
     def handle(self, record):
         if self._pid != os.getpid():
-            self._start()
+            # A forked child shares the descriptor and has no writer thread.
+            self.dropped += 1
+            return False
         return super().handle(record)
 
     def handleError(self, record):
@@ -411,7 +596,7 @@ class JsonHandler(logging.Handler):
             except Exception:
                 self.dropped += 1
 
-    def _event(self, created, severity, message, record, **more):
+    def _event(self, created, severity, message, record, cleaner=None, **more):
         self._sequence += 1
         event = {
             "schema_version": SCHEMA_VERSION,
@@ -421,8 +606,8 @@ class JsonHandler(logging.Handler):
             "message": message,
             "instance": self._instance,
             "sequence": self._sequence,
-            "logger": _label(record.name),
-            "file": _label(record.pathname),
+            "logger": _label(record.name, cleaner),
+            "file": _label(record.pathname, cleaner),
             "line": record.lineno if isinstance(record.lineno, int) else 0,
             **more,
         }
@@ -451,7 +636,9 @@ class JsonHandler(logging.Handler):
                     for arg in args
                 )
             message = message % args
-        event = self._event(record.created, record.levelname, cleaner.text(message), record)
+        event = self._event(
+            record.created, record.levelname, cleaner.text(message), record, cleaner
+        )
 
         fields = dict(_context.get())
         fields.update(

@@ -30,6 +30,13 @@ LEAKS = [
     f"run --api-key {SECRET} now",
     PEM,
     PEM.rsplit("\n", 1)[0],
+    "Bearer abcdefghijklmnopqrstuvwx",
+    f"CF-Access-Client-Secret: {SECRET}",
+    f"X-Agent-Token: {SECRET}",
+    f"aws_secret_access_key={SECRET}",
+    f"https://h.test/x?key={SECRET}",
+    f"authorization: denied, cookie: session={SECRET}",
+    "cookie: a=" + "b" * 9000 + SECRET,
 ]
 
 
@@ -78,6 +85,12 @@ def test_credential_is_redacted_once(text):
         "the bearer authentication scheme",
         "task-0123456789abcdefghij",
         "token=None",
+        "authorization: denied for user 12",
+        "missing Authorization: header",
+        "set cookie: ok",
+        "token=expired",
+        {"next_token": "page2"},
+        "https://h.test/x?key=name",
         {"input_tokens": 10, "output_tokens": 20, "total_token": 3},
     ],
 )
@@ -241,7 +254,7 @@ def test_closed_sink_does_not_fail_the_caller(capsys):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-def test_forked_child_writes_its_own_records():
+def test_forked_child_does_not_write_to_the_shared_descriptor():
     sink = Sink()
     sink.logger.info("parent")
     sink.handler.flush()
@@ -251,9 +264,7 @@ def test_forked_child_writes_its_own_records():
         sink.handler.close()
         os._exit(0)
     os.waitpid(pid, 0)
-    events = sink.events()
-    assert [e["message"] for e in events] == ["parent", "child"]
-    assert events[0]["instance"] != events[1]["instance"]
+    assert [e["message"] for e in sink.events()] == ["parent"]
 
 
 def test_unhandled_hooks_omit_messages_and_restore(monkeypatch):
@@ -288,3 +299,83 @@ def test_unhandled_hooks_omit_messages_and_restore(monkeypatch):
         "ValueError",
         "OSError",
     ]
+
+
+def _stream():
+    return jsonlog.StreamRedactor(service="hosted", environment="test")
+
+
+def test_collector_passes_a_full_source_event_through_unchanged():
+    def deep(n):
+        return deep(n - 1) if n else {}["missing"]
+
+    sink = Sink()
+    try:
+        try:
+            deep(40)
+        except KeyError as error:
+            raise ValueError("outer") from error
+    except ValueError:
+        sink.logger.exception("x", extra={"nested": {"a": [[[["b"]]]]}})
+    [sent] = sink.events()
+    [line] = _stream().feed(sink.raw)
+    assert json.loads(line) == sent
+
+
+def test_collector_redacts_reassembled_frames_and_reports_once():
+    event = {
+        "message": f"Bearer {SECRET}",
+        "service": "trace",
+        "logger": "l",
+        "file": "f.py",
+        "line": 3,
+    }
+    data = json.dumps(event).encode() + b"\n"
+    stream = _stream()
+    out = stream.feed(data[:20]) + stream.feed(data[20:] + b"\n" + data)
+    assert SECRET.encode() not in b"".join(out)
+    events = [json.loads(line) for line in out]
+    assert [e.get("error_code") for e in events] == [None, "log_redacted", None]
+    assert (events[1]["producer_service"], events[1]["file"], events[1]["line"]) == (
+        "trace",
+        "f.py",
+        3,
+    )
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        f"token={SECRET}\n",
+        f'["{SECRET}"]\n',
+        f'{{"message": "{SECRET}\n',
+        "[" * 15000 + "\n",
+        f"{SECRET} " * 2000,
+        f'{{"message": "{SECRET}"}}',
+    ],
+)
+def test_collector_never_repeats_a_rejected_or_partial_line(data):
+    stream = _stream()
+    out = stream.feed(data.encode()) + stream.close()
+    assert [json.loads(line)["error_code"] for line in out] == ["log_rejected"]
+    assert SECRET.encode() not in out[0]
+
+
+def test_oversized_fields_still_give_a_record_within_the_cap():
+    sink = Sink()
+    sink.logger.info("x", extra=dict.fromkeys(jsonlog.CORRELATION, "é" * 256))
+    [event] = sink.events()
+    assert event["error_code"] == "log_oversized" and len(sink.raw) <= jsonlog.RECORD_BYTES
+
+
+def test_credential_in_configuration_or_logger_name_is_not_written():
+    read, write = os.pipe()
+    handler = jsonlog.JsonHandler(write, service=f"token={SECRET}", component="c", environment="e")
+    handler.handle(logging.makeLogRecord({"name": f"a.sk-{SECRET}", "msg": "hello", "levelno": 20}))
+    handler.close()
+    os.close(write)
+    raw = os.read(read, 65536)
+    os.close(read)
+    events = [json.loads(line) for line in raw.splitlines()]
+    assert SECRET.encode() not in raw
+    assert [e.get("error_code") for e in events] == [None, "log_redacted"]
