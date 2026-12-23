@@ -33,9 +33,9 @@ It isn't published yet. Once it is:
 
 The Claude Agent SDK is a base dependency and its wheel bundles the Claude Code CLI, so an install pulls about 90 MB. The omp backend's client isn't on PyPI, so it isn't an extra either. Install it from the commit this package was verified against:
 
-    pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3f8bb10314a384db288cd724e52bcb93b590217c#subdirectory=sdk/python/omp-rpc"
+    pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3d15822d37f008300c4512b7f279aa3894829b45#subdirectory=sdk/python/omp-rpc"
 
-The `ask` tool needs an omp that sends `form` UI requests: upstream omp 19.6.0 or later, or a build that carries them (the omp-connected fork's 19.4.0 does). An older omp runs, with a warning in the server's stderr, but its `ask` is cancelled, because it takes `questions` where forms take `html`. The client commit above is the v19.7.0 release; `18eece43` is the first `omp-rpc` commit with `form` support.
+The `ask` tool needs an omp that sends `form` UI requests: upstream omp 19.6.0 or later, or a build that carries them (the omp-connected fork's 19.4.0 does). An older omp runs, with a warning in the server's stderr, but its `ask` is cancelled, because it takes `questions` where forms take `html`. The client commit above is the v19.8.10 release; `18eece43` is the first `omp-rpc` commit with `form` support.
 
 Resident omp sessions are launched `--mode rpc-ui` with `--tools ask`, so the model can ask the product owner a form. Each call is one `form_request` event carrying the agent's HTML, and the page answers with a `form_answer` frame (`{request_id, data}` for the submitted values by control name, or `{request_id, cancelled: true}`). `form_resolved` ends it with one of `submitted`, `cancelled`, `timeout`, `omp_cancelled`, `shutdown` or `failed`. A form stays open while no page is connected and a reload brings it back; cancelling one aborts omp's turn, as omp does itself. Jobs (`runtime == "job"`) get no `ask`. `OmpSession(ask_forms=True)` is the switch.
 
@@ -1063,7 +1063,7 @@ A `structlog` application passes `structlog.stdlib.LoggerFactory()` loggers and 
 ## Development
 
     uv sync --extra dev --extra codex
-    uv pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3f8bb10314a384db288cd724e52bcb93b590217c#subdirectory=sdk/python/omp-rpc"
+    uv pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3d15822d37f008300c4512b7f279aa3894829b45#subdirectory=sdk/python/omp-rpc"
     uv run --extra dev --extra codex pytest -q
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers why omp-rpc is installed separately (and what to do on Python 3.10, where it isn't available), the live `integration` tier and the pre-commit hooks. The suite runs as a small made-up product (`tests/toy_product.py`). The front end has no browser suite of its own, because only a product has a page: Annealage Mesh's end-to-end suite drives these modules in Chromium, so run it too after changing them. [RELEASING.md](RELEASING.md) covers publishing.

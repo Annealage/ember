@@ -11,7 +11,7 @@ monorepo at ``sdk/python/omp-rpc`` (github.com/can1357/oh-my-pi), which
 installs cleanly as an ordinary wheel build via
 ``pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@<sha>
 #subdirectory=sdk/python/omp-rpc"`` (verified against commit
-``3f8bb10314a384db288cd724e52bcb93b590217c``, the omp v19.7.0 release; ``form`` UI requests start at omp
+``3d15822d37f008300c4512b7f279aa3894829b45``, the omp v19.8.10 release; ``form`` UI requests start at omp
 19.6.0 or later, or a build carrying them such as 19.4.0 of the omp-connected fork, runs
 them). This is deliberately *not*
 declared as a `pyproject.toml` optional extra the way `codex` is: hatchling
