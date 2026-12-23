@@ -33,6 +33,12 @@ non-empty ``ANNEALAGE_LOG_FD`` wins, even if it is unusable; otherwise
 are removed from the environment, so a subprocess gets a log stream only when
 the host passes one to it.
 
+The launcher of a job can also set ``ANNEALAGE_LOG_GENERATION``,
+``ANNEALAGE_LOG_IMAGE_DIGEST`` (``name@sha256:`` and 64 hex digits),
+``ANNEALAGE_LOG_REQUEST_ID`` and ``ANNEALAGE_LOG_TRACEPARENT`` (W3C version
+00, giving ``trace_id`` and ``span_id``). :func:`handler_from_env` removes them
+and puts those that are well formed on every record; a caller's own value wins.
+
 Each socket connection carries whole records from one process, with the same
 ``instance`` and a rising ``sequence`` across connections. A write that fails or
 stalls ends the connection. A record the reader has part of is dropped and
@@ -95,6 +101,24 @@ LOG_FD = "ANNEALAGE_LOG_FD"
 LOG_SOCKET = "ANNEALAGE_LOG_SOCKET"
 _SOCKET_PATH_BYTES = 107  # sun_path on Linux, less the NUL
 _NOSIGNAL = getattr(socket, "MSG_NOSIGNAL", 0)
+#: A variable's pattern, and the fields its groups fill.
+_ENV_FIELDS = tuple(
+    (variable, re.compile(pattern), fields)
+    for variable, pattern, fields in (
+        ("ANNEALAGE_LOG_GENERATION", r"([A-Za-z0-9._-]{1,64})", ("generation",)),
+        (
+            "ANNEALAGE_LOG_IMAGE_DIGEST",
+            r"(?=.{1,256}$)([a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64})",
+            ("image_digest",),
+        ),
+        ("ANNEALAGE_LOG_REQUEST_ID", r"([A-Za-z0-9._:-]{1,128})", ("request_id",)),
+        (
+            "ANNEALAGE_LOG_TRACEPARENT",
+            r"00-(?!0{32})([0-9a-f]{32})-(?!0{16})([0-9a-f]{16})-[0-9a-f]{2}",
+            ("trace_id", "span_id"),
+        ),
+    )
+)
 RECORD_BYTES = 16 * 1024
 _STRING_CHARS = 8 * 1024
 _SCAN_CHARS = 64 * 1024
@@ -793,11 +817,18 @@ class JsonHandler(logging.Handler):
         self._attach(fd)
         self._source = _source(service, component, environment)
         self._fields = fields
+        # For the records the handler makes itself, which skip _emit's cleaning.
+        cleaned = ((key, _Cleaner().value(value)) for key, value in fields.items())
+        self._fixed = {k: v for k, v in cleaned if isinstance(v, (str, int, float))}
         self._exception_messages = exception_messages
         self._queue_size = queue_size
         self._flush_timeout = flush_timeout
         self._closed = False
-        self._start()
+        try:
+            self._start()
+        except BaseException:
+            self._release()
+            raise
 
     def _attach(self, fd):
         # Our own descriptor: the number the host closes may be reused at once.
@@ -816,6 +847,7 @@ class JsonHandler(logging.Handler):
         self._stalled = False
         self._broken = False  # a part line may be out
         self._down = False  # no reader to wait for
+        self._retry_now = False  # a flush is waiting
         threading.Thread(target=self._write_loop, name="jsonlog", daemon=True).start()
 
     def handle(self, record):
@@ -860,6 +892,7 @@ class JsonHandler(logging.Handler):
             "logger": _label(record.name, cleaner),
             "file": _label(record.pathname, cleaner),
             "line": record.lineno if isinstance(record.lineno, int) else 0,
+            **self._fixed,
             **more,
         }
         if self.dropped:
@@ -992,6 +1025,9 @@ class JsonHandler(logging.Handler):
         if self._pid != os.getpid() or self._stalled:
             return
         with self._condition:
+            # Try for the reader again now; one may have come back.
+            self._down, self._retry_now = False, True
+            self._condition.notify_all()
             self._condition.wait_for(
                 lambda: self._down or (not self._queue and not self._writing), self._flush_timeout
             )
@@ -1044,7 +1080,8 @@ class JsonSocketHandler(JsonHandler):
         self._sock = None
 
     def _write(self, line):
-        delay, longest = self.retry_delays
+        shortest, longest = self.retry_delays
+        delay = shortest
         while not self._closed:
             if self._sock is not None or self._connect():
                 view = memoryview(line)
@@ -1063,8 +1100,9 @@ class JsonSocketHandler(JsonHandler):
                     if len(view) < len(line):
                         return False  # the reader discards an unfinished line
             with self._condition:
-                self._condition.wait_for(lambda: self._closed, delay)
-            delay = min(delay * 2, longest)
+                self._condition.wait_for(lambda: self._closed or self._retry_now, delay)
+                hurried, self._retry_now = self._retry_now, False
+            delay = shortest if hurried else min(delay * 2, longest)
         return False
 
     def _connect(self):
@@ -1074,12 +1112,14 @@ class JsonSocketHandler(JsonHandler):
             # Fails at once, rather than waiting, when the backlog is full.
             sock.setblocking(False)
             sock.connect(self.socket_path)
-        except OSError:
+        except OSError as error:
             if sock is not None:
                 sock.close()
-            with self._condition:
-                self._down = True
-                self._condition.notify_all()
+            # A full backlog is a busy reader, which flush() waits for.
+            if not isinstance(error, BlockingIOError):
+                with self._condition:
+                    self._down = True
+                    self._condition.notify_all()
             return False
         self._sock, self._down = sock, False
         return True
@@ -1107,17 +1147,27 @@ def handler_from_env(environ=None, *, service, component, **kwargs):
     ``ANNEALAGE_LOG_FD`` and ``ANNEALAGE_LOG_SOCKET`` are removed from it. The
     descriptor must be a pipe or socket above stderr, and is made
     non-inheritable. ``environment`` defaults to ``ANNEALAGE_LOG_ENVIRONMENT``,
-    and other keyword arguments go to the handler.
+    and other keyword arguments go to the handler. The job's generation, image
+    digest, request and trace variables are removed too; a malformed one is
+    ignored.
     """
     if environ is None:
         environ = os.environ
     number = environ.pop(LOG_FD, "")
     path = environ.pop(LOG_SOCKET, "")
+    for variable, pattern, fields in _ENV_FIELDS:
+        match = pattern.fullmatch(environ.pop(variable, ""))
+        if match:
+            for field, value in zip(fields, match.groups(), strict=True):
+                kwargs.setdefault(field, value)
     kwargs.setdefault("environment", environ.get("ANNEALAGE_LOG_ENVIRONMENT") or "unknown")
     kwargs.update(service=service, component=component)
     try:
         if number:
-            if not (number.isascii() and number.isdigit()) or int(number) <= 2:
+            if (
+                not (number.isascii() and number.isdigit() and len(number) <= 10)
+                or int(number) <= 2
+            ):
                 return None
             fd = int(number)
             mode = os.fstat(fd).st_mode

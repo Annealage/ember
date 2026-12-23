@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import tempfile
+import threading
 import time
 
 import pytest
@@ -162,12 +163,63 @@ def test_an_unreachable_reader_delays_neither_logging_nor_close(path, make, list
     for _ in range(100):
         logger.warning("nobody hears this")
     handler.close()
-    assert time.monotonic() - start < 0.8
+    # A full backlog may be waited for, up to flush_timeout.
+    assert time.monotonic() - start < (1.5 if listening else 0.8)
     assert handler.dropped >= 90
     for sock in filler:
         sock.close()
     if server:
         server.close()
+
+
+def test_close_tries_again_for_a_reader_that_has_come_back(path, make):
+    logger, handler = make()
+    handler.retry_delays = (30.0, 30.0)
+    logger.warning("during the outage")
+    time.sleep(0.1)  # the writer is now waiting out its backoff
+    with _listen(path) as server:
+        handler.close()
+        with _accept(server) as connection:
+            assert _read(connection, 1)[0]["message"] == "during the outage"
+
+
+def test_close_waits_for_a_reader_that_is_slow_to_accept(path, make):
+    with _listen(path, backlog=0) as server:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as filler:
+            filler.connect(path)
+            logger, handler = make(flush_timeout=5.0)
+            logger.warning("queued")
+            received = []
+
+            def accept_later():
+                time.sleep(0.2)
+                _accept(server).close()  # the filler's
+                with _accept(server) as connection:
+                    received.extend(_read(connection, 1))
+
+            reader = threading.Thread(target=accept_later)
+            reader.start()
+            handler.close()
+            reader.join(5)
+    assert [e["message"] for e in received] == ["queued"]
+
+
+def test_no_descriptor_is_left_open_when_the_writer_cannot_start(monkeypatch):
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("needs /proc")
+
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    read, write = os.pipe()
+    try:
+        before = set(os.listdir("/proc/self/fd"))
+        monkeypatch.setattr(threading.Thread, "start", refuse)
+        assert jsonlog.handler_from_env({jsonlog.LOG_FD: str(write)}, **_KWARGS) is None
+        assert set(os.listdir("/proc/self/fd")) == before
+    finally:
+        os.close(read)
+        os.close(write)
 
 
 def test_a_forked_child_that_closes_releases_its_copy_of_the_connection(path, make):
@@ -206,7 +258,7 @@ def test_environment_selects_and_removes_the_stream(path):
             # A descriptor that cannot be used does not fall back to the socket.
             ({jsonlog.LOG_FD: "2", jsonlog.LOG_SOCKET: path}, type(None)),
             ({jsonlog.LOG_FD: "nine", jsonlog.LOG_SOCKET: path}, type(None)),
-            ({jsonlog.LOG_FD: "9" * 40}, type(None)),
+            ({jsonlog.LOG_FD: "9" * 5000}, type(None)),
             ({jsonlog.LOG_SOCKET: "log.sock"}, type(None)),
             ({jsonlog.LOG_SOCKET: "/" + "a" * 107}, type(None)),
             ({}, type(None)),
@@ -223,3 +275,67 @@ def test_environment_selects_and_removes_the_stream(path):
             handler.close()
         os.close(read)
         os.close(write)
+
+
+_DIGEST = "registry.example.com:5000/annealage/loom@sha256:" + "0123456789abcdef" * 4
+_TRACE, _SPAN = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+
+
+def _job_records(environ, **kwargs):
+    """Every record a handler made from ``environ`` writes, its own included."""
+    read, write = os.pipe()
+    environ[jsonlog.LOG_FD] = str(write)
+    handler = jsonlog.handler_from_env(environ, **_KWARGS, **kwargs)
+    logger = logging.getLogger("test.socket.job")
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        logger.warning("run")
+        handler.dropped += 1
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        os.close(write)
+    time.sleep(0.05)
+    with os.fdopen(read, "rb") as stream:
+        return [json.loads(line) for line in stream]
+
+
+def test_job_variables_are_fixed_fields_on_every_record():
+    environ = {
+        "ANNEALAGE_LOG_GENERATION": "7",
+        "ANNEALAGE_LOG_IMAGE_DIGEST": _DIGEST,
+        "ANNEALAGE_LOG_REQUEST_ID": "req-1",
+        "ANNEALAGE_LOG_TRACEPARENT": f"00-{_TRACE}-{_SPAN}-01",
+    }
+    events = _job_records(environ)
+    assert [e.get("error_code") for e in events] == [None, "log_dropped"]
+    for event in events:
+        assert event["generation"] == "7"
+        assert event["image_digest"] == _DIGEST
+        assert event["request_id"] == "req-1"
+        assert (event["trace_id"], event["span_id"]) == (_TRACE, _SPAN)
+    assert environ == {}
+
+
+@pytest.mark.parametrize(
+    "variable, value",
+    [
+        ("GENERATION", "a b"),
+        ("GENERATION", "1" * 65),
+        ("IMAGE_DIGEST", "loom:latest"),
+        ("IMAGE_DIGEST", "loom@sha256:" + "a" * 63),
+        ("IMAGE_DIGEST", "a" * 200 + "@sha256:" + "a" * 64),
+        ("REQUEST_ID", "req\n1"),
+        ("TRACEPARENT", f"01-{_TRACE}-{_SPAN}-01"),
+        ("TRACEPARENT", f"00-{'0' * 32}-{_SPAN}-01"),
+        ("TRACEPARENT", f"00-{_TRACE}-{'0' * 16}-01"),
+        ("TRACEPARENT", ""),
+    ],
+)
+def test_a_malformed_job_variable_is_left_out(variable, value):
+    environ = {"ANNEALAGE_LOG_" + variable: value}
+    event = _job_records(environ)[0]
+    assert event["message"] == "run"
+    assert not {"generation", "image_digest", "request_id", "trace_id", "span_id"} & event.keys()
+    assert environ == {}
