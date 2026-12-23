@@ -24,6 +24,23 @@ The collector reads each producer's stream through a :class:`StreamRedactor`,
 which frames on newlines, redacts whole events again and rejects, without
 repeating, anything that is not one.
 
+A host whose log reader can restart, such as a resident pod's, names a Unix
+stream socket instead: :class:`JsonSocketHandler` connects from the writer
+thread and reconnects for as long as the process lives.
+:func:`handler_from_env` picks between the two from the launcher's variables. A
+non-empty ``ANNEALAGE_LOG_FD`` wins, even if it is unusable; otherwise
+``ANNEALAGE_LOG_SOCKET`` is an absolute socket path of at most 107 bytes. Both
+are removed from the environment, so a subprocess gets a log stream only when
+the host passes one to it.
+
+Each socket connection carries whole records from one process, with the same
+``instance`` and a rising ``sequence`` across connections. A write that fails or
+stalls ends the connection. A record the reader has part of is dropped and
+counted; one it has none of is sent on the next connection. Nothing is
+acknowledged, so records a dead reader had not read are lost uncounted and show
+only as a ``sequence`` gap. Records wait in the bounded queue while there is no
+listener, and nothing is spooled to disk.
+
 Logging does not fail the caller or wait for the reader. Records are redacted
 and serialised on the calling thread, at a bounded CPU cost, and written by a
 daemon thread from a bounded queue. A full queue or a failed write drops the
@@ -49,6 +66,8 @@ import logging
 import os
 import pathlib
 import re
+import socket
+import stat
 import sys
 import threading
 import time
@@ -58,6 +77,10 @@ from types import MappingProxyType
 
 __all__ = [
     "JsonHandler",
+    "JsonSocketHandler",
+    "handler_from_env",
+    "LOG_FD",
+    "LOG_SOCKET",
     "StreamRedactor",
     "redact",
     "bind",
@@ -67,6 +90,11 @@ __all__ = [
 ]
 
 SCHEMA_VERSION = 1
+#: The launcher's variables: a descriptor it opened, or a socket to connect to.
+LOG_FD = "ANNEALAGE_LOG_FD"
+LOG_SOCKET = "ANNEALAGE_LOG_SOCKET"
+_SOCKET_PATH_BYTES = 107  # sun_path on Linux, less the NUL
+_NOSIGNAL = getattr(socket, "MSG_NOSIGNAL", 0)
 RECORD_BYTES = 16 * 1024
 _STRING_CHARS = 8 * 1024
 _SCAN_CHARS = 64 * 1024
@@ -762,8 +790,7 @@ class JsonHandler(logging.Handler):
         if unknown:
             raise ValueError(f"not correlation fields: {', '.join(sorted(unknown))}")
         super().__init__()
-        # Our own descriptor: the number the host closes may be reused at once.
-        self._fd = os.dup(fd)
+        self._attach(fd)
         self._source = _source(service, component, environment)
         self._fields = fields
         self._exception_messages = exception_messages
@@ -771,6 +798,10 @@ class JsonHandler(logging.Handler):
         self._flush_timeout = flush_timeout
         self._closed = False
         self._start()
+
+    def _attach(self, fd):
+        # Our own descriptor: the number the host closes may be reused at once.
+        self._fd = os.dup(fd)
 
     def _start(self):
         self._pid = os.getpid()
@@ -783,6 +814,8 @@ class JsonHandler(logging.Handler):
         self._condition = threading.Condition()
         self._writing = False
         self._stalled = False
+        self._broken = False  # a part line may be out
+        self._down = False  # no reader to wait for
         threading.Thread(target=self._write_loop, name="jsonlog", daemon=True).start()
 
     def handle(self, record):
@@ -918,50 +951,57 @@ class JsonHandler(logging.Handler):
 
     def _write_loop(self):
         condition, queue = self._condition, self._queue
-        broken = False
         while True:
             with condition:
                 condition.wait_for(lambda: queue or self._closed)
                 if not queue:
-                    os.close(self._fd)
-                    self._fd = None
+                    self._release()
                     return
                 line = queue.popleft()
                 self._writing = True
-            view = memoryview(b"\n" + line if broken else line)
-            try:
-                while view:
-                    try:
-                        view = view[os.write(self._fd, view) :]
-                    except BlockingIOError:
-                        # A non-blocking descriptor; select() fails above 1023.
-                        time.sleep(0.01)
-                broken = False
-            except OSError:
-                # A part line may be out; start the next one on a new line.
-                broken = True
+            if not self._write(line):
                 self.dropped += 1
             with condition:
                 self._writing = self._stalled = False
                 condition.notify_all()
 
-    def flush(self):
-        """Wait for the queue to reach ``fd``, at most ``flush_timeout``."""
-        if self._pid != os.getpid() or self._stalled:
-            return
-        with self._condition:
-            drained = self._condition.wait_for(
-                lambda: not self._queue and not self._writing, self._flush_timeout
-            )
-            # One wait per stall: logging.shutdown() calls flush() and then close().
-            self._stalled = not drained
+    def _write(self, line):
+        view = memoryview(b"\n" + line if self._broken else line)
+        try:
+            while view:
+                try:
+                    view = view[os.write(self._fd, view) :]
+                except BlockingIOError:
+                    # A non-blocking descriptor; select() fails above 1023.
+                    time.sleep(0.01)
+        except OSError:
+            # Start the next one on a new line.
+            self._broken = True
+            return False
+        self._broken = False
+        return True
 
-    def close(self):
-        # A forked child lets go of the parent's pipe so the collector can see its end.
-        if self._pid != os.getpid() and self._fd is not None:
+    def _release(self):
+        if self._fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self._fd)
             self._fd = None
+
+    def flush(self):
+        """Wait for the queue to reach the reader, at most ``flush_timeout``."""
+        if self._pid != os.getpid() or self._stalled:
+            return
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._down or (not self._queue and not self._writing), self._flush_timeout
+            )
+            # One wait per stall: logging.shutdown() calls flush() and then close().
+            self._stalled = bool(self._queue or self._writing)
+
+    def close(self):
+        # A forked child lets go of the parent's stream so the collector can see its end.
+        if self._pid != os.getpid():
+            self._release()
         if self._pid == os.getpid() and not self._closed:
             if self.dropped > self._reported_drops:
                 record = logging.makeLogRecord({"name": __name__, "pathname": __file__})
@@ -982,6 +1022,112 @@ class JsonHandler(logging.Handler):
                 self._queue.clear()
                 self._condition.notify_all()
         super().close()
+
+
+class JsonSocketHandler(JsonHandler):
+    """A :class:`JsonHandler` that connects to the Unix stream socket at ``path``.
+
+    Takes the same keyword arguments. ``socket_path`` is what a host passes to a
+    child process, which connects for itself. A write may take
+    ``write_timeout`` seconds before the connection is given up, and connection
+    attempts back off between the two ``retry_delays``.
+    """
+
+    write_timeout = 5.0
+    retry_delays = (0.1, 5.0)
+
+    def _attach(self, path):
+        path = os.fspath(path)
+        if not _usable_path(path):
+            raise ValueError("not an absolute Unix socket path")
+        self.socket_path = path
+        self._sock = None
+
+    def _write(self, line):
+        delay, longest = self.retry_delays
+        while not self._closed:
+            if self._sock is not None or self._connect():
+                view = memoryview(line)
+                deadline = time.monotonic() + self.write_timeout
+                try:
+                    while view:
+                        try:
+                            view = view[self._sock.send(view, _NOSIGNAL) :]
+                        except BlockingIOError:
+                            if self._closed or time.monotonic() > deadline:
+                                raise
+                            time.sleep(0.01)
+                    return True
+                except OSError:
+                    self._release()
+                    if len(view) < len(line):
+                        return False  # the reader discards an unfinished line
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed, delay)
+            delay = min(delay * 2, longest)
+        return False
+
+    def _connect(self):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            # Fails at once, rather than waiting, when the backlog is full.
+            sock.setblocking(False)
+            sock.connect(self.socket_path)
+        except OSError:
+            if sock is not None:
+                sock.close()
+            with self._condition:
+                self._down = True
+                self._condition.notify_all()
+            return False
+        self._sock, self._down = sock, False
+        return True
+
+    def _release(self):
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
+def _usable_path(path):
+    return (
+        isinstance(path, str)
+        and os.path.isabs(path)
+        and "\0" not in path
+        and len(os.fsencode(path)) <= _SOCKET_PATH_BYTES
+    )
+
+
+def handler_from_env(environ=None, *, service, component, **kwargs):
+    """The handler for the launcher's log stream, or None to leave logging off.
+
+    ``environ`` is a mutable mapping, ``os.environ`` by default;
+    ``ANNEALAGE_LOG_FD`` and ``ANNEALAGE_LOG_SOCKET`` are removed from it. The
+    descriptor must be a pipe or socket above stderr, and is made
+    non-inheritable. ``environment`` defaults to ``ANNEALAGE_LOG_ENVIRONMENT``,
+    and other keyword arguments go to the handler.
+    """
+    if environ is None:
+        environ = os.environ
+    number = environ.pop(LOG_FD, "")
+    path = environ.pop(LOG_SOCKET, "")
+    kwargs.setdefault("environment", environ.get("ANNEALAGE_LOG_ENVIRONMENT") or "unknown")
+    kwargs.update(service=service, component=component)
+    try:
+        if number:
+            if not (number.isascii() and number.isdigit()) or int(number) <= 2:
+                return None
+            fd = int(number)
+            mode = os.fstat(fd).st_mode
+            if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+                return None
+            os.set_inheritable(fd, False)
+            return JsonHandler(fd, **kwargs)
+        return JsonSocketHandler(path, **kwargs) if _usable_path(path) else None
+    except (OSError, OverflowError, RuntimeError):  # no spare descriptor or thread
+        return None
 
 
 def install_hooks(logger, loop=None):
