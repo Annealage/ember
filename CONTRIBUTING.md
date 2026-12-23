@@ -23,7 +23,7 @@ python3 tools/verifygitlog.py origin/main..HEAD
 
 ```
 uv sync --extra dev --extra codex
-uv pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3f8bb10314a384db288cd724e52bcb93b590217c#subdirectory=sdk/python/omp-rpc"
+uv pip install "omp-rpc @ git+https://github.com/can1357/oh-my-pi.git@3d15822d37f008300c4512b7f279aa3894829b45#subdirectory=sdk/python/omp-rpc"
 uv run --extra dev --extra codex pytest -q
 ```
 
