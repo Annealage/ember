@@ -183,6 +183,17 @@ def test_close_tries_again_for_a_reader_that_has_come_back(path, make):
             assert _read(connection, 1)[0]["message"] == "during the outage"
 
 
+def test_a_flush_during_an_outage_does_not_stop_close_retrying(path, make):
+    logger, handler = make()
+    handler.retry_delays = (30.0, 30.0)
+    logger.warning("during the outage")
+    handler.flush()
+    with _listen(path) as server:
+        handler.close()
+        with _accept(server) as connection:
+            assert _read(connection, 1)[0]["message"] == "during the outage"
+
+
 def test_close_waits_for_a_reader_that_is_slow_to_accept(path, make):
     with _listen(path, backlog=0) as server:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as filler:
@@ -216,7 +227,8 @@ def test_no_descriptor_is_left_open_when_the_writer_cannot_start(monkeypatch):
         before = set(os.listdir("/proc/self/fd"))
         monkeypatch.setattr(threading.Thread, "start", refuse)
         assert jsonlog.handler_from_env({jsonlog.LOG_FD: str(write)}, **_KWARGS) is None
-        assert set(os.listdir("/proc/self/fd")) == before
+        # An earlier handler's thread may still be closing its own.
+        assert set(os.listdir("/proc/self/fd")) <= before
     finally:
         os.close(read)
         os.close(write)
@@ -339,3 +351,10 @@ def test_a_malformed_job_variable_is_left_out(variable, value):
     assert event["message"] == "run"
     assert not {"generation", "image_digest", "request_id", "trace_id", "span_id"} & event.keys()
     assert environ == {}
+
+
+def test_a_callers_trace_field_is_not_paired_with_the_launchers():
+    environ = {"ANNEALAGE_LOG_TRACEPARENT": f"00-{_TRACE}-{_SPAN}-01"}
+    event = _job_records(environ, trace_id="a" * 32, release="r" * 1000)[-1]
+    assert event["trace_id"] == "a" * 32 and "span_id" not in event
+    assert event["release"] == "r" * 256

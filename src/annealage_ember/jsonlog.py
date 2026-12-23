@@ -819,7 +819,11 @@ class JsonHandler(logging.Handler):
         self._fields = fields
         # For the records the handler makes itself, which skip _emit's cleaning.
         cleaned = ((key, _Cleaner().value(value)) for key, value in fields.items())
-        self._fixed = {k: v for k, v in cleaned if isinstance(v, (str, int, float))}
+        self._fixed = {
+            k: v[:256] if isinstance(v, str) else v
+            for k, v in cleaned
+            if isinstance(v, (str, int, float))
+        }
         self._exception_messages = exception_messages
         self._queue_size = queue_size
         self._flush_timeout = flush_timeout
@@ -1032,7 +1036,8 @@ class JsonHandler(logging.Handler):
                 lambda: self._down or (not self._queue and not self._writing), self._flush_timeout
             )
             # One wait per stall: logging.shutdown() calls flush() and then close().
-            self._stalled = bool(self._queue or self._writing)
+            # Giving up on an absent reader costs nothing, so do try again.
+            self._stalled = not self._down and bool(self._queue or self._writing)
 
     def close(self):
         # A forked child lets go of the parent's stream so the collector can see its end.
@@ -1157,9 +1162,10 @@ def handler_from_env(environ=None, *, service, component, **kwargs):
     path = environ.pop(LOG_SOCKET, "")
     for variable, pattern, fields in _ENV_FIELDS:
         match = pattern.fullmatch(environ.pop(variable, ""))
-        if match:
+        # trace_id and span_id go together, so a caller's one keeps both out.
+        if match and not any(field in kwargs for field in fields):
             for field, value in zip(fields, match.groups(), strict=True):
-                kwargs.setdefault(field, value)
+                kwargs[field] = value
     kwargs.setdefault("environment", environ.get("ANNEALAGE_LOG_ENVIRONMENT") or "unknown")
     kwargs.update(service=service, component=component)
     try:
