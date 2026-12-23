@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://annealage.ai/schemas/log-event-v1.json",
+  "title": "Annealage log event v1",
+  "type": "object",
+  "required": ["schema_version", "timestamp", "severity", "service", "component", "environment", "message", "instance", "sequence"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "timestamp": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"},
+    "severity": {"type": "string"},
+    "service": {"type": "string"},
+    "component": {"type": "string"},
+    "environment": {"type": "string"},
+    "message": {"type": "string"},
+    "instance": {"type": "string"},
+    "sequence": {"type": "integer", "minimum": 0},
+    "logger": {"type": "string"},
+    "file": {"type": "string"},
+    "line": {"type": "integer"},
+    "release": {"$ref": "#/$defs/correlation"},
+    "hosted_revision": {"$ref": "#/$defs/correlation"},
+    "image_digest": {"$ref": "#/$defs/correlation"},
+    "generation": {"$ref": "#/$defs/correlation"},
+    "request_id": {"$ref": "#/$defs/correlation"},
+    "trace_id": {"$ref": "#/$defs/correlation"},
+    "span_id": {"$ref": "#/$defs/correlation"},
+    "job_id": {"$ref": "#/$defs/correlation"},
+    "workspace_id": {"$ref": "#/$defs/correlation"},
+    "project_id": {"$ref": "#/$defs/correlation"},
+    "session_id": {"$ref": "#/$defs/correlation"},
+    "turn": {"$ref": "#/$defs/correlation"},
+    "run_id": {"$ref": "#/$defs/correlation"},
+    "parent_run_id": {"$ref": "#/$defs/correlation"},
+    "attempt_id": {"$ref": "#/$defs/correlation"},
+    "duration_ms": {"$ref": "#/$defs/correlation"},
+    "error_code": {"$ref": "#/$defs/correlation"},
+    "producer_service": {"type": "string"},
+    "attributes": {"type": "object"},
+    "error": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type", "module", "stack"],
+        "properties": {
+          "type": {"type": "string"},
+          "module": {"type": "string"},
+          "message": {"type": "string"},
+          "stack": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["file", "line", "function"],
+              "properties": {
+                "file": {"type": "string"},
+                "line": {"type": "integer"},
+                "function": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "stack": {"type": "string"},
+    "truncated": {"type": "boolean"},
+    "log_records_dropped": {"type": "integer", "minimum": 0}
+  },
+  "$defs": {"correlation": {"type": ["string", "number", "boolean"]}}
+}
