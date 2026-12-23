@@ -2969,15 +2969,18 @@ class OmpSession:
 
     def _invalidate_context(self) -> None:
         self._context_tokens = None
+        usage = None if self._incomplete_usage_epoch else self._usage
         self._emit(
             Usage(
-                cost_usd=self._usage["cost"] if self._usage is not None else None,
-                tokens={key: self._usage[key] for key in _TOKEN_KEYS}
-                if self._usage is not None
-                else None,
+                cost_usd=usage["cost"] if usage is not None else None,
+                tokens={key: usage[key] for key in _TOKEN_KEYS} if usage is not None else None,
                 context=None,
                 usage_epoch=self._usage_epoch,
-                usage_source="cumulative_snapshot",
+                usage_source=(
+                    "cumulative_incomplete"
+                    if self._incomplete_usage_epoch
+                    else "cumulative_snapshot"
+                ),
             )
         )
 

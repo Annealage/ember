@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -37,6 +38,13 @@ LEAKS = [
     f"https://h.test/x?key={SECRET}",
     f"authorization: denied, cookie: session={SECRET}",
     "cookie: a=" + "b" * 9000 + SECRET,
+    f"password: {SECRET}",
+    f"spawn ['tool', '--api-key', '{SECRET}']",
+    f"Headers([('cookie', 'session={SECRET}')])",
+    f"{{'api_key': b'{SECRET}'}}",
+    f"""{{"password": "it's-{SECRET}"}}""",
+    f'''{{"password": "a\\"{SECRET}"}}''',
+    f"Authorization: Digest username=u, response={SECRET}",
 ]
 
 
@@ -403,3 +411,103 @@ def test_credential_in_configuration_or_logger_name_is_not_written():
     events = [json.loads(line) for line in raw.splitlines()]
     assert SECRET.encode() not in raw
     assert [e.get("error_code") for e in events] == [None, "log_redacted"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["tool", "--token", SECRET],
+        [["cookie", f"session={SECRET}"], ["x-api-key", SECRET]],
+        {"X-Amz-Signature": SECRET},
+        {"cookies": {"session": SECRET}},
+        {"api_keys": [SECRET]},
+        {"privateKey": SECRET},
+        {"secret_key": SECRET},
+    ],
+)
+def test_credential_named_by_its_structure_is_redacted(value):
+    clean, patterns = jsonlog.redact(value)
+    assert SECRET not in json.dumps(clean) and patterns
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "--password is required",
+        'WWW-Authenticate: Bearer realm="datum", error="invalid_token"',
+        "Bearer credentials missing",
+        {"token": {"input": 5, "output": 7}},
+    ],
+)
+def test_diagnostic_naming_a_credential_is_left_alone(value):
+    assert jsonlog.redact(value) == (value, frozenset())
+
+
+def test_rest_of_an_authorization_line_is_kept():
+    clean, _ = jsonlog.redact(f"Authorization: Bearer {SECRET} rejected: status 401")
+    assert clean == "Authorization: [redacted] rejected: status 401"
+
+
+def test_redaction_report_names_the_job():
+    sink = Sink()
+    with jsonlog.bind(job_id=uuid.UUID(int=7)):
+        sink.logger.info("password=%s", SECRET)
+    report = sink.events()[-1]
+    assert report["error_code"] == "log_redacted"
+    assert report["job_id"] == str(uuid.UUID(int=7))
+
+
+def test_withheld_exception_messages_stay_out_of_every_field():
+    sink = Sink(exception_messages=False)
+    error = ValueError("PROJECT WORDS")
+    sink.logger.error(error)
+    sink.logger.error("x %s", [error])
+    sink.logger.error("x", extra={"err": error})
+    sink.events()
+    assert b"PROJECT WORDS" not in sink.raw
+
+
+def test_oversized_record_keeps_the_exception():
+    sink = Sink()
+    try:
+        raise ValueError("root cause " + "\u00e9" * 8000)
+    except ValueError:
+        sink.logger.exception("\u00e9" * 8000)
+    (event,) = sink.events()
+    assert event["truncated"]
+    assert event["error"][0]["type"] == "ValueError"
+    assert event["error"][0]["message"].startswith("root cause")
+
+
+def test_a_stall_does_not_disable_later_flushes():
+    sink = Sink(flush_timeout=0.1)
+    for _ in range(40):
+        sink.logger.info("x" * 4000)
+    sink.handler.flush()
+    sink.reader.start()
+    deadline = time.monotonic() + 5
+    while sink.handler._queue and time.monotonic() < deadline:
+        time.sleep(0.01)
+    sink.handler.flush()
+    assert not sink.handler._stalled
+
+
+def test_writer_does_not_follow_a_reused_descriptor_number(tmp_path):
+    sink = Sink(flush_timeout=0.1)
+    for _ in range(40):
+        sink.logger.info("x" * 4000)
+    sink.handler.close()
+    os.close(sink.write)
+    other = os.open(tmp_path / "other", os.O_WRONLY | os.O_CREAT)
+    if other != sink.write:
+        os.dup2(other, sink.write)
+        os.close(other)
+    try:
+        sink.reader.start()
+        # The reader ends once the writer has finished and closed its own copy.
+        sink.reader.join(5)
+        assert not sink.reader.is_alive()
+        assert (tmp_path / "other").read_bytes() == b""
+    finally:
+        os.close(sink.write)
+        os.close(sink.read)

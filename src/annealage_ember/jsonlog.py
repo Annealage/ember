@@ -47,7 +47,6 @@ import logging
 import os
 import pathlib
 import re
-import select
 import sys
 import threading
 import time
@@ -94,15 +93,24 @@ _STANDARD = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime", 
 # Set by this module's hooks: describe the exception without its message.
 _NO_MESSAGE = "_jsonlog_no_message"
 
+# Matched against a field name after _field() has normalised it.
 _SECRET_FIELD = re.compile(
-    r"(?:api_?key|secret_?access_?key|token|secret|password|passwd)$"
-    r"|^(?:authorization|proxy_authorization|cookie|set_cookie|private_key)$"
+    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|token|secret|password|passwd"
+    r"|signature)$|^(?:authorization|proxy_authorization|cookies?|set_cookie|sig)$"
 )
+
+
+def _field(name):
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower().replace("-", "_")
+
+
 _NOT_SECRETS = frozenset(("none", "null", "true", "false", "''", '""'))
 _AUTH_SCHEME = re.compile(r"(?:bearer|basic|digest|token|apikey)[ \t]+(?P<v>[^\s\"',;]+)", re.I)
 # What prose puts after a scheme name.
-_SCHEME_WORDS = frozenset(("auth", "authentication", "scheme", "token", "tokens"))
-_UNQUOTED_CHARS = 8192
+_SCHEME_WORDS = frozenset(("auth", "authentication", "credentials", "scheme", "token", "tokens"))
+_UNQUOTED_WORD = 256
+_HEADER_NAME = re.compile(r"authorization|set-cookie|cookie|x-api-key", re.I)
+_WORD = re.compile(r"[^\s\"',;]+")
 
 
 def _shaped(value):
@@ -116,7 +124,10 @@ def _shaped(value):
     )
 
 
-_NAMES = r"(?:api[_-]?key|secret[_-]?access[_-]?key|token|secret|password|passwd|private[_-]key)"
+_NAMES = (
+    r"(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|token|secret|password|passwd"
+    r"|private[_-]?key)"
+)
 
 # (pattern id, expression). The secret is group "v" (or "qv" inside quotes) and
 # group "n" is the name that introduced it.
@@ -133,15 +144,16 @@ _PATTERNS = tuple(
             r"""(?P<n>authorization|set-cookie|cookie|x-api-key"""
             r"""|(?<![A-Za-z0-9-])(?:[A-Za-z0-9]{1,32}-){1,6}(?:token|secret))"""
             r"""(?:\\?["'])?[ \t]*[:=][ \t]*"""
-            r"""(?:b?(?P<q>\\?["'])(?P<qv>[^\r\n]*?)(?P=q)|(?=(?P<v>[^\r\n]{1,%d})))"""
-            % _UNQUOTED_CHARS,
+            r"""(?:b?(?P<q>\\?["'])(?P<qv>[^\r\n]*?)(?P=q)"""
+            r"""|(?=(?P<v>[^ \t\r\n]{1,%d}(?:[ \t]+[^ \t\r\n]{1,%d})?)))"""
+            % (_UNQUOTED_WORD, _UNQUOTED_WORD),
             re.I,
         ),
         ("bearer", r"\b(?P<n>(?i:bearer))[ \t]+(?P<v>[A-Za-z0-9._~+/=-]+)", 0),
         (
             "key_prefix",
-            r"(?<![A-Za-z0-9])(?P<v>(?:sk-|gh[pousr]_|github_pat_|xox[abposr]-|tskey-|hf_)[A-Za-z0-9_-]{16,}"
-            r"|AKIA[0-9A-Z]{16})",
+            r"(?<![A-Za-z0-9])(?P<v>(?:sk_live_|glpat-|sk-|gh[pousr]_|github_pat_|xox[abposr]-|tskey-|hf_)[A-Za-z0-9_-]{16,}"
+            r"|A[KS]IA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35})",
             0,
         ),
         (
@@ -159,7 +171,25 @@ _PATTERNS = tuple(
         (
             "quoted_assignment",
             r"""(?P<n>""" + _NAMES + r""")"""
-            r"""(?:\\?["'][ \t]*[:=][ \t]*|[ \t]*[:=][ \t]*(?=\\?["']))\\?["'](?P<v>[^"'\\\r\n]+)""",
+            r"""(?:\\?["'][ \t]*[:=][ \t]*|[ \t]*[:=][ \t]*(?=b?\\?["']))"""
+            r"""b?(?P<q>\\?["'])(?P<v>(?:\\[^\r\n]|(?!(?P=q))[^\\\r\n])+)""",
+            re.I,
+        ),
+        (
+            "labelled",
+            r"""(?P<n>""" + _NAMES + r"""):[ \t]+(?P<v>[^\s"'&;,)}<>{\[]+)""",
+            re.I,
+        ),
+        (
+            "argv",
+            r"""["']--(?:[a-z0-9]{1,32}-){0,4}(?P<n>api-?key|token|secret|password)["'],[ \t]*"""
+            r"""b?(?P<q>["'])(?P<v>(?:(?!(?P=q))[^\r\n])+)""",
+            re.I,
+        ),
+        (
+            "pair",
+            r"""\([ \t]*b?["'](?P<n>authorization|set-cookie|cookie|x-api-key)["'],[ \t]*"""
+            r"""b?(?P<q>["'])(?P<v>(?:(?!(?P=q))[^\r\n])+)""",
             re.I,
         ),
         (
@@ -180,8 +210,11 @@ def _is_secret(pattern, name, value, quoted):
         return False
     if pattern == "bearer":
         # The scheme as a header spells it; lowercase is usually prose.
-        return value.strip(".").lower() not in _SCHEME_WORDS and (
-            name != "bearer" or _shaped(value)
+        # realm="..." and error="..." are a challenge, not a credential.
+        return (
+            value.strip(".").lower() not in _SCHEME_WORDS
+            and not value.startswith(("realm=", "error="))
+            and (name != "bearer" or _shaped(value))
         )
     name = name.lower()
     if pattern == "header":
@@ -194,15 +227,40 @@ def _is_secret(pattern, name, value, quoted):
             return True
         words = value.split(None, 1)
         return bool(words) and _shaped(words[0])
-    if name.endswith(("token", "sig", "signature", "credential")) or name == "key":
+    if pattern in ("labelled", "cli_argument") or (
+        name.endswith(("token", "sig", "signature", "credential")) or name == "key"
+    ):
         return _shaped(value)
     return True
+
+
+def _header_end(name, text, start):
+    """Where the secret of an unquoted header that starts at ``start`` ends."""
+    if name.endswith("authorization"):
+        scheme = _AUTH_SCHEME.match(text, start)
+        # Digest has several parameters; the others are one word.
+        if scheme and not scheme[0].lower().startswith("digest"):
+            return scheme.end()
+    elif not name.endswith("cookie"):
+        word = _WORD.match(text, start)
+        return word.end() if word else start
+    newline = text.find("\n", start)
+    return len(text) if newline < 0 else newline
+
+
+def _names_next(item, sequence):
+    if item.startswith("--"):
+        return "=" not in item and bool(_SECRET_FIELD.search(_field(item[2:])))
+    return len(sequence) == 2 and bool(_HEADER_NAME.fullmatch(item))
 
 
 class _Cleaner:
     """One bounded redaction pass: shared size budget and the patterns hit."""
 
-    def __init__(self, nodes=_NODES, depth=_DEPTH, string_chars=_STRING_CHARS):
+    def __init__(
+        self, nodes=_NODES, depth=_DEPTH, string_chars=_STRING_CHARS, exception_messages=True
+    ):
+        self._exception_messages = exception_messages
         self.patterns = set()
         self.truncated = False
         self._nodes = nodes
@@ -236,9 +294,8 @@ class _Cleaner:
             introduced = groups.get("n") or ""
             if start < done or not _is_secret(name, introduced, match[group], group == "qv"):
                 continue
-            if name == "header" and end - start == _UNQUOTED_CHARS:
-                newline = value.find("\n", start)
-                end = len(value) if newline < 0 else newline
+            if name == "header" and group == "v":
+                end = _header_end(introduced.lower(), value, start)
             kept += (value[done:start], _REDACTED)
             done = end
             self.patterns.add(name)
@@ -267,12 +324,17 @@ class _Cleaner:
                     self.truncated = True
                     break
                 key = self.key(key)
-                field = key.lower().replace("-", "_")
+                field = _field(key)
                 if (
                     _SECRET_FIELD.search(field)
                     and isinstance(item, (str, bytes, dict, list, tuple))
                     and item
                     and item != _REDACTED
+                    # Token counts share the name.
+                    and not (
+                        isinstance(item, dict)
+                        and all(isinstance(v, (int, float)) for v in dict.values(item))
+                    )
                     # next_token and the like are often cursors; x_..._token is a header.
                     and not (
                         field.endswith("token")
@@ -288,16 +350,28 @@ class _Cleaner:
             return out
         if isinstance(value, (list, tuple, set, frozenset)):
             out = []
+            secret_next = False
             for item in value:
                 if self._nodes <= 0:
                     self.truncated = True
                     break
+                # An argv flag or a header pair names the value after it.
+                if secret_next and isinstance(item, (str, bytes)) and item:
+                    self.patterns.add("field")
+                    out.append(_REDACTED)
+                    secret_next = False
+                    continue
+                secret_next = isinstance(item, str) and _names_next(item, value)
                 out.append(self.value(item, depth + 1))
             return out
         if type(value) in (pathlib.PosixPath, pathlib.WindowsPath, pathlib.PurePosixPath):
             return self.text(str(value))
         if isinstance(value, BaseException):
+            if not self._exception_messages:
+                return type(value).__name__
             return self.exception_message(value)
+        if type(value) is uuid.UUID:
+            return str(value)
         return _UNSUPPORTED
 
     def key(self, key):
@@ -332,7 +406,9 @@ def bind(**fields):
     try:
         yield
     finally:
-        _context.reset(token)
+        # An async generator can be closed from another context than it began in.
+        with contextlib.suppress(ValueError):
+            _context.reset(token)
 
 
 def bound():
@@ -413,14 +489,26 @@ def _exceptions(cleaner, first, with_message):
 
 def _serialise(event):
     """One JSON line of at most ``RECORD_BYTES``."""
-    for drop in (None, "attributes", "stack", "error", "message"):
-        if drop == "message":
+    for cut in (None, "attributes", "stack", "message", "frames", "error"):
+        if cut == "message":
             event["message"] = event["message"][:1024]
-            event["truncated"] = True
-        elif drop is not None:
-            if drop not in event:
+        elif cut == "frames":
+            if "error" not in event:
                 continue
-            del event[drop]
+            # Keep what went wrong and where it was raised.
+            entries = event["error"] if isinstance(event["error"], list) else []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                if isinstance(entry.get("stack"), list):
+                    entry["stack"] = entry["stack"][-4:]
+                if isinstance(entry.get("message"), str):
+                    entry["message"] = entry["message"][:512]
+        elif cut is not None:
+            if cut not in event:
+                continue
+            del event[cut]
+        if cut is not None:
             event["truncated"] = True
         line = (json.dumps(event, separators=(",", ":")) + "\n").encode()
         if len(line) <= RECORD_BYTES:
@@ -521,7 +609,7 @@ class StreamRedactor:
             number = clean.get("line")
             where["line"] = number if type(number) is int else 0
             for pattern in sorted(cleaner.patterns):
-                site = (where["file"], where["line"], pattern)
+                site = (_label(clean.get("service")), where["file"], where["line"], pattern)
                 if site in self._reported or len(self._reported) >= _REPORTED_SITES:
                     continue
                 self._reported.add(site)
@@ -542,7 +630,9 @@ class StreamRedactor:
 class JsonHandler(logging.Handler):
     """Write redacted JSON events to ``fd`` from a background thread.
 
-    ``fd`` stays open and owned by the host. ``fields`` are fixed correlation
+    ``fd`` stays owned by the host; the handler writes to a duplicate, which it
+    closes after :meth:`close`. A line already being written can still finish
+    later, and what is queued when ``close`` times out is dropped. ``fields`` are fixed correlation
     fields, such as ``release``, and override a caller's. With
     ``exception_messages=False`` exceptions are described by type and stack
     only. ``flush_timeout`` bounds how long :meth:`flush` and :meth:`close`
@@ -565,7 +655,8 @@ class JsonHandler(logging.Handler):
         if unknown:
             raise ValueError(f"not correlation fields: {', '.join(sorted(unknown))}")
         super().__init__()
-        self._fd = fd
+        # Our own descriptor: the number the host closes may be reused at once.
+        self._fd = os.dup(fd)
         self._source = _source(service, component, environment)
         self._fields = fields
         self._exception_messages = exception_messages
@@ -636,7 +727,7 @@ class JsonHandler(logging.Handler):
         return event
 
     def _emit(self, record):
-        cleaner = _Cleaner()
+        cleaner = _Cleaner(exception_messages=self._exception_messages)
         message = record.msg
         if not isinstance(message, str):
             message = str(cleaner.value(message))
@@ -645,14 +736,9 @@ class JsonHandler(logging.Handler):
             if isinstance(args, dict):
                 args = cleaner.value(args)
             else:
-                with_message = self._exception_messages
                 args = tuple(
-                    type(arg).__name__
-                    if isinstance(arg, BaseException) and not with_message
                     # %d and friends need the number, not its redacted form.
-                    else arg
-                    if type(arg) in (int, float)
-                    else cleaner.value(arg)
+                    arg if type(arg) in (int, float) else cleaner.value(arg)
                     for arg in args
                 )
             message = message % args
@@ -688,10 +774,12 @@ class JsonHandler(logging.Handler):
         if cleaner.truncated:
             event["truncated"] = True
         self._put(event)
-        self._report(record, cleaner.patterns)
+        self._report(record, cleaner.patterns, {k: event[k] for k in CORRELATION & event.keys()})
 
-    def _report(self, record, patterns):
+    def _report(self, record, patterns, correlation):
         """Say where a credential was logged, once per call site and pattern.
+
+        It carries the correlation fields of that first record.
 
         Built from fixed text and restricted labels and put straight on the
         queue, so it cannot recurse.
@@ -705,7 +793,7 @@ class JsonHandler(logging.Handler):
                 "ERROR",
                 "credential redacted from a log record",
                 record,
-                error_code="log_redacted",
+                **{**correlation, "error_code": "log_redacted"},
                 attributes={"pattern": pattern},
             )
             if self._put(event):
@@ -728,6 +816,7 @@ class JsonHandler(logging.Handler):
             with condition:
                 condition.wait_for(lambda: queue or self._closed)
                 if not queue:
+                    os.close(self._fd)
                     return
                 line = queue.popleft()
                 self._writing = True
@@ -737,14 +826,15 @@ class JsonHandler(logging.Handler):
                     try:
                         view = view[os.write(self._fd, view) :]
                     except BlockingIOError:
-                        select.select((), (self._fd,), ())
+                        # A non-blocking descriptor; select() fails above 1023.
+                        time.sleep(0.01)
                 broken = False
             except OSError:
                 # A part line may be out; start the next one on a new line.
                 broken = True
                 self.dropped += 1
             with condition:
-                self._writing = False
+                self._writing = self._stalled = False
                 condition.notify_all()
 
     def flush(self):
@@ -775,6 +865,8 @@ class JsonHandler(logging.Handler):
             self.flush()
             with self._condition:
                 self._closed = True
+                self.dropped += len(self._queue)
+                self._queue.clear()
                 self._condition.notify_all()
         super().close()
 

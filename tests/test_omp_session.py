@@ -1836,6 +1836,10 @@ async def test_assistant_stop_and_missing_usage_are_not_fabricated():
         usage = await _next_of(recorder, Usage)
         assert usage.tokens is None and usage.cost_usd is None
         assert usage.usage_source == "cumulative_incomplete"
+        # Compaction republishes the totals; they stay incomplete.
+        session._invalidate_context()
+        usage = await _next_of(recorder, Usage)
+        assert usage.tokens is None and usage.usage_source == "cumulative_incomplete"
     finally:
         await session.close()
 
