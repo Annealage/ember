@@ -511,3 +511,175 @@ def test_writer_does_not_follow_a_reused_descriptor_number(tmp_path):
     finally:
         os.close(sink.write)
         os.close(sink.read)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f'Authorization: Token token="{SECRET}", nonce="def"',
+        f"Cookie: theme; compact; session={SECRET}",
+        f"X-Api-Key: ab,{SECRET}",
+        f"Authorization: Bearer abc,{SECRET}",
+        f'x-api-key: "{SECRET}',
+        f'curl --api-key "{SECRET}"',
+        f"run --password '{SECRET}'",
+        f"password = {SECRET}",
+        f"password:{SECRET}",
+        f'Authorization: Basic "{SECRET}"',
+        f"--secret-key {SECRET}",
+        f"--passwd {SECRET}",
+        f"--access_token {SECRET}",
+        f"['--token', 'a\\'{SECRET}']",
+        f"Cookie: 'a\\'{SECRET}'",
+        f"{{'credential': '{SECRET}', 'tokens': ['{SECRET}']}}",
+        f"[['x-auth-token', '{SECRET}']]",
+        f"('proxy-authorization', 'Basic {SECRET}')",
+        {"credential": SECRET},
+        {"tokens": [SECRET]},
+        {"secrets": {"a": SECRET}},
+        {"password": {SECRET}},
+        [["x-auth-token", SECRET]],
+        [["proxy-authorization", SECRET]],
+    ],
+)
+def test_named_quoted_and_listed_credentials_are_redacted(value):
+    clean, patterns = jsonlog.redact(value)
+    assert SECRET not in json.dumps(clean) and patterns
+    assert jsonlog.redact(clean) == (clean, frozenset())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "unexpected token: end_of_file",
+        "missing secret: DATABASE_URL",
+        {"sig": "SIGTERM"},
+        {"signature": "(a, b) -> int"},
+        ["authorization", "billing"],
+        ["cookie", "banner"],
+        ["--token", "--verbose"],
+        {"stop_tokens": ["stop", "end"]},
+    ],
+)
+def test_names_without_a_secret_value_are_left_alone(value):
+    assert jsonlog.redact(value) == (value, frozenset())
+
+
+def test_escaped_json_keeps_what_follows_the_secret():
+    text = '{\\"password\\": \\"hunter2x\\", \\"status\\": 500}'
+    assert jsonlog.redact(text)[0] == '{\\"password\\": \\"[redacted]\\", \\"status\\": 500}'
+
+
+def test_long_list_items_and_cookie_words_are_scanned_in_bounded_time():
+    started = time.monotonic()
+    jsonlog.redact(["--" + "aA" * 100_000] * 400)
+    jsonlog.redact("cookie: ab " * 20_000)
+    jsonlog.redact("cookie: 'ab " * 20_000)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("char", ["\U0001f600", "\u8a9e"])
+def test_oversized_non_ascii_record_keeps_the_exception(char):
+    sink = Sink()
+    try:
+        try:
+            try:
+                raise KeyError(char * 600)
+            except KeyError as error:
+                raise OSError(char * 600) from error
+        except OSError as error:
+            raise ValueError("root " + char * 9000) from error
+    except ValueError:
+        sink.logger.exception(char * 9000)
+    (event,) = sink.events()
+    assert event["error"][0]["type"] == "ValueError"
+    assert event["error"][0]["stack"] and event["error"][0]["message"].startswith("root")
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_forked_child_that_closes_its_handler_releases_the_pipe():
+    sink = Sink()
+    hold_read, hold_write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        sink.handler.close()
+        os.close(sink.write)
+        os.close(sink.read)
+        os.close(hold_write)
+        os.read(hold_read, 1)
+        os._exit(0)
+    os.close(hold_read)
+    try:
+        sink.reader.start()
+        sink.handler.close()
+        os.close(sink.write)
+        sink.reader.join(5)
+        assert not sink.reader.is_alive()
+    finally:
+        os.close(hold_write)
+        os.waitpid(pid, 0)
+        os.close(sink.read)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"--password Zq8Kx1\\${SECRET}",
+        f"--token abC123\\{SECRET}",
+        f'{{\\"password\\": \\"a\\\\\\"{SECRET}\\"}}',
+        f"{{'tokens': ['T7sR2qP9mL1xK8qZ', '{SECRET}']}}",
+        f"{{'password': ('{SECRET}',)}}",
+        f"{{'password': {{'{SECRET}'}}}}",
+        f"{{'secrets': {{'a': '{SECRET}'}}}}",
+        f'--password "Tr0ub4dor {SECRET}"',
+        f"--password 'my pass {SECRET}'",
+        f'cookie: "x"; session={SECRET}',
+        f"credential: {SECRET}",
+        f"credentials: {SECRET}",
+        f"tokens={SECRET}",
+        f"Authorization: Key {SECRET}",
+        f"Authorization: Negotiate {SECRET}",
+        f"cookie: [redacted] set-cookie: theme; compact; session={SECRET}",
+    ],
+)
+def test_the_whole_of_a_credential_is_redacted(value):
+    clean, patterns = jsonlog.redact(value)
+    assert SECRET not in clean and patterns
+    assert jsonlog.redact(clean) == (clean, frozenset())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"tokens": {"input": 5, "output": None}},
+        {"tokens": {"input": 5, "cache": {"read": 1}}},
+        {"tokens": {"model": "opus", "input": 5}},
+        "max_token = 100000",
+        "tokens: input=1200 output=300",
+        "tokens: 45000/200000",
+        "max_tokens=200_000",
+        "tokens: 1234.56",
+        '{"tokens": {"input": 5, "cache_read": 12345678}}',
+    ],
+)
+def test_token_usage_is_left_alone(value):
+    assert jsonlog.redact(value) == (value, frozenset())
+
+
+def test_large_structures_are_not_walked_to_decide_on_redaction():
+    values = [
+        {"tokens": ["word"] * 5_000_000},
+        {"tokens": list(range(5_000_000))},
+        ["a", b"x" * 50_000_000] * 200,
+    ]
+    started = time.monotonic()
+    for value in values:
+        jsonlog.redact(value)
+    for text in ("token:[" * 20_000, "token: ['" * 20_000, "--token '\\\\\\" * 20_000):
+        jsonlog.redact(text)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("text", ["token=12345678901234567890", "--token 12345678901234567890"])
+def test_long_numeric_token_is_redacted(text):
+    assert "1234567890" not in jsonlog.redact(text)[0]

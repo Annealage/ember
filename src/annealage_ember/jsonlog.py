@@ -10,9 +10,11 @@ Matching is by shape and by name. Whatever follows ``Bearer`` or a scheme in an
 authorisation header, or is quoted as a header's value, is redacted. To keep
 ordinary diagnostics intact, a value after a name ending ``token``, a signature
 or ``key`` parameter, an unquoted header without a scheme or a lowercase
-``bearer`` must also look like a credential (see ``_shaped``). A credential in
-an unknown format, or short and word-like, gets through. Prompts and project content are not
-detected; code must not log them.
+``bearer`` must also look like a credential (see ``_shaped``). An unquoted
+header value with parameters, lists or quotes, and a cookie, is redacted to the
+end of its line. A short number or count after a token name is left alone. A
+credential in an unknown format, or short and word-like, gets through. Prompts
+and project content are not detected; code must not log them.
 
 A redaction also writes an error record (``error_code`` ``log_redacted``)
 naming the logger, file, line and pattern, never the value, once per call site
@@ -95,9 +97,11 @@ _NO_MESSAGE = "_jsonlog_no_message"
 
 # Matched against a field name after _field() has normalised it.
 _SECRET_FIELD = re.compile(
-    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|token|secret|password|passwd"
-    r"|signature)$|^(?:authorization|proxy_authorization|cookies?|set_cookie|sig)$"
+    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|tokens?|secrets?|password|passwd"
+    r"|credentials?|signature)$|^(?:authorization|proxy_authorization|cookies?|set_cookie|sig)$"
 )
+# Names that also introduce counts, cursors and prose, so the value must look secret.
+_VAGUE_FIELDS = ("token", "tokens", "credential", "credentials", "signature", "sig")
 
 
 def _field(name):
@@ -105,12 +109,24 @@ def _field(name):
 
 
 _NOT_SECRETS = frozenset(("none", "null", "true", "false", "''", '""'))
-_AUTH_SCHEME = re.compile(r"(?:bearer|basic|digest|token|apikey)[ \t]+(?P<v>[^\s\"',;]+)", re.I)
+_AUTH_SCHEME = re.compile(
+    r"""(?:bearer|basic|digest|token|apikey)[ \t]+(?:\\?["'])?(?P<v>[^\s"',;]+)""", re.I
+)
 # What prose puts after a scheme name.
 _SCHEME_WORDS = frozenset(("auth", "authentication", "credentials", "scheme", "token", "tokens"))
 _UNQUOTED_WORD = 256
-_HEADER_NAME = re.compile(r"authorization|set-cookie|cookie|x-api-key", re.I)
+_HEADERS = (
+    r"(?:proxy-)?authorization|set-cookie|cookie|x-api-key"
+    r"|(?<![A-Za-z0-9-])(?:[A-Za-z0-9]{1,32}-){1,6}(?:token|secret)"
+)
+_HEADER_NAME = re.compile(_HEADERS, re.I)
 _WORD = re.compile(r"[^\s\"',;]+")
+# The inside of a string quoted by group "q". An escape never swallows the closing
+# quote, and \\\" is a quote inside a string that was escaped twice.
+_QUOTED = r"""(?:\\{3}["']|(?!(?P=q))(?:(?!\\{3}["'])\\[^\r\n]|[^\\\r\n]))"""
+# A quoted string, and the colon after it when it is a key.
+_STRING = re.compile(r"""(["'])((?:(?!\1)[^\\\r\n])*)\\?\1([ \t]*:)?""")
+_COUNT = re.compile(r"(?:[a-z_]+=)?[0-9][0-9_.,/%]{0,14}[kKmM]?")
 
 
 def _shaped(value):
@@ -124,10 +140,31 @@ def _shaped(value):
     )
 
 
+def _plain(value):
+    """Whether no leaf of ``value`` looks like a credential. A large one is not searched."""
+    pending = [value]
+    for _ in range(_NODES):
+        if not pending:
+            return True
+        item = pending.pop()
+        if item is None or isinstance(item, (int, float)):
+            continue
+        if isinstance(item, str):
+            if _shaped(item):
+                return False
+        elif isinstance(item, (dict, list, tuple, set, frozenset)) and len(item) <= _NODES:
+            pending.extend(dict.values(item) if isinstance(item, dict) else item)
+        else:
+            return False
+    return not pending
+
+
 _NAMES = (
     r"(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|token|secret|password|passwd"
     r"|private[_-]?key)"
 )
+_FLAG = r"""--(?:[a-z0-9]{1,32}[-_]){0,4}(?P<n>""" + _NAMES + r""")"""
+_PLURAL_NAMES = r"""(?:""" + _NAMES + r"""|credential)s?"""
 
 # (pattern id, expression). The secret is group "v" (or "qv" inside quotes) and
 # group "n" is the name that introduced it.
@@ -141,10 +178,9 @@ _PATTERNS = tuple(
         ),
         (
             "header",
-            r"""(?P<n>authorization|set-cookie|cookie|x-api-key"""
-            r"""|(?<![A-Za-z0-9-])(?:[A-Za-z0-9]{1,32}-){1,6}(?:token|secret))"""
+            r"""(?P<n>""" + _HEADERS + r""")"""
             r"""(?:\\?["'])?[ \t]*[:=][ \t]*"""
-            r"""(?:b?(?P<q>\\?["'])(?P<qv>[^\r\n]*?)(?P=q)"""
+            r"""(?:b?(?P<q>\\?["'])(?P<qv>""" + _QUOTED + r"""*)(?P=q)(?!;)"""
             r"""|(?=(?P<v>[^ \t\r\n]{1,%d}(?:[ \t]+[^ \t\r\n]{1,%d})?)))"""
             % (_UNQUOTED_WORD, _UNQUOTED_WORD),
             re.I,
@@ -164,41 +200,53 @@ _PATTERNS = tuple(
         ("url_password", r"""://[^/\s:@"']{0,256}:(?P<v>[^/\s@"']{1,512})(?=@)""", 0),
         (
             "assignment",
-            r"""(?P<n>""" + _NAMES + r"""|signature|credential|(?<=[?&])(?:sig|key))="""
+            r"""(?P<n>""" + _PLURAL_NAMES + r"""|signature|(?<=[?&])(?:sig|key))="""
             r"""(?P<v>[^\s"'&;,)}<>]+)""",
             re.I,
         ),
         (
+            "collection",
+            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:\\?["'])?[ \t]*[:=][ \t]*"""
+            r"""(?:[\[({][ \t]*){1,4}(?P<v>[^\[\](){}\r\n]+)""",
+            re.I,
+        ),
+        (
             "quoted_assignment",
-            r"""(?P<n>""" + _NAMES + r""")"""
+            r"""(?P<n>""" + _PLURAL_NAMES + r""")"""
             r"""(?:\\?["'][ \t]*[:=][ \t]*|[ \t]*[:=][ \t]*(?=b?\\?["']))"""
-            r"""b?(?P<q>\\?["'])(?P<v>(?:\\[^\r\n]|(?!(?P=q))[^\\\r\n])+)""",
+            r"""b?(?P<q>\\?["'])(?P<v>""" + _QUOTED + r"""+)""",
             re.I,
         ),
         (
             "labelled",
-            r"""(?P<n>""" + _NAMES + r"""):[ \t]+(?P<v>[^\s"'&;,)}<>{\[]+)""",
+            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|=[ \t]+)"""
+            r"""(?P<v>[^\s"'&:=;,)}<>{\[][^\s"'&;,)}<>{\[]*)""",
             re.I,
         ),
         (
             "argv",
-            r"""["']--(?:[a-z0-9]{1,32}-){0,4}(?P<n>api-?key|token|secret|password)["'],[ \t]*"""
-            r"""b?(?P<q>["'])(?P<v>(?:(?!(?P=q))[^\r\n])+)""",
+            r"""["']""" + _FLAG + r"""["'],[ \t]*b?(?P<q>["'])(?P<v>""" + _QUOTED + r"""+)""",
             re.I,
         ),
         (
             "pair",
-            r"""\([ \t]*b?["'](?P<n>authorization|set-cookie|cookie|x-api-key)["'],[ \t]*"""
-            r"""b?(?P<q>["'])(?P<v>(?:(?!(?P=q))[^\r\n])+)""",
+            r"""[(\[][ \t]*b?["'](?P<n>""" + _HEADERS + r""")["'],[ \t]*"""
+            r"""b?(?P<q>["'])(?P<v>""" + _QUOTED + r"""+)""",
             re.I,
         ),
         (
             "cli_argument",
-            r"""--(?:[a-z0-9]{1,32}-){0,4}(?P<n>api-?key|token|secret|password)[ \t]+(?P<v>[^\s"'-][^\s"']*)""",
+            _FLAG + r"""[ \t]+b?(?P<q>\\?["'])(?P<v>(?!-)""" + _QUOTED + r"""+)""",
             re.I,
         ),
+        ("cli_argument", _FLAG + r"""[ \t]+(?P<v>[^\s"'-][^\s"']*)""", re.I),
     )
 )
+
+
+def _pair_value(value):
+    """Whether the second of a (header name, value) pair is a value and not a word."""
+    return " " in value or "=" in value or _shaped(value)
 
 
 def _is_secret(pattern, name, value, quoted):
@@ -223,35 +271,64 @@ def _is_secret(pattern, name, value, quoted):
             return True
         if quoted:
             return True
-        if name.endswith("cookie") and "=" in value:
-            return True
         words = value.split(None, 1)
+        # "Key <value>" and other schemes that are not listed put it second.
+        if name.endswith("authorization"):
+            return any(_shaped(word) for word in words)
         return bool(words) and _shaped(words[0])
-    if pattern in ("labelled", "cli_argument") or (
-        name.endswith(("token", "sig", "signature", "credential")) or name == "key"
-    ):
+    if pattern == "pair":
+        return _pair_value(value)
+    if pattern == "collection":
+        return any(not key and _shaped(text) for _, text, key in _STRING.findall(value))
+    # An identifier after a label is usually what went missing: DATABASE_URL, end_of_file.
+    if pattern == "labelled" and re.fullmatch(r"[a-z_]+|[A-Z_]+", value.rstrip(".:!?")):
+        return False
+    vague = name.endswith(_VAGUE_FIELDS) or name == "key"
+    # max_tokens=200_000 and "tokens: input=1200" are counts, not tokens.
+    if vague and _COUNT.fullmatch(value):
+        return False
+    if vague or pattern in ("labelled", "cli_argument"):
         return _shaped(value)
     return True
 
 
 def _header_end(name, text, start):
-    """Where the secret of an unquoted header that starts at ``start`` ends."""
+    """Where the secret of an unquoted header that starts at ``start`` ends.
+
+    Only a single word followed by space is cut out. Parameters, lists,
+    quotes and cookies take the rest of the line.
+    """
+    word = None
     if name.endswith("authorization"):
         scheme = _AUTH_SCHEME.match(text, start)
-        # Digest has several parameters; the others are one word.
         if scheme and not scheme[0].lower().startswith("digest"):
-            return scheme.end()
+            word = scheme
     elif not name.endswith("cookie"):
         word = _WORD.match(text, start)
-        return word.end() if word else start
+    if word:
+        end = word.end()
+        secret = word["v"] if word.re is _AUTH_SCHEME else word[0]
+        if (end == len(text) or text[end] in " \t\r\n") and "=" not in secret.rstrip("="):
+            return end
     newline = text.find("\n", start)
     return len(text) if newline < 0 else newline
 
 
-def _names_next(item, sequence):
-    if item.startswith("--"):
-        return "=" not in item and bool(_SECRET_FIELD.search(_field(item[2:])))
-    return len(sequence) == 2 and bool(_HEADER_NAME.fullmatch(item))
+def _names_next(item, following, sequence):
+    """Whether ``item``, an argv flag or a header name, makes ``following`` a secret."""
+    # A longer item is no name, and is not worth normalising.
+    if len(item) > _KEY_CHARS or not isinstance(following, (str, bytes)) or not following:
+        return False
+    flag = item.startswith("--")
+    if flag:
+        if "=" in item or not _SECRET_FIELD.search(_field(item[2:])):
+            return False
+    elif len(sequence) != 2 or not _HEADER_NAME.fullmatch(item):
+        return False
+    head = following[:_KEY_CHARS]
+    if isinstance(head, bytes):
+        head = head.decode("latin-1")
+    return not head.startswith("--") if flag else _pair_value(head)
 
 
 class _Cleaner:
@@ -287,14 +364,30 @@ class _Cleaner:
 
     def _apply(self, name, pattern, value):
         kept, done = [], 0
+        # End of a line already searched for a cookie's "=", to stay linear.
+        plain = 0
         for match in pattern.finditer(value):
             groups = match.groupdict()
             group = "v" if groups["v"] is not None else "qv"
             start, end = match.span(group)
             introduced = groups.get("n") or ""
-            if start < done or not _is_secret(name, introduced, match[group], group == "qv"):
+            if start < done:
                 continue
-            if name == "header" and group == "v":
+            unquoted_header = name == "header" and group == "v"
+            if not _is_secret(name, introduced, match[group], group == "qv"):
+                # A cookie header is secret wherever in its line the "=" is.
+                if not (unquoted_header and introduced.lower().endswith("cookie")):
+                    continue
+                if start < plain or match[group].lower() in _NOT_SECRETS:
+                    continue
+                if match[group].startswith(_REDACTED):
+                    continue
+                newline = value.find("\n", start)
+                line_end = len(value) if newline < 0 else newline
+                if value.find("=", start, line_end) < 0:
+                    plain = line_end
+                    continue
+            if unquoted_header:
                 end = _header_end(introduced.lower(), value, start)
             kept += (value[done:start], _REDACTED)
             done = end
@@ -327,7 +420,7 @@ class _Cleaner:
                 field = _field(key)
                 if (
                     _SECRET_FIELD.search(field)
-                    and isinstance(item, (str, bytes, dict, list, tuple))
+                    and isinstance(item, (str, bytes, dict, list, tuple, set, frozenset))
                     and item
                     and item != _REDACTED
                     # Token counts share the name.
@@ -335,12 +428,12 @@ class _Cleaner:
                         isinstance(item, dict)
                         and all(isinstance(v, (int, float)) for v in dict.values(item))
                     )
-                    # next_token and the like are often cursors; x_..._token is a header.
+                    # next_token and the like are often cursors and counts;
+                    # x_..._token is a header.
                     and not (
-                        field.endswith("token")
+                        field.endswith(_VAGUE_FIELDS)
                         and not field.startswith(("x_", "cf_"))
-                        and isinstance(item, str)
-                        and not _shaped(item)
+                        and _plain(item)
                     )
                 ):
                     self.patterns.add("field")
@@ -351,17 +444,23 @@ class _Cleaner:
         if isinstance(value, (list, tuple, set, frozenset)):
             out = []
             secret_next = False
-            for item in value:
+            # Only a list or tuple pairs a name with the item after it.
+            items = value if isinstance(value, (list, tuple)) else ()
+            for index, item in enumerate(value):
                 if self._nodes <= 0:
                     self.truncated = True
                     break
                 # An argv flag or a header pair names the value after it.
-                if secret_next and isinstance(item, (str, bytes)) and item:
+                if secret_next:
                     self.patterns.add("field")
                     out.append(_REDACTED)
                     secret_next = False
                     continue
-                secret_next = isinstance(item, str) and _names_next(item, value)
+                secret_next = (
+                    isinstance(item, str)
+                    and index + 1 < len(items)
+                    and _names_next(item, items[index + 1], items)
+                )
                 out.append(self.value(item, depth + 1))
             return out
         if type(value) in (pathlib.PosixPath, pathlib.WindowsPath, pathlib.PurePosixPath):
@@ -487,23 +586,31 @@ def _exceptions(cleaner, first, with_message):
     return out
 
 
+def _clip(text, size):
+    """``text``, halved until its JSON form is within ``size`` bytes."""
+    while len(json.dumps(text)) > size:
+        text = text[: len(text) // 2]
+    return text
+
+
 def _serialise(event):
     """One JSON line of at most ``RECORD_BYTES``."""
-    for cut in (None, "attributes", "stack", "message", "frames", "error"):
+    for cut in (None, "attributes", "stack", "message", "frames", "chain", "error"):
         if cut == "message":
-            event["message"] = event["message"][:1024]
-        elif cut == "frames":
-            if "error" not in event:
+            event["message"] = _clip(event["message"], 2048)
+        elif cut in ("frames", "chain"):
+            if not isinstance(event.get("error"), list):
                 continue
             # Keep what went wrong and where it was raised.
-            entries = event["error"] if isinstance(event["error"], list) else []
-            for entry in entries:
+            if cut == "chain":
+                event["error"] = event["error"][:1]
+            for entry in event["error"]:
                 if not isinstance(entry, dict):
                     continue
                 if isinstance(entry.get("stack"), list):
                     entry["stack"] = entry["stack"][-4:]
                 if isinstance(entry.get("message"), str):
-                    entry["message"] = entry["message"][:512]
+                    entry["message"] = _clip(entry["message"], 512)
         elif cut is not None:
             if cut not in event:
                 continue
@@ -817,6 +924,7 @@ class JsonHandler(logging.Handler):
                 condition.wait_for(lambda: queue or self._closed)
                 if not queue:
                     os.close(self._fd)
+                    self._fd = None
                     return
                 line = queue.popleft()
                 self._writing = True
@@ -845,10 +953,15 @@ class JsonHandler(logging.Handler):
             drained = self._condition.wait_for(
                 lambda: not self._queue and not self._writing, self._flush_timeout
             )
-        # One wait per stall: logging.shutdown() calls flush() and then close().
-        self._stalled = not drained
+            # One wait per stall: logging.shutdown() calls flush() and then close().
+            self._stalled = not drained
 
     def close(self):
+        # A forked child lets go of the parent's pipe so the collector can see its end.
+        if self._pid != os.getpid() and self._fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._fd)
+            self._fd = None
         if self._pid == os.getpid() and not self._closed:
             if self.dropped > self._reported_drops:
                 record = logging.makeLogRecord({"name": __name__, "pathname": __file__})

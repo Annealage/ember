@@ -11,6 +11,7 @@ Everything the fake-client tests in ``test_headless_omp.py`` cannot show.
 import http.server
 import json
 import os
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -77,7 +78,9 @@ def _call(name, **args):
 
 
 def _outputs(model, count):
-    return [model.tool_output("call_%d" % i) for i in range(count)]
+    """Each call's output, without the duration omp appends to a slow ``bash`` result."""
+    outputs = (model.tool_output("call_%d" % i) for i in range(count))
+    return [o if o is None else re.sub(r"\n\n\[took [\d.]+s\]\Z", "", o) for o in outputs]
 
 
 async def test_the_default_run_offers_the_tool_set_and_no_read_or_write(loopback, tmp_path):
