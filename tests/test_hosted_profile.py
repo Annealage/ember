@@ -10,8 +10,10 @@ from annealage_ember.hosted_profile import (
     GATEWAY_URL_ENV,
     MODELS_FILE_ENV,
     USAGE_DIR_ENV,
+    WORKSPACE_PLAN_ENV,
     HostedProfileError,
     hosted_profile,
+    validate_workspace_models,
 )
 
 
@@ -174,6 +176,75 @@ def test_a_bad_models_file_is_refused(tmp_path, mounts, where):
     with pytest.raises(HostedProfileError):
         with hosted_profile({**env, MODELS_FILE_ENV: value}, mount=mount, parent=tmp_path):
             pass
+
+
+@pytest.fixture
+def workspace(mounts, monkeypatch):
+    monkeypatch.setattr(os, "environ", {})
+    mount, _, env = mounts
+    env[WORKSPACE_PLAN_ENV] = "normal"
+    return mount, env
+
+
+@pytest.mark.parametrize("plan", ["normal", "pro"])
+def test_workspace_uses_only_native_auth(workspace, plan):
+    mount, env = workspace
+    (mount / "models.yml").write_text("providers: {}")
+    with hosted_profile({**env, WORKSPACE_PLAN_ENV: plan}, mount=mount) as profile:
+        assert [p.name for p in profile.agent_dir.iterdir()] == ["agent.db"]
+        assert (profile.agent_dir / "agent.db").resolve() == mount / "agent.db"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        WORKSPACE_PLAN_ENV,
+        MODELS_FILE_ENV,
+        GATEWAY_URL_ENV,
+        GATEWAY_TOKEN_FILE_ENV,
+        "ANTHROPIC_BASE_URL",
+        "FOUNDRY_BASE_URL",
+        "OPENAI_BASE_URL",
+        "PI_PROXY_OPENAI_CODEX",
+        "OMP_AUTH_BROKER_URL",
+        "OPENAI_CODEX_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "OMP_PROFILE",
+    ],
+)
+@pytest.mark.parametrize("in_process", [True, False])
+def test_workspace_rejects_invalid_plan_or_overrides(workspace, key, in_process):
+    mount, env = workspace
+    target = os.environ if in_process else env
+    target[key] = "" if key in (MODELS_FILE_ENV, GATEWAY_URL_ENV, GATEWAY_TOKEN_FILE_ENV) else "bad"
+    with pytest.raises(HostedProfileError), hosted_profile(env, mount=mount):
+        pytest.fail("workspace restriction bypassed")
+
+
+def test_explicit_mapping_cannot_hide_process_workspace_plan(workspace):
+    mount, env = workspace
+    os.environ[WORKSPACE_PLAN_ENV] = env.pop(WORKSPACE_PLAN_ENV)
+    env["GEMINI_BASE_URL"] = "https://other.invalid"
+    with pytest.raises(HostedProfileError, match="endpoint"), hosted_profile(env, mount=mount):
+        pytest.fail("workspace restriction bypassed")
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        [],
+        ["custom/local"],
+        ["openai/gpt-5", "openai-codex/gpt-5"],
+        ["google/"],
+        ["google/../model"],
+        ["anthropic/model?endpoint=evil"],
+        ["anthropic/model:high"],
+        [None],
+    ],
+)
+def test_workspace_models_require_one_native_provider(models):
+    with pytest.raises(HostedProfileError, match="workspace model"):
+        validate_workspace_models(iter(models))
 
 
 @pytest.fixture

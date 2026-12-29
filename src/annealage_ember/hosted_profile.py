@@ -1,5 +1,7 @@
 """Build a temporary omp profile for a hosted run.
 
+Workspace workers set ``ANNEALAGE_WORKSPACE_PLAN`` and use only the mounted
+``ANNEALAGE_OMP_AUTH_FILE`` with stock providers and ``ANNEALAGE_USAGE_DIR``.
 Legacy workers mount ``ANNEALAGE_OMP_AUTH_FILE``. Gateway workers instead set
 ``ANNEALAGE_OMP_GATEWAY_URL`` and ``ANNEALAGE_OMP_GATEWAY_TOKEN_FILE``.
 Both use ``ANNEALAGE_USAGE_DIR`` and may supply ``ANNEALAGE_OMP_MODELS_FILE``.
@@ -15,11 +17,12 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shlex
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Mapping, Optional, Union
+from typing import Iterable, Iterator, Mapping, Optional, Union
 from urllib.parse import urlsplit
 
 import yaml
@@ -32,6 +35,19 @@ USAGE_DIR_ENV = "ANNEALAGE_USAGE_DIR"
 MODELS_FILE_ENV = "ANNEALAGE_OMP_MODELS_FILE"
 GATEWAY_URL_ENV = "ANNEALAGE_OMP_GATEWAY_URL"
 GATEWAY_TOKEN_FILE_ENV = "ANNEALAGE_OMP_GATEWAY_TOKEN_FILE"
+WORKSPACE_PLAN_ENV = "ANNEALAGE_WORKSPACE_PLAN"
+_WORKSPACE_PROVIDERS = {"anthropic", "openai", "openai-codex", "google", "google-ai-ultra"}
+_WORKSPACE_MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*")
+_ENDPOINT_OVERRIDES = (
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "CODEX_BASE_URL",
+    "GOOGLE_BASE_URL",
+    "GEMINI_BASE_URL",
+    "PI_PROXY",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "FOUNDRY_BASE_URL",
+)
 #: omp reads its provider config from this file in its agent directory.
 MODELS_FILE_NAME = "models.yml"
 #: omp's auth store is this file in its agent directory.
@@ -58,7 +74,7 @@ AMBIENT_CREDENTIAL_ENV = (
 )
 
 # omp 18.22.2 provider catalogue and auth policies, plus credential-chain
-# selectors and named profiles. Kept gateway-only to preserve legacy workers.
+# selectors and named profiles. Applied to gateway and workspace workers.
 GATEWAY_AMBIENT_ENV = tuple(
     """
     OMP_PROFILE PI_PROFILE OMP_AUTH_BROKER_URL OMP_AUTH_BROKER_TOKEN
@@ -95,14 +111,6 @@ GATEWAY_AMBIENT_ENV = tuple(
 )
 
 
-def _refuse_gateway_ambient(env: Mapping[str, str]) -> None:
-    present = [name for name in GATEWAY_AMBIENT_ENV if env.get(name)]
-    if present:
-        raise HostedProfileError(
-            "a gateway worker must not carry credential or profile variables: " + ", ".join(present)
-        )
-
-
 class HostedProfileError(ValueError):
     """The worker's environment or mounts do not give a hosted run its one credential source."""
 
@@ -124,6 +132,52 @@ def refuse_ambient_credentials(env: Optional[Mapping[str, str]] = None) -> None:
         raise HostedProfileError(
             "a hosted worker must not carry credentials in its environment: " + ", ".join(present)
         )
+
+
+def validate_workspace_models(models: Iterable[str]) -> None:
+    """Require one or more stock provider/model IDs from the same workspace login."""
+    provider = None
+    for model in models:
+        if not isinstance(model, str) or len(model) > 256:
+            raise HostedProfileError("Invalid workspace model")
+        name, _, identifier = model.partition("/")
+        if (
+            name not in _WORKSPACE_PROVIDERS
+            or not _WORKSPACE_MODEL_ID.fullmatch(identifier)
+            or (provider is not None and provider != name)
+        ):
+            raise HostedProfileError("Invalid workspace model")
+        provider = name
+    if provider is None:
+        raise HostedProfileError("Missing workspace model")
+
+
+def _refuse_provider_credentials(env: Mapping[str, str]) -> None:
+    refuse_ambient_credentials(env)
+    present = [name for name in GATEWAY_AMBIENT_ENV if env.get(name)]
+    if present:
+        raise HostedProfileError(
+            "a hosted worker must not carry credential or profile variables: " + ", ".join(present)
+        )
+
+
+def validate_workspace_environment(env: Optional[Mapping[str, str]] = None) -> None:
+    """Check workspace restrictions even for a disconnected worker without an auth mount."""
+    source = os.environ if env is None else env
+    if WORKSPACE_PLAN_ENV not in source and WORKSPACE_PLAN_ENV not in os.environ:
+        return
+    plan = source.get(WORKSPACE_PLAN_ENV, os.environ.get(WORKSPACE_PLAN_ENV))
+    if plan not in ("normal", "pro") or os.environ.get(WORKSPACE_PLAN_ENV, plan) != plan:
+        raise HostedProfileError("Invalid workspace plan")
+    # An explicit profile mapping does not replace the environment inherited by omp.
+    for values in (source,) if source is os.environ else (source, os.environ):
+        _refuse_provider_credentials(values)
+        if (
+            any(key in values for key in (MODELS_FILE_ENV, GATEWAY_URL_ENV, GATEWAY_TOKEN_FILE_ENV))
+            or any(values.get(key) for key in _ENDPOINT_OVERRIDES)
+            or any(key.startswith("PI_PROXY_") and value for key, value in values.items())
+        ):
+            raise HostedProfileError("Workspace inference forbids endpoint overrides")
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -302,18 +356,22 @@ def hosted_profile(
 ) -> Iterator[HostedProfile]:
     """Yield a temporary agent directory and the usage directory; remove it on exit.
 
-    ``models_mount`` allows the optional models file in a sibling mount. Gateway
-    mode is selected when either gateway input is present, and requires both.
+    Workspace workers accept only the native auth mount. Otherwise ``models_mount``
+    allows an optional models file in a sibling mount, and either gateway input
+    selects gateway mode, which requires both.
     """
     source = os.environ if env is None else env
-    refuse_ambient_credentials(source)
+    workspace = WORKSPACE_PLAN_ENV in source or WORKSPACE_PLAN_ENV in os.environ
     gateway = GATEWAY_URL_ENV in source or GATEWAY_TOKEN_FILE_ENV in source
+    if workspace:
+        validate_workspace_environment(source)
+    elif gateway:
+        _refuse_provider_credentials(source)
+        if source is not os.environ:
+            _refuse_provider_credentials(os.environ)
+    else:
+        refuse_ambient_credentials(source)
     if gateway:
-        # omp inherits the real process environment even when the profile was
-        # constructed from an explicit mapping.
-        refuse_ambient_credentials()
-        _refuse_gateway_ambient(source)
-        _refuse_gateway_ambient(os.environ)
         url, token = _gateway_config(source)
         auth = None
     else:
