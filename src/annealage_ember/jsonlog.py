@@ -195,7 +195,7 @@ _HEADER_NAME = re.compile(_HEADERS, re.I)
 _WORD = re.compile(r"[^\s\"',;]+")
 # The inside of a string quoted by group "q". An escape never swallows the closing
 # quote, and \\\" is a quote inside a string that was escaped twice.
-_QUOTED = r"""(?:\\{3}["']|(?!(?P=q))(?:(?!\\{3}["'])\\[^\r\n]|[^\\\r\n]))"""
+_QUOTED = r"""(?:\\{3}["']|(?!\\{3})\\\\(?P=q)(?![ \t\r\n,;:)\]}&|]|\Z)|(?!(?P=q))(?:(?!\\{3}["'])\\[^\r\n]|[^\\\r\n]))"""
 # A quoted string, and the colon after it when it is a key.
 _STRING = re.compile(r"""(["'])((?:(?!\1)[^\\\r\n])*)\\?\1([ \t]*:)?""")
 _COUNT = re.compile(r"(?:[a-z_]+=)?[0-9][0-9_.,/%]{0,14}[kKmM]?")
@@ -246,11 +246,27 @@ _LITERAL = _CALL + r"[bBrRuUfF]{0,2}"
 _BYTES = _CALL + r"[rR]?[bB][rR]?"
 # Keeps an unquoted value from being such a prefix, which would leave the secret.
 _NOT_LITERAL = r"(?![\[(]{0,4}" + _LITERAL + r"""\\{0,3}["'])"""
-# A literal's prefix, or part of one, whose quote the size limit cut off.
-_CUT_LITERAL = re.compile(_LITERAL)
-_CUT_WORDS = frozenset(
-    word[:n] for word in ("bytearray(b", "bytes(b", "memoryview(b") for n in range(1, len(word) + 1)
+_LITERAL_OPEN = re.compile(_LITERAL + r"""\\{0,3}["']""")
+# What can stand between a name and its value's placeholder.
+_OPENERS = re.compile(r"""[\[({]{0,4}""" + _LITERAL + r"""(?:\\{0,3}["'])?""")
+_CALL_PARTS = frozenset(
+    word[:n] for word in ("bytearray(", "bytes(", "memoryview(") for n in range(1, len(word) + 1)
 )
+
+
+def _cut_placeholder(rest):
+    """Whether ``rest``, the end of a text, holds only what the size limit left
+    of a redacted value: openers and the start of the placeholder."""
+    if rest.lstrip("[({") in _CALL_PARTS:
+        return True
+    # With and without openers: the "r" of "[[re" also reads as a prefix.
+    for tail in (rest, rest[_OPENERS.match(rest).end() :]):
+        bare = tail.lstrip("[({")
+        # In "[[red" the brackets stripped include the placeholder's own.
+        if _REDACTED.startswith(tail) or (bare != tail and _REDACTED[1:].startswith(bare)):
+            return True
+    return False
+
 
 # (pattern id, expression). The secret is group "v" (or "qv" inside quotes) and
 # group "n" is the name that introduced it.
@@ -273,7 +289,7 @@ _PATTERNS = tuple(
             "header",
             r"""(?P<n>""" + _HEADERS + r""")"""
             r"""(?:\\?["'])?[ \t]*(?::=|=|:(?!=))[ \t]*"""
-            r"""(?:""" + _LITERAL + r"""(?P<q>\\?["'])(?P<qv>""" + _QUOTED + r"""*)(?P=q)(?!;)"""
+            r"""(?:b?(?P<q>\\?["'])(?P<qv>""" + _QUOTED + r"""*)(?P=q)(?!;)"""
             r"""|(?=(?P<v>[^ \t\r\n]{1,%d}(?:[ \t]+[^ \t\r\n]{1,%d})?)))"""
             % (_UNQUOTED_WORD, _UNQUOTED_WORD),
             re.I,
@@ -421,6 +437,9 @@ def _is_secret(pattern, name, value, quoted):
     if name == "pwd" and (value.startswith(_PATH_STARTS) or _DRIVE.match(value)):
         return False
     if pattern == "header":
+        # Never left to a narrower pattern, which would keep the rest of the line.
+        if _LITERAL_OPEN.match(value):
+            return True
         scheme = name.endswith("authorization") and _AUTH_SCHEME.match(value)
         if scheme and scheme["v"].strip(".").lower() not in _SCHEME_WORDS:
             return True
@@ -552,12 +571,10 @@ class _Cleaner:
                 at = match.start("n")
                 if _PREFIX.search(value, max(0, at - 5), at):
                     introduced = "db_pwd"
-            # "password=b" where the size limit cut "password=b'[redacted]'". Only
-            # on a second pass: elsewhere "password=bytes" is a password.
-            if self._rereading and len(value) - start <= 24:
-                rest = value[start:].lstrip("[(")
-                if rest in _CUT_WORDS or _CUT_LITERAL.fullmatch(rest):
-                    continue
+            # A producer's cut can leave "password=b'[redac". Only on a second
+            # pass: elsewhere "password=bytes" is a password.
+            if self._rereading and len(value) - start <= 40 and _cut_placeholder(value[start:]):
+                continue
             # "none" or "null" followed by more words is the start of a passphrase.
             more = name == "passphrase" and _MORE.match(value, end) and value[end - 1] not in ".,;"
             if not more and not _is_secret(name, introduced, match[group], group == "qv"):
