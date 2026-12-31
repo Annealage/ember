@@ -878,3 +878,73 @@ def test_a_redacted_label_of_an_unformattable_record_is_reported():
     failed, report = sink.events()
     assert SECRET.encode() not in sink.raw
     assert (failed["error_code"], report["error_code"]) == ("log_format_failed", "log_redacted")
+
+
+@pytest.mark.parametrize(
+    ("form", "kept"),
+    [
+        (repr(SECRET.encode()).join(["api_key=", ""]), "api_key=b'[redacted]'"),
+        (f'password=b"{SECRET}", x=1', 'password=b"[redacted]", x=1'),
+        (f"client_secret={bytearray(SECRET.encode())!r}", "client_secret=bytearray(b'[redacted]')"),
+        (f"db_pwd=rb'{SECRET}'", "db_pwd=rb'[redacted]'"),
+        (f"--api-key=b'{SECRET}'", "--api-key=b'[redacted]'"),
+        (f"signature=b'{SECRET}'", "signature=b'[redacted]'"),
+        (f"Bearer b'{SECRET}'", "Bearer b'[redacted]'"),
+        (f"secret={b'ab' + bytes([39, 34]) + SECRET.encode()!r}", "secret=b'[redacted]'"),
+        (f"api_key=b'two words {SECRET}'", "api_key=b'[redacted]'"),
+        (f"api_key=\\'{SECRET}\\'", "api_key=\\'[redacted]\\'"),
+        (f"['--password', bytearray(b'{SECRET}')]", "['--password', bytearray(b'[redacted]')]"),
+    ],
+)
+def test_a_credential_printed_as_a_literal_is_redacted_inside_its_quotes(form, kept):
+    clean, patterns = jsonlog.redact(form)
+    assert clean == kept and patterns
+    assert jsonlog.redact(clean) == (clean, frozenset())
+    sink = Sink()
+    sink.logger.info("%s", form)
+    record, report = sink.events()
+    assert SECRET.encode() not in sink.raw and report["error_code"] == "log_redacted"
+    assert len(_stream().feed(sink.raw)) == 2
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "invalid bearer 'Bearer {}'",
+        'bad Bearer "Bearer {}"',
+        "Bearer b'Bearer {}'",
+        "Bearer Bearer {}",
+        "Bearer b'!{}'",
+        "Bearer b'\\x00{}'",
+        "X-Api-Key: bytearray(b'two words {}') status=500",
+        "Set-Cookie: bytearray(b'a b {}')",
+        "Authorization: bytearray(b'two words {}')",
+        "{{'signature': b'{}'}}",
+        "signature : b'{}'",
+        "password=[b'{}']",
+        "password=(b'{}',)",
+        "--password b'-{}'",
+        "password=b'''{}'''",
+        "password=bytes(b'{}')",
+    ],
+)
+def test_a_wrapped_credential_is_redacted_and_reported_once(form):
+    sink = Sink()
+    sink.logger.info("run", extra={"note": form.format(SECRET)})
+    record, report = sink.events()
+    assert SECRET.encode() not in sink.raw and report["error_code"] == "log_redacted"
+    assert len(_stream().feed(sink.raw)) == 2
+
+
+@pytest.mark.parametrize(
+    "form",
+    ["password=b", "password=byte", "password=bytearray(", "password=[b", "Bearer bytearray("],
+)
+def test_the_collector_ignores_a_literal_prefix_left_by_the_size_limit(form):
+    data = json.dumps({"message": form}).encode() + b"\n"
+    assert len(_stream().feed(data)) == 1
+
+
+@pytest.mark.parametrize("form", ["password=memory", "password=bytes", "password=ff"])
+def test_a_password_spelt_like_a_literal_prefix_is_still_redacted(form):
+    assert jsonlog.redact(form)[0] == "password=[redacted]"
