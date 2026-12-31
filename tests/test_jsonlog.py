@@ -143,17 +143,14 @@ def test_nothing_secret_reaches_the_sink_by_any_route():
     assert set(events[0]["error"][0]["stack"][0]) == {"file", "line", "function"}
 
 
-def test_every_redacted_record_is_reported_once_for_each_pattern():
+def test_every_redaction_is_reported():
     sink = Sink()
     for _ in range(3):
         sink.logger.info("password=%s sent as Bearer %s", SECRET, SECRET)
     events = sink.events()
     assert SECRET.encode() not in sink.raw
     reports = [e for e in events if e.get("error_code") == "log_redacted"]
-    assert [e["attributes"] for e in reports] == [
-        {"pattern": "assignment"},
-        {"pattern": "bearer"},
-    ] * 3
+    assert [e["attributes"] for e in reports] == [{"pattern": "assignment,bearer"}] * 3
     assert all(e["file"].endswith("test_jsonlog.py") for e in reports)
 
 
@@ -772,3 +769,112 @@ def test_ordinary_text_like_a_credential_form_is_kept(value):
 def test_redacting_a_passphrase_stops_at_the_end_of_its_line():
     clean, _ = jsonlog.redact("passphrase: none, passphrase: correct horse\nstatus: 500")
     assert clean == "passphrase: none, passphrase: [redacted]\nstatus: 500"
+
+
+def test_one_alert_covers_message_arguments_fields_and_error():
+    sink = Sink()
+    try:
+        raise ValueError(f"password={SECRET}")
+    except ValueError:
+        sink.logger.exception(
+            "password=%s password=%s",
+            SECRET,
+            SECRET,
+            extra={"token": SECRET, "note": [f"Bearer {SECRET}", f"Bearer {SECRET}"]},
+        )
+    record, report = sink.events()
+    assert SECRET.encode() not in sink.raw
+    assert report["attributes"] == {"pattern": "assignment,bearer,field"}
+    assert report["sequence"] == 2
+
+
+def test_the_collector_reports_a_record_once():
+    event = {"message": f"password={SECRET} password={SECRET}", "attributes": {"token": SECRET}}
+    record, report = _stream().feed(json.dumps(event).encode() + b"\n")
+    assert SECRET.encode() not in record + report
+    assert json.loads(report)["attributes"] == {"pattern": "assignment,field"}
+
+
+def test_a_record_that_cannot_be_formatted_still_reports_what_was_redacted():
+    sink = Sink()
+    sink.handler.handle(
+        logging.makeLogRecord(
+            {"msg": "n %d", "args": (f"password={SECRET}", f"Bearer {SECRET}"), "levelno": 20}
+        )
+    )
+    events = sink.events()
+    assert [e["error_code"] for e in events] == ["log_format_failed", "log_redacted"]
+
+
+def test_an_authorisation_value_already_redacted_is_counted_once():
+    sink = Sink()
+    sink.logger.info("Authorization: %s", f"Bearer {SECRET}")
+    record, *reports = sink.events()
+    assert record["message"] == "Authorization: [redacted]"
+    assert [r["attributes"]["pattern"] for r in reports] == ["bearer"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"pwd": "S3cretPassw0rd99"},
+        {"userpwd": "S3cretPassw0rd99"},
+        ["tool", "--pwd", "S3cretPassw0rd99"],
+        "GOLD_PWD=/S3cretPassw0rd99",
+        "https://S3cretPassw0rd99abc:x-oauth-basic@example.com/o/r.git",
+    ],
+)
+def test_credential_beside_a_working_directory_form_is_redacted(value):
+    clean, patterns = jsonlog.redact(value)
+    assert "S3cret" not in json.dumps(clean) and patterns
+    assert jsonlog.redact(clean) == (clean, frozenset())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"pwd": "/home/x/project2", "OLD_PWD": "~/src2", "oldpwd": "C:\\Users\\Me2"},
+        ["tool", "--pwd", "/home/x/project2"],
+        "OLD_PWD=/home/x/project2 env.OLDPWD=/home/x/project2",
+        "password=[redac",
+    ],
+)
+def test_working_directory_or_cut_placeholder_is_kept(value):
+    assert jsonlog.redact(value) == (value, frozenset())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"argv": ["tool", "--password", SECRET]},
+        {"note": f'password=["{SECRET}"]'},
+        *({"note": leak} for leak in LEAKS),
+    ],
+)
+def test_the_collector_does_not_report_what_the_handler_already_redacted(value):
+    sink = Sink()
+    sink.logger.info("run", extra=value)
+    sink.events()
+    stream = _stream()
+    out = [json.loads(line) for line in stream.feed(sink.raw)]
+    assert SECRET.encode() not in sink.raw
+    assert len(out) == len(sink.raw.splitlines())
+
+
+def test_a_long_run_of_brackets_is_redacted_in_linear_time():
+    started = time.perf_counter()
+    clean, patterns = jsonlog.redact("password=" + "[" * 32_000 + "x")
+    # Quadratic matching took seconds here.
+    assert time.perf_counter() - started < 1 and clean != "" and patterns <= {"assignment"}
+
+
+def test_a_redacted_label_of_an_unformattable_record_is_reported():
+    sink = Sink()
+    sink.handler.handle(
+        logging.makeLogRecord(
+            {"name": f"token={SECRET}", "msg": "n %d", "args": ("zz",), "levelno": 20}
+        )
+    )
+    failed, report = sink.events()
+    assert SECRET.encode() not in sink.raw
+    assert (failed["error_code"], report["error_code"]) == ("log_format_failed", "log_redacted")

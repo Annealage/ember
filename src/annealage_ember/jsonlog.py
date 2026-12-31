@@ -16,12 +16,14 @@ end of its line. A short number or count after a token name is left alone. A
 credential in an unknown format, or short and word-like, gets through. Prompts
 and project content are not detected; code must not log them.
 
-Each redacted record also writes one error record (``error_code``
-``log_redacted``) for each pattern that matched in it, naming the logger, file,
-line and pattern, never the value. A call site that leaks in a loop therefore
-doubles its records or more; both kinds go through the same bounded queue and
-are counted in ``log_records_dropped`` when it is full, so an alert can be
-dropped like any other record.
+A record that needed redaction also writes one error record (``error_code``
+``log_redacted``), however many values were replaced, naming the logger, file,
+line and the ids of the patterns that matched, never a value. The collector adds
+one of its own only when it replaces something the producer had not.
+
+The alert follows its record into the same bounded queue, so under pressure it
+can be dropped like any other record; it is then counted in
+``log_records_dropped`` and leaves a ``sequence`` gap.
 
 The collector reads each producer's stream through a :class:`StreamRedactor`,
 which frames on newlines, redacts whole events again and rejects, without
@@ -91,6 +93,7 @@ __all__ = [
     "LOG_FD",
     "LOG_SOCKET",
     "StreamRedactor",
+    "RECORD_BYTES",
     "redact",
     "bind",
     "bound",
@@ -151,7 +154,7 @@ _NO_MESSAGE = "_jsonlog_no_message"
 
 # Matched against a field name after _field() has normalised it.
 _SECRET_FIELD = re.compile(
-    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|tokens?|secrets?|password|passwd|passphrases?|(?<=_)pwd"
+    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|tokens?|secrets?|password|passwd|passphrases?|pwd"
     r"|credentials?|signature)$|^(?:authorization|proxy_authorization|cookies?|set_cookie|sig)$"
 )
 # Names that also introduce counts, cursors and prose, so the value must look secret.
@@ -162,11 +165,19 @@ def _field(name):
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower().replace("-", "_")
 
 
+# Nothing quantified may sit beside another that matches the same "[": this runs
+# on every replaced span.
+_ALREADY = re.compile(
+    r"(?:\[*(?:bearer|basic|digest|token|apikey)[ \t]+)?\[+redacted\]+[.,;]?", re.I
+)
 _PATH_STARTS = ("/", "~", ".", "$", "`")
 _MORE = re.compile(r"[ \t]+\S")
 _DRIVE = re.compile(r"[A-Za-z]:[\\/]")
 # Ends the text before a "pwd" that is part of a longer name, such as db_pwd.
-_PREFIX = re.compile(r"[A-Za-z0-9][_-]?(?<![Oo][Ll][Dd])(?<![Oo][Ll][Dd]_)\Z")
+_PREFIX = re.compile(
+    r"[A-Za-z0-9][_-]?(?<!\A[Oo][Ll][Dd])(?<!\A[Oo][Ll][Dd]_)"
+    r"(?<![^A-Za-z0-9][Oo][Ll][Dd])(?<![^A-Za-z0-9][Oo][Ll][Dd]_)\Z"
+)
 _NOT_SECRETS = frozenset(("none", "null", "true", "false", "''", '""'))
 _AUTH_SCHEME = re.compile(
     r"""(?:bearer|basic|digest|token|apikey)[ \t]+(?:\\?["'])?(?P<v>[^\s"',;]+)""", re.I
@@ -269,7 +280,7 @@ _PATTERNS = tuple(
         # A token given as the whole user name; "git@host" is too short to match.
         (
             "url_userinfo",
-            r"""://(?=[^/?#\s:@"'0-9]{0,512}[0-9])(?P<v>[^/?#\s:@"']{16,512})(?=:?@)""",
+            r"""://(?=[^/?#\s:@"'0-9]{0,512}[0-9])(?P<v>[^/?#\s:@"']{16,512})(?=(?::[^/\s@"']{0,512})?@)""",
             0,
         ),
         (
@@ -328,7 +339,10 @@ def _is_secret(pattern, name, value, quoted):
 
     ``name`` is what introduced the value, as written.
     """
-    if not value or value.startswith(_REDACTED) or value.lower() in _NOT_SECRETS:
+    # A placeholder cut short by the size limit is still one.
+    if not value or value.startswith(_REDACTED) or _REDACTED.startswith(value):
+        return False
+    if value.lower() in _NOT_SECRETS:
         return False
     if pattern == "bearer":
         # The scheme as a header spells it; lowercase is usually prose.
@@ -393,6 +407,17 @@ def _header_end(name, text, start):
     return len(text) if newline < 0 else newline
 
 
+def _directory(field, value):
+    """Whether the value of a field or flag "pwd" is a working directory, or too short to judge."""
+    if field not in ("pwd", "oldpwd", "old_pwd"):
+        return False
+    if isinstance(value, pathlib.PurePath):
+        return True
+    return isinstance(value, str) and (
+        not _shaped(value) or value.startswith(_PATH_STARTS) or _DRIVE.match(value) is not None
+    )
+
+
 def _names_next(item, following, sequence):
     """Whether ``item``, an argv flag or a header name, makes ``following`` a secret."""
     # A longer item is no name, and is not worth normalising.
@@ -400,7 +425,8 @@ def _names_next(item, following, sequence):
         return False
     flag = item.startswith("--")
     if flag:
-        if "=" in item or not _SECRET_FIELD.search(_field(item[2:])):
+        field = _field(item[2:])
+        if "=" in item or not _SECRET_FIELD.search(field) or _directory(field, following):
             return False
     elif len(sequence) != 2 or not _HEADER_NAME.fullmatch(item):
         return False
@@ -479,7 +505,9 @@ class _Cleaner:
                 end = len(value) if newline < 0 else newline
             kept += (value[done:start], _REDACTED)
             done = end
-            self.patterns.add(name)
+            # "Bearer [redacted]" was redacted before; do not report it again.
+            if not _ALREADY.fullmatch(value, start, end):
+                self.patterns.add(name)
         return "".join((*kept, value[done:])) if done else value
 
     def value(self, value, depth=0):
@@ -511,6 +539,7 @@ class _Cleaner:
                     and isinstance(item, (str, bytes, dict, list, tuple, set, frozenset))
                     and item
                     and item != _REDACTED
+                    and not _directory(field, item)
                     # Token counts share the name.
                     and not (
                         isinstance(item, dict)
@@ -540,7 +569,8 @@ class _Cleaner:
                     break
                 # An argv flag or a header pair names the value after it.
                 if secret_next:
-                    self.patterns.add("field")
+                    if item != _REDACTED:
+                        self.patterns.add("field")
                     out.append(_REDACTED)
                     secret_next = False
                     continue
@@ -726,14 +756,18 @@ def _serialise(event):
     return (json.dumps(short, separators=(",", ":")) + "\n").encode()
 
 
+def _line_number(value):
+    return value if type(value) is int and 0 <= value < 2**31 else 0
+
+
 class StreamRedactor:
     """The collector's pass over one producer's byte stream.
 
     The caller bounds the size of each chunk it reads.
 
     :meth:`feed` returns the lines that are safe to store: each complete event,
-    redacted again, followed by an error record for each pattern that matched
-    in it. A line that is over ``RECORD_BYTES`` or is
+    redacted again, followed by one error record if this pass replaced
+    anything in it. A line that is over ``RECORD_BYTES`` or is
     not an event is replaced by a fixed ``log_rejected`` record. Nothing of an
     unfinished line is returned. The envelope is not validated, and ``service``,
     ``logger``, ``file`` and ``line`` remain the producer's claims; the caller
@@ -798,17 +832,16 @@ class StreamRedactor:
             if cleaner.truncated:
                 clean["truncated"] = True
             out = [_serialise(clean)]
-            where = {key: _label(clean.get(key)) for key in ("logger", "file")}
-            number = clean.get("line")
-            where["line"] = number if type(number) is int else 0
-            for pattern in sorted(cleaner.patterns):
+            if cleaner.patterns:
                 out.append(
                     self._own(
                         "credential redacted by the collector",
                         "log_redacted",
                         producer_service=_label(clean.get("service")),
-                        attributes={"pattern": pattern},
-                        **where,
+                        logger=_label(clean.get("logger")),
+                        file=_label(clean.get("file")),
+                        line=_line_number(clean.get("line")),
+                        attributes={"pattern": ",".join(sorted(cleaner.patterns))},
                     )
                 )
             return out
@@ -894,21 +927,26 @@ class JsonHandler(logging.Handler):
         self.dropped += 1
 
     def emit(self, record):
+        cleaner = _Cleaner(exception_messages=self._exception_messages)
         try:
-            self._emit(record)
+            self._emit(record, cleaner)
         except Exception:
             # Nothing from the record but where it was logged: the failure may
             # have come from the value that must not be printed.
             try:
+                # Its own budget: the record's may be spent, and these locate it.
+                labels = _Cleaner()
                 self._put(
                     self._event(
                         record.created,
                         "ERROR",
                         "log record could not be formatted",
                         record,
+                        labels,
                         error_code="log_format_failed",
                     )
                 )
+                self._report(record, cleaner.patterns | labels.patterns, {})
             except Exception:
                 self.dropped += 1
 
@@ -924,7 +962,7 @@ class JsonHandler(logging.Handler):
             "sequence": self._sequence,
             "logger": _label(record.name, cleaner),
             "file": _label(record.pathname, cleaner),
-            "line": record.lineno if isinstance(record.lineno, int) else 0,
+            "line": _line_number(record.lineno),
             **self._fixed,
             **more,
         }
@@ -932,8 +970,7 @@ class JsonHandler(logging.Handler):
             event["log_records_dropped"] = self._reported_drops = self.dropped
         return event
 
-    def _emit(self, record):
-        cleaner = _Cleaner(exception_messages=self._exception_messages)
+    def _emit(self, record, cleaner):
         message = record.msg
         if not isinstance(message, str):
             message = str(cleaner.value(message))
@@ -983,23 +1020,24 @@ class JsonHandler(logging.Handler):
         self._report(record, cleaner.patterns, {k: event[k] for k in CORRELATION & event.keys()})
 
     def _report(self, record, patterns, correlation):
-        """Say where a credential was logged, once for each pattern in the record.
+        """Say where a credential was logged, once for the record.
 
         It carries the correlation fields of that record.
 
         Built from fixed text and restricted labels and put straight on the
         queue, so it cannot recurse.
         """
-        for pattern in sorted(patterns):
-            event = self._event(
-                record.created,
-                "ERROR",
-                "credential redacted from a log record",
-                record,
-                **{**correlation, "error_code": "log_redacted"},
-                attributes={"pattern": pattern},
-            )
-            self._put(event)
+        if not patterns:
+            return
+        event = self._event(
+            record.created,
+            "ERROR",
+            "credential redacted from a log record",
+            record,
+            **{**correlation, "error_code": "log_redacted"},
+            attributes={"pattern": ",".join(sorted(patterns))},
+        )
+        self._put(event)
 
     def _put(self, event, force=False):
         line = _serialise(event)
