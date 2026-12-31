@@ -948,3 +948,66 @@ def test_the_collector_ignores_a_literal_prefix_left_by_the_size_limit(form):
 @pytest.mark.parametrize("form", ["password=memory", "password=bytes", "password=ff"])
 def test_a_password_spelt_like_a_literal_prefix_is_still_redacted(form):
     assert jsonlog.redact(form)[0] == "password=[redacted]"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "Cookie: u'{0}' {0}",
+        "Cookie: bytearray(b'x') {0}",
+        "X-Api-Key: u'{0}' {0}",
+        "X-Agent-Token: rb'x' {0}",
+        "Authorization: f'x' {0}",
+        "X-Api-Key: bytearray(b'ab\\\\'\\\"{0}')",
+        "password=b'ab\\\\'\\\"{0}'",
+        "password=bytearray(b'ab\\\\'\\\"{0}')",
+        "Cookie: b'ab\\\\'\\\"{0}'",
+    ],
+)
+def test_a_header_literal_and_an_escaped_quote_do_not_leave_a_secret(form):
+    text = json.dumps({"m": form.format(SECRET)})[7:-2]
+    for value in (form.format(SECRET), text):
+        clean, patterns = jsonlog.redact(value)
+        assert SECRET not in clean and patterns
+
+
+def test_a_value_ending_in_a_backslash_does_not_hide_the_next_one():
+    clean, _ = jsonlog.redact(f"password='a\\\\', token='{SECRET}'")
+    assert SECRET not in clean
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "password=[b'{}']",
+        "password=['{}', b'{}']",
+        "password=bytearray(b'{}')",
+        "Bearer bytearray(b'{}')",
+        "X-Api-Key: b'{}'",
+        "Cookie: memoryview(b'{}')",
+        '{{"password": "{}"}}',
+    ],
+)
+def test_a_record_cut_at_any_point_is_reported_once(form):
+    form = form.replace("{}", SECRET)
+    # Every cut through the name and the placeholder that replaces the secret.
+    for cut in range(48):
+        sink = Sink()
+        sink.logger.info(" " * (8192 - cut) + form)
+        sink.events()
+        out = _stream().feed(sink.raw)
+        assert SECRET.encode() not in sink.raw, cut
+        assert len(out) == len(sink.raw.splitlines()), cut
+
+
+@pytest.mark.parametrize("piece", ['\\\\\\"x', '{\\\\\\"k\\\\\\":1}'])
+def test_an_unclosed_run_of_escaped_quotes_is_scanned_in_linear_time(piece):
+    started = time.perf_counter()
+    jsonlog.redact('Cookie: \\"' + piece * 40)
+    # Two ways to match each escaped quote took seconds at half this length.
+    assert time.perf_counter() - started < 1
+
+
+def test_a_value_ending_in_a_backslash_does_not_hide_a_following_parameter():
+    clean, _ = jsonlog.redact(f"Cookie: 'a\\\\'&token='{SECRET}'")
+    assert SECRET not in clean
