@@ -890,7 +890,7 @@ def test_a_redacted_label_of_an_unformattable_record_is_reported():
         (f"--api-key=b'{SECRET}'", "--api-key=b'[redacted]'"),
         (f"signature=b'{SECRET}'", "signature=b'[redacted]'"),
         (f"Bearer b'{SECRET}'", "Bearer b'[redacted]'"),
-        (f"secret={b'ab' + bytes([39, 34]) + SECRET.encode()!r}", "secret=b'[redacted]'"),
+        (f"secret={b'ab' + bytes([39, 34]) + SECRET.encode()!r}", "secret=b'[redacted]"),
         (f"api_key=b'two words {SECRET}'", "api_key=b'[redacted]'"),
         (f"api_key=\\'{SECRET}\\'", "api_key=\\'[redacted]\\'"),
         (f"['--password', bytearray(b'{SECRET}')]", "['--password', bytearray(b'[redacted]')]"),
@@ -1011,3 +1011,55 @@ def test_an_unclosed_run_of_escaped_quotes_is_scanned_in_linear_time(piece):
 def test_a_value_ending_in_a_backslash_does_not_hide_a_following_parameter():
     clean, _ = jsonlog.redact(f"Cookie: 'a\\\\'&token='{SECRET}'")
     assert SECRET not in clean
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        '<a password="x\\\\"><b token="{}">',
+        '<a token="x\\\\"><b password="{}">',
+        "password='a\\\\'/token='{}'",
+        "password='a\\\\'=token='{}'",
+        "Cookie: 'a\\\\'.token='{}'",
+        "['--password', 'a\\\\'+'{}']",
+        "Bearer b'a\\\\'-{}",
+    ],
+)
+def test_an_ambiguous_closing_quote_redacts_the_rest_of_its_line(form):
+    clean, patterns = jsonlog.redact(form.format(SECRET) + "\nstatus: 500")
+    assert SECRET not in clean and patterns and clean.endswith("\nstatus: 500")
+    assert jsonlog.redact(clean) == (clean, frozenset())
+
+
+@pytest.mark.parametrize("name", ["Cookie", "Set-Cookie", "X-Api-Key", "Authorization", "password"])
+@pytest.mark.parametrize("quote", ["'", '"', '\\"'])
+def test_a_line_cut_at_an_ambiguous_quote_is_reported_once(name, quote):
+    form = f"{name}: {quote}a\\\\{quote}/b=1 {SECRET}"
+    # Also with the size limit cutting through the name and the placeholder.
+    for cut in (0, *range(len(name), len(name) + 20)):
+        sink = Sink()
+        sink.logger.info("%s", " " * (8192 - cut if cut else 0) + form)
+        sink.events()
+        assert SECRET.encode() not in sink.raw, cut
+        assert len(_stream().feed(sink.raw)) == len(sink.raw.splitlines()), cut
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        '<a password="x\\\\"><b token="{}">',
+        '<a password="C:\\"><b token="{}">',
+        'password=b"x\\"><b token="{}">',
+        "password=b'x\\', token='{}'",
+    ],
+)
+@pytest.mark.parametrize("encode", [str, lambda text: json.dumps({"m": text})])
+def test_backslashes_before_a_quote_do_not_expose_a_later_credential(form, encode):
+    clean, patterns = jsonlog.redact(encode(form.format(SECRET)))
+    assert SECRET not in clean and patterns
+
+
+def test_an_unclosed_triple_quote_does_not_expose_a_later_credential():
+    clean, _ = jsonlog.redact(f'password: """secret: "{SECRET}">')
+    assert SECRET not in clean
+    assert jsonlog.redact(clean) == (clean, frozenset())
