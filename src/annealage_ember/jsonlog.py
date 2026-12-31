@@ -172,6 +172,7 @@ _ALREADY = re.compile(
 )
 # A value redacted already, perhaps still inside the brackets around it.
 _PLACEHOLDER = re.compile(r"[\[({]{0,4}" + re.escape(_REDACTED))
+_ESCAPED_QUOTE = re.compile(r"""\\["']""")
 _PATH_STARTS = ("/", "~", ".", "$", "`")
 _MORE = re.compile(r"[ \t]+\S")
 _DRIVE = re.compile(r"[A-Za-z]:[\\/]")
@@ -195,7 +196,7 @@ _HEADER_NAME = re.compile(_HEADERS, re.I)
 _WORD = re.compile(r"[^\s\"',;]+")
 # The inside of a string quoted by group "q". An escape never swallows the closing
 # quote, and \\\" is a quote inside a string that was escaped twice.
-_QUOTED = r"""(?:\\{3}["']|(?!\\{3})\\\\(?P=q)(?![ \t\r\n,;:)\]}&|]|\Z)|(?!(?P=q))(?:(?!\\{3}["'])\\[^\r\n]|[^\\\r\n]))"""
+_QUOTED = r"""(?:\\{3}["']|(?!(?P=q))(?:(?!\\{3}["'])\\[^\r\n]|[^\\\r\n]))"""
 # A quoted string, and the colon after it when it is a key.
 _STRING = re.compile(r"""(["'])((?:(?!\1)[^\\\r\n])*)\\?\1([ \t]*:)?""")
 _COUNT = re.compile(r"(?:[a-z_]+=)?[0-9][0-9_.,/%]{0,14}[kKmM]?")
@@ -257,6 +258,8 @@ _CALL_PARTS = frozenset(
 def _cut_placeholder(rest):
     """Whether ``rest``, the end of a text, holds only what the size limit left
     of a redacted value: openers and the start of the placeholder."""
+    # A cut inside an escaped quote leaves its backslashes.
+    rest = rest.rstrip("\\")
     if rest.lstrip("[({") in _CALL_PARTS:
         return True
     # With and without openers: the "r" of "[[re" also reads as a prefix.
@@ -355,7 +358,7 @@ _PATTERNS = tuple(
             + _LITERAL
             + r"""\\?["']))"""
             + _LITERAL
-            + r"""(?P<q>\\?["'])(?:(?P=q){2})?(?P<v>"""
+            + r"""(?P<q>\\?["'])(?P<t>(?:(?P=q){2})?)(?P<v>"""
             + _QUOTED
             + r"""+)""",
             re.I,
@@ -438,8 +441,10 @@ def _is_secret(pattern, name, value, quoted):
         return False
     if pattern == "header":
         # Never left to a narrower pattern, which would keep the rest of the line.
-        if _LITERAL_OPEN.match(value):
-            return True
+        opened = _LITERAL_OPEN.match(value)
+        if opened:
+            # An open quote and the placeholder is what an earlier pass left.
+            return value[opened.end() :] != _REDACTED
         scheme = name.endswith("authorization") and _AUTH_SCHEME.match(value)
         if scheme and scheme["v"].strip(".").lower() not in _SCHEME_WORDS:
             return True
@@ -575,15 +580,33 @@ class _Cleaner:
             # pass: elsewhere "password=bytes" is a password.
             if self._rereading and len(value) - start <= 40 and _cut_placeholder(value[start:]):
                 continue
+            # Backslashes leave it open where the value ends (b'..' inside JSON,
+            # a value ending in "\\"), so the rest of the line goes.
+            ambiguous = bool(groups.get("q")) and (
+                value.endswith("\\", start, end)
+                or _ESCAPED_QUOTE.search(value, start, end) is not None
+            )
+            # Likewise a triple quote that nothing closes, unless an earlier
+            # pass left it so.
+            ambiguous = ambiguous or (
+                bool(groups.get("t"))
+                and not value.startswith(groups["q"] * 3, end)
+                and not _cut_placeholder(value[start:end])
+            )
+            if ambiguous:
+                newline = value.find("\n", end)
+                end = len(value) if newline < 0 else newline
             # "none" or "null" followed by more words is the start of a passphrase.
             more = name == "passphrase" and _MORE.match(value, end) and value[end - 1] not in ".,;"
-            if not more and not _is_secret(name, introduced, match[group], group == "qv"):
+            if not (more or ambiguous) and not _is_secret(
+                name, introduced, match[group], group == "qv"
+            ):
                 # A cookie header is secret wherever in its line the "=" is.
                 if not (unquoted_header and introduced.lower().endswith("cookie")):
                     continue
                 if start < plain or match[group].lower() in _NOT_SECRETS:
                     continue
-                if match[group].startswith(_REDACTED):
+                if _PLACEHOLDER.match(match[group].lstrip("\\\"'")):
                     continue
                 newline = value.find("\n", start)
                 line_end = len(value) if newline < 0 else newline
