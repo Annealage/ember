@@ -170,6 +170,8 @@ def _field(name):
 _ALREADY = re.compile(
     r"(?:\[*(?:bearer|basic|digest|token|apikey)[ \t]+)?\[+redacted\]+[.,;]?", re.I
 )
+# A value redacted already, perhaps still inside the brackets around it.
+_PLACEHOLDER = re.compile(r"[\[({]{0,4}" + re.escape(_REDACTED))
 _PATH_STARTS = ("/", "~", ".", "$", "`")
 _MORE = re.compile(r"[ \t]+\S")
 _DRIVE = re.compile(r"[A-Za-z]:[\\/]")
@@ -236,6 +238,20 @@ _NAMES = (
 _FLAG = r"""--(?:[a-z0-9]{1,32}[-_]){0,4}(?P<n>""" + _NAMES + r""")"""
 _PLURAL_NAMES = r"""(?:""" + _NAMES + r"""|credential)s?"""
 
+# What Python prints or writes ahead of a string's opening quote: b'..', rb"..",
+# bytearray(b'..'). It is left in place and the quoted text redacted.
+_CALL = r"(?:(?:bytearray|bytes|memoryview)\()?"
+_LITERAL = _CALL + r"[bBrRuUfF]{0,2}"
+# A bytes literal, as repr() writes one.
+_BYTES = _CALL + r"[rR]?[bB][rR]?"
+# Keeps an unquoted value from being such a prefix, which would leave the secret.
+_NOT_LITERAL = r"(?![\[(]{0,4}" + _LITERAL + r"""\\{0,3}["'])"""
+# A literal's prefix, or part of one, whose quote the size limit cut off.
+_CUT_LITERAL = re.compile(_LITERAL)
+_CUT_WORDS = frozenset(
+    word[:n] for word in ("bytearray(b", "bytes(b", "memoryview(b") for n in range(1, len(word) + 1)
+)
+
 # (pattern id, expression). The secret is group "v" (or "qv" inside quotes) and
 # group "n" is the name that introduced it.
 _PATTERNS = tuple(
@@ -257,12 +273,28 @@ _PATTERNS = tuple(
             "header",
             r"""(?P<n>""" + _HEADERS + r""")"""
             r"""(?:\\?["'])?[ \t]*(?::=|=|:(?!=))[ \t]*"""
-            r"""(?:b?(?P<q>\\?["'])(?P<qv>""" + _QUOTED + r"""*)(?P=q)(?!;)"""
+            r"""(?:""" + _LITERAL + r"""(?P<q>\\?["'])(?P<qv>""" + _QUOTED + r"""*)(?P=q)(?!;)"""
             r"""|(?=(?P<v>[^ \t\r\n]{1,%d}(?:[ \t]+[^ \t\r\n]{1,%d})?)))"""
             % (_UNQUOTED_WORD, _UNQUOTED_WORD),
             re.I,
         ),
-        ("bearer", r"\b(?P<n>(?i:bearer))[ \t]+(?P<v>[A-Za-z0-9._~+/=-]+)", 0),
+        # Before the plain form, which stops at the first unusual byte.
+        (
+            "bearer",
+            r"""\b(?P<n>(?i:bearer))[ \t]+"""
+            + _BYTES
+            + r"""(?P<q>\\?["'])(?P<v>"""
+            + _QUOTED
+            + r"""+)""",
+            0,
+        ),
+        (
+            "bearer",
+            r"\b(?P<n>(?i:bearer))[ \t]+(?!(?i:bearer)[ \t])(?P<v>"
+            + _NOT_LITERAL
+            + r"[A-Za-z0-9._~+/=-]+)",
+            0,
+        ),
         (
             "key_prefix",
             r"(?<![A-Za-z0-9])(?P<v>(?:sk_live_|glpat-|sk-|gh[pousr]_|github_pat_|xox[abposr]-|tskey-|hf_)[A-Za-z0-9_-]{16,}"
@@ -286,7 +318,7 @@ _PATTERNS = tuple(
         (
             "assignment",
             r"""(?P<n>""" + _PLURAL_NAMES + r"""|signature|(?<=[?&])(?:sig|key))="""
-            r"""(?P<v>[^\s"'&;,)}<>]+)""",
+            r"""(?P<v>""" + _NOT_LITERAL + r"""[^\s"'&;,)}<>]+)""",
             re.I,
         ),
         (
@@ -297,9 +329,19 @@ _PATTERNS = tuple(
         ),
         (
             "quoted_assignment",
-            r"""(?P<n>""" + _PLURAL_NAMES + r""")"""
-            r"""(?:\\?["'][ \t]*(?::=|=|:(?!=))[ \t]*|[ \t]*(?::=|=|:(?!=))[ \t]*(?=b?\\?["']))"""
-            r"""b?(?P<q>\\?["'])(?P<v>""" + _QUOTED + r"""+)""",
+            # "signature" only as bytes: a quoted one is usually a function's.
+            r"""(?P<n>"""
+            + _PLURAL_NAMES
+            + r"""|signature(?=(?:\\?["'])?[ \t]*(?::=|=|:)[ \t]*"""
+            + _BYTES
+            + r"""\\?["']))"""
+            r"""(?:\\?["'][ \t]*(?::=|=|:(?!=))[ \t]*|[ \t]*(?::=|=|:(?!=))[ \t]*(?="""
+            + _LITERAL
+            + r"""\\?["']))"""
+            + _LITERAL
+            + r"""(?P<q>\\?["'])(?:(?P=q){2})?(?P<v>"""
+            + _QUOTED
+            + r"""+)""",
             re.I,
         ),
         (
@@ -310,21 +352,41 @@ _PATTERNS = tuple(
         ),
         (
             "argv",
-            r"""["']""" + _FLAG + r"""["'],[ \t]*b?(?P<q>["'])(?P<v>""" + _QUOTED + r"""+)""",
+            r"""["']"""
+            + _FLAG
+            + r"""["'],[ \t]*"""
+            + _LITERAL
+            + r"""(?P<q>["'])(?P<v>"""
+            + _QUOTED
+            + r"""+)""",
             re.I,
         ),
         (
             "pair",
-            r"""[(\[][ \t]*b?["'](?P<n>""" + _HEADERS + r""")["'],[ \t]*"""
-            r"""b?(?P<q>["'])(?P<v>""" + _QUOTED + r"""+)""",
+            r"""[(\[][ \t]*b?["'](?P<n>"""
+            + _HEADERS
+            + r""")["'],[ \t]*"""
+            + _LITERAL
+            + r"""(?P<q>["'])(?P<v>"""
+            + _QUOTED
+            + r"""+)""",
             re.I,
         ),
         (
             "cli_argument",
-            _FLAG + r"""[ \t]+b?(?P<q>\\?["'])(?P<v>(?!-)""" + _QUOTED + r"""+)""",
+            _FLAG
+            + r"""[ \t]+"""
+            + _LITERAL
+            + r"""(?P<q>\\?["'])(?P<v>(?!--)"""
+            + _QUOTED
+            + r"""+)""",
             re.I,
         ),
-        ("cli_argument", _FLAG + r"""[ \t]+(?P<v>[^\s"'-][^\s"']*)""", re.I),
+        (
+            "cli_argument",
+            _FLAG + r"""[ \t]+(?P<v>""" + _NOT_LITERAL + r"""[^\s"'-][^\s"']*)""",
+            re.I,
+        ),
     )
 )
 
@@ -340,7 +402,7 @@ def _is_secret(pattern, name, value, quoted):
     ``name`` is what introduced the value, as written.
     """
     # A placeholder cut short by the size limit is still one.
-    if not value or value.startswith(_REDACTED) or _REDACTED.startswith(value):
+    if not value or _PLACEHOLDER.match(value) or _REDACTED.startswith(value):
         return False
     if value.lower() in _NOT_SECRETS:
         return False
@@ -440,8 +502,15 @@ class _Cleaner:
     """One bounded redaction pass: shared size budget and the patterns hit."""
 
     def __init__(
-        self, nodes=_NODES, depth=_DEPTH, string_chars=_STRING_CHARS, exception_messages=True
+        self,
+        nodes=_NODES,
+        depth=_DEPTH,
+        string_chars=_STRING_CHARS,
+        exception_messages=True,
+        rereading=False,
     ):
+        # A second pass, over text a producer redacted and may then have cut.
+        self._rereading = rereading
         self._exception_messages = exception_messages
         self.patterns = set()
         self.truncated = False
@@ -483,6 +552,12 @@ class _Cleaner:
                 at = match.start("n")
                 if _PREFIX.search(value, max(0, at - 5), at):
                     introduced = "db_pwd"
+            # "password=b" where the size limit cut "password=b'[redacted]'". Only
+            # on a second pass: elsewhere "password=bytes" is a password.
+            if self._rereading and len(value) - start <= 24:
+                rest = value[start:].lstrip("[(")
+                if rest in _CUT_WORDS or _CUT_LITERAL.fullmatch(rest):
+                    continue
             # "none" or "null" followed by more words is the start of a passphrase.
             more = name == "passphrase" and _MORE.match(value, end) and value[end - 1] not in ".,;"
             if not more and not _is_secret(name, introduced, match[group], group == "qv"):
@@ -827,7 +902,9 @@ class StreamRedactor:
             if not isinstance(event, dict) or not isinstance(event.get("message"), str):
                 raise ValueError("not an event")
             # Room for any event a JsonHandler can have written.
-            cleaner = _Cleaner(nodes=RECORD_BYTES, depth=16, string_chars=RECORD_BYTES)
+            cleaner = _Cleaner(
+                nodes=RECORD_BYTES, depth=16, string_chars=RECORD_BYTES, rereading=True
+            )
             clean = cleaner.value(event)
             if cleaner.truncated:
                 clean["truncated"] = True
