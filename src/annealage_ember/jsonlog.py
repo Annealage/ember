@@ -16,9 +16,12 @@ end of its line. A short number or count after a token name is left alone. A
 credential in an unknown format, or short and word-like, gets through. Prompts
 and project content are not detected; code must not log them.
 
-A redaction also writes an error record (``error_code`` ``log_redacted``)
-naming the logger, file, line and pattern, never the value, once per call site
-and pattern per process.
+Each redacted record also writes one error record (``error_code``
+``log_redacted``) for each pattern that matched in it, naming the logger, file,
+line and pattern, never the value. A call site that leaks in a loop therefore
+doubles its records or more; both kinds go through the same bounded queue and
+are counted in ``log_records_dropped`` when it is full, so an alert can be
+dropped like any other record.
 
 The collector reads each producer's stream through a :class:`StreamRedactor`,
 which frames on newlines, redacts whole events again and rejects, without
@@ -128,7 +131,6 @@ _DEPTH = 6
 _KEY_CHARS = 128
 _FRAMES = 32
 _EXCEPTIONS = 10
-_REPORTED_SITES = 4096
 # Absent on 3.10.
 _GROUP = getattr(builtins, "BaseExceptionGroup", ())
 
@@ -149,7 +151,7 @@ _NO_MESSAGE = "_jsonlog_no_message"
 
 # Matched against a field name after _field() has normalised it.
 _SECRET_FIELD = re.compile(
-    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|tokens?|secrets?|password|passwd"
+    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|tokens?|secrets?|password|passwd|passphrases?|(?<=_)pwd"
     r"|credentials?|signature)$|^(?:authorization|proxy_authorization|cookies?|set_cookie|sig)$"
 )
 # Names that also introduce counts, cursors and prose, so the value must look secret.
@@ -160,6 +162,11 @@ def _field(name):
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower().replace("-", "_")
 
 
+_PATH_STARTS = ("/", "~", ".", "$", "`")
+_MORE = re.compile(r"[ \t]+\S")
+_DRIVE = re.compile(r"[A-Za-z]:[\\/]")
+# Ends the text before a "pwd" that is part of a longer name, such as db_pwd.
+_PREFIX = re.compile(r"[A-Za-z0-9][_-]?(?<![Oo][Ll][Dd])(?<![Oo][Ll][Dd]_)\Z")
 _NOT_SECRETS = frozenset(("none", "null", "true", "false", "''", '""'))
 _AUTH_SCHEME = re.compile(
     r"""(?:bearer|basic|digest|token|apikey)[ \t]+(?:\\?["'])?(?P<v>[^\s"',;]+)""", re.I
@@ -213,7 +220,7 @@ def _plain(value):
 
 _NAMES = (
     r"(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|token|secret|password|passwd"
-    r"|private[_-]?key)"
+    r"|passphrase|pwd|private[_-]?key)"
 )
 _FLAG = r"""--(?:[a-z0-9]{1,32}[-_]){0,4}(?P<n>""" + _NAMES + r""")"""
 _PLURAL_NAMES = r"""(?:""" + _NAMES + r"""|credential)s?"""
@@ -228,10 +235,17 @@ _PATTERNS = tuple(
             r"(?P<v>-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|\Z))",
             re.S,
         ),
+        # Words follow one another, so _apply() takes the rest of the line, and
+        # this runs before the key patterns can cut one word out.
+        (
+            "passphrase",
+            r"""(?P<n>passphrase)s?[ \t]*(?::=|=|:(?!=))[ \t]*(?=(?P<v>[^\s"'\[{(<]{1,256}))""",
+            re.I,
+        ),
         (
             "header",
             r"""(?P<n>""" + _HEADERS + r""")"""
-            r"""(?:\\?["'])?[ \t]*[:=][ \t]*"""
+            r"""(?:\\?["'])?[ \t]*(?::=|=|:(?!=))[ \t]*"""
             r"""(?:b?(?P<q>\\?["'])(?P<qv>""" + _QUOTED + r"""*)(?P=q)(?!;)"""
             r"""|(?=(?P<v>[^ \t\r\n]{1,%d}(?:[ \t]+[^ \t\r\n]{1,%d})?)))"""
             % (_UNQUOTED_WORD, _UNQUOTED_WORD),
@@ -241,6 +255,8 @@ _PATTERNS = tuple(
         (
             "key_prefix",
             r"(?<![A-Za-z0-9])(?P<v>(?:sk_live_|glpat-|sk-|gh[pousr]_|github_pat_|xox[abposr]-|tskey-|hf_)[A-Za-z0-9_-]{16,}"
+            r"|(?:sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=]{16,}"
+            r"|npm_[A-Za-z0-9]{30,}|pypi-AgE[A-Za-z0-9_-]{16,}"
             r"|A[KS]IA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35})",
             0,
         ),
@@ -250,6 +266,12 @@ _PATTERNS = tuple(
             0,
         ),
         ("url_password", r"""://[^/\s:@"']{0,256}:(?P<v>[^/\s@"']{1,512})(?=@)""", 0),
+        # A token given as the whole user name; "git@host" is too short to match.
+        (
+            "url_userinfo",
+            r"""://(?=[^/?#\s:@"'0-9]{0,512}[0-9])(?P<v>[^/?#\s:@"']{16,512})(?=:?@)""",
+            0,
+        ),
         (
             "assignment",
             r"""(?P<n>""" + _PLURAL_NAMES + r"""|signature|(?<=[?&])(?:sig|key))="""
@@ -258,20 +280,20 @@ _PATTERNS = tuple(
         ),
         (
             "collection",
-            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:\\?["'])?[ \t]*[:=][ \t]*"""
+            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:\\?["'])?[ \t]*(?::=|=|:(?!=))[ \t]*"""
             r"""(?:[\[({][ \t]*){1,4}(?P<v>[^\[\](){}\r\n]+)""",
             re.I,
         ),
         (
             "quoted_assignment",
             r"""(?P<n>""" + _PLURAL_NAMES + r""")"""
-            r"""(?:\\?["'][ \t]*[:=][ \t]*|[ \t]*[:=][ \t]*(?=b?\\?["']))"""
+            r"""(?:\\?["'][ \t]*(?::=|=|:(?!=))[ \t]*|[ \t]*(?::=|=|:(?!=))[ \t]*(?=b?\\?["']))"""
             r"""b?(?P<q>\\?["'])(?P<v>""" + _QUOTED + r"""+)""",
             re.I,
         ),
         (
             "labelled",
-            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|=[ \t]+)"""
+            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:[ \t]*:=?[ \t]*|[ \t]+=[ \t]*|=[ \t]+)"""
             r"""(?P<v>[^\s"'&:=;,)}<>{\[][^\s"'&;,)}<>{\[]*)""",
             re.I,
         ),
@@ -317,6 +339,11 @@ def _is_secret(pattern, name, value, quoted):
             and (name != "bearer" or _shaped(value))
         )
     name = name.lower()
+    if pattern == "passphrase":
+        return value.lower().rstrip(".,;") not in _NOT_SECRETS
+    # A bare "pwd" is as often the working directory.
+    if name == "pwd" and (value.startswith(_PATH_STARTS) or _DRIVE.match(value)):
+        return False
     if pattern == "header":
         scheme = name.endswith("authorization") and _AUTH_SCHEME.match(value)
         if scheme and scheme["v"].strip(".").lower() not in _SCHEME_WORDS:
@@ -335,7 +362,7 @@ def _is_secret(pattern, name, value, quoted):
     # An identifier after a label is usually what went missing: DATABASE_URL, end_of_file.
     if pattern == "labelled" and re.fullmatch(r"[a-z_]+|[A-Z_]+", value.rstrip(".:!?")):
         return False
-    vague = name.endswith(_VAGUE_FIELDS) or name == "key"
+    vague = name.endswith(_VAGUE_FIELDS) or name in ("key", "pwd")
     # max_tokens=200_000 and "tokens: input=1200" are counts, not tokens.
     if vague and _COUNT.fullmatch(value):
         return False
@@ -426,7 +453,13 @@ class _Cleaner:
             if start < done:
                 continue
             unquoted_header = name == "header" and group == "v"
-            if not _is_secret(name, introduced, match[group], group == "qv"):
+            if introduced.lower() == "pwd":
+                at = match.start("n")
+                if _PREFIX.search(value, max(0, at - 5), at):
+                    introduced = "db_pwd"
+            # "none" or "null" followed by more words is the start of a passphrase.
+            more = name == "passphrase" and _MORE.match(value, end) and value[end - 1] not in ".,;"
+            if not more and not _is_secret(name, introduced, match[group], group == "qv"):
                 # A cookie header is secret wherever in its line the "=" is.
                 if not (unquoted_header and introduced.lower().endswith("cookie")):
                     continue
@@ -441,6 +474,9 @@ class _Cleaner:
                     continue
             if unquoted_header:
                 end = _header_end(introduced.lower(), value, start)
+            elif name == "passphrase":
+                newline = value.find("\n", start)
+                end = len(value) if newline < 0 else newline
             kept += (value[done:start], _REDACTED)
             done = end
             self.patterns.add(name)
@@ -696,20 +732,18 @@ class StreamRedactor:
     The caller bounds the size of each chunk it reads.
 
     :meth:`feed` returns the lines that are safe to store: each complete event,
-    redacted again, followed by an error record the first time this stream's
-    call site and pattern need it. A line that is over ``RECORD_BYTES`` or is
+    redacted again, followed by an error record for each pattern that matched
+    in it. A line that is over ``RECORD_BYTES`` or is
     not an event is replaced by a fixed ``log_rejected`` record. Nothing of an
     unfinished line is returned. The envelope is not validated, and ``service``,
     ``logger``, ``file`` and ``line`` remain the producer's claims; the caller
-    attaches tenancy and workload identity. ``reported`` may be one set shared
-    by several streams.
+    attaches tenancy and workload identity.
     """
 
-    def __init__(self, *, service, environment, component="collector", reported=None):
+    def __init__(self, *, service, environment, component="collector"):
         self._source = _source(service, component, environment)
         self._instance = uuid.uuid4().hex
         self._sequence = 0
-        self._reported = set() if reported is None else reported
         self._buffer = b""
         self._oversized = False
 
@@ -768,10 +802,6 @@ class StreamRedactor:
             number = clean.get("line")
             where["line"] = number if type(number) is int else 0
             for pattern in sorted(cleaner.patterns):
-                site = (_label(clean.get("service")), where["file"], where["line"], pattern)
-                if site in self._reported or len(self._reported) >= _REPORTED_SITES:
-                    continue
-                self._reported.add(site)
                 out.append(
                     self._own(
                         "credential redacted by the collector",
@@ -844,7 +874,6 @@ class JsonHandler(logging.Handler):
         self._sequence = 0
         self.dropped = 0
         self._reported_drops = 0
-        self._reported_sites = set()
         self._queue = deque()
         self._condition = threading.Condition()
         self._writing = False
@@ -954,17 +983,14 @@ class JsonHandler(logging.Handler):
         self._report(record, cleaner.patterns, {k: event[k] for k in CORRELATION & event.keys()})
 
     def _report(self, record, patterns, correlation):
-        """Say where a credential was logged, once per call site and pattern.
+        """Say where a credential was logged, once for each pattern in the record.
 
-        It carries the correlation fields of that first record.
+        It carries the correlation fields of that record.
 
         Built from fixed text and restricted labels and put straight on the
         queue, so it cannot recurse.
         """
         for pattern in sorted(patterns):
-            site = (record.pathname, record.lineno, pattern)
-            if site in self._reported_sites or len(self._reported_sites) >= _REPORTED_SITES:
-                continue
             event = self._event(
                 record.created,
                 "ERROR",
@@ -973,8 +999,7 @@ class JsonHandler(logging.Handler):
                 **{**correlation, "error_code": "log_redacted"},
                 attributes={"pattern": pattern},
             )
-            if self._put(event):
-                self._reported_sites.add(site)
+            self._put(event)
 
     def _put(self, event, force=False):
         line = _serialise(event)
