@@ -16,13 +16,39 @@ end of its line. A short number or count after a token name is left alone. A
 credential in an unknown format, or short and word-like, gets through. Prompts
 and project content are not detected; code must not log them.
 
-A redaction also writes an error record (``error_code`` ``log_redacted``)
-naming the logger, file, line and pattern, never the value, once per call site
-and pattern per process.
+Each redacted record also writes one error record (``error_code``
+``log_redacted``) for each pattern that matched in it, naming the logger, file,
+line and pattern, never the value. A call site that leaks in a loop therefore
+doubles its records or more; both kinds go through the same bounded queue and
+are counted in ``log_records_dropped`` when it is full, so an alert can be
+dropped like any other record.
 
 The collector reads each producer's stream through a :class:`StreamRedactor`,
 which frames on newlines, redacts whole events again and rejects, without
 repeating, anything that is not one.
+
+A host whose log reader can restart, such as a resident pod's, names a Unix
+stream socket instead: :class:`JsonSocketHandler` connects from the writer
+thread and reconnects for as long as the process lives.
+:func:`handler_from_env` picks between the two from the launcher's variables. A
+non-empty ``ANNEALAGE_LOG_FD`` wins, even if it is unusable; otherwise
+``ANNEALAGE_LOG_SOCKET`` is an absolute socket path of at most 107 bytes. Both
+are removed from the environment, so a subprocess gets a log stream only when
+the host passes one to it.
+
+The launcher of a job can also set ``ANNEALAGE_LOG_GENERATION``,
+``ANNEALAGE_LOG_IMAGE_DIGEST`` (``name@sha256:`` and 64 hex digits),
+``ANNEALAGE_LOG_REQUEST_ID`` and ``ANNEALAGE_LOG_TRACEPARENT`` (W3C version
+00, giving ``trace_id`` and ``span_id``). :func:`handler_from_env` removes them
+and puts those that are well formed on every record; a caller's own value wins.
+
+Each socket connection carries whole records from one process, with the same
+``instance`` and a rising ``sequence`` across connections. A write that fails or
+stalls ends the connection. A record the reader has part of is dropped and
+counted; one it has none of is sent on the next connection. Nothing is
+acknowledged, so records a dead reader had not read are lost uncounted and show
+only as a ``sequence`` gap. Records wait in the bounded queue while there is no
+listener, and nothing is spooled to disk.
 
 Logging does not fail the caller or wait for the reader. Records are redacted
 and serialised on the calling thread, at a bounded CPU cost, and written by a
@@ -49,6 +75,8 @@ import logging
 import os
 import pathlib
 import re
+import socket
+import stat
 import sys
 import threading
 import time
@@ -58,6 +86,10 @@ from types import MappingProxyType
 
 __all__ = [
     "JsonHandler",
+    "JsonSocketHandler",
+    "handler_from_env",
+    "LOG_FD",
+    "LOG_SOCKET",
     "StreamRedactor",
     "redact",
     "bind",
@@ -67,6 +99,29 @@ __all__ = [
 ]
 
 SCHEMA_VERSION = 1
+#: The launcher's variables: a descriptor it opened, or a socket to connect to.
+LOG_FD = "ANNEALAGE_LOG_FD"
+LOG_SOCKET = "ANNEALAGE_LOG_SOCKET"
+_SOCKET_PATH_BYTES = 107  # sun_path on Linux, less the NUL
+_NOSIGNAL = getattr(socket, "MSG_NOSIGNAL", 0)
+#: A variable's pattern, and the fields its groups fill.
+_ENV_FIELDS = tuple(
+    (variable, re.compile(pattern), fields)
+    for variable, pattern, fields in (
+        ("ANNEALAGE_LOG_GENERATION", r"([A-Za-z0-9._-]{1,64})", ("generation",)),
+        (
+            "ANNEALAGE_LOG_IMAGE_DIGEST",
+            r"(?=.{1,256}$)([a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64})",
+            ("image_digest",),
+        ),
+        ("ANNEALAGE_LOG_REQUEST_ID", r"([A-Za-z0-9._:-]{1,128})", ("request_id",)),
+        (
+            "ANNEALAGE_LOG_TRACEPARENT",
+            r"00-(?!0{32})([0-9a-f]{32})-(?!0{16})([0-9a-f]{16})-[0-9a-f]{2}",
+            ("trace_id", "span_id"),
+        ),
+    )
+)
 RECORD_BYTES = 16 * 1024
 _STRING_CHARS = 8 * 1024
 _SCAN_CHARS = 64 * 1024
@@ -76,7 +131,6 @@ _DEPTH = 6
 _KEY_CHARS = 128
 _FRAMES = 32
 _EXCEPTIONS = 10
-_REPORTED_SITES = 4096
 # Absent on 3.10.
 _GROUP = getattr(builtins, "BaseExceptionGroup", ())
 
@@ -97,7 +151,7 @@ _NO_MESSAGE = "_jsonlog_no_message"
 
 # Matched against a field name after _field() has normalised it.
 _SECRET_FIELD = re.compile(
-    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|tokens?|secrets?|password|passwd"
+    r"(?:api_?keys?|secret_?access_?key|secret_key|private_?key|tokens?|secrets?|password|passwd|passphrases?|(?<=_)pwd"
     r"|credentials?|signature)$|^(?:authorization|proxy_authorization|cookies?|set_cookie|sig)$"
 )
 # Names that also introduce counts, cursors and prose, so the value must look secret.
@@ -108,6 +162,11 @@ def _field(name):
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower().replace("-", "_")
 
 
+_PATH_STARTS = ("/", "~", ".", "$", "`")
+_MORE = re.compile(r"[ \t]+\S")
+_DRIVE = re.compile(r"[A-Za-z]:[\\/]")
+# Ends the text before a "pwd" that is part of a longer name, such as db_pwd.
+_PREFIX = re.compile(r"[A-Za-z0-9][_-]?(?<![Oo][Ll][Dd])(?<![Oo][Ll][Dd]_)\Z")
 _NOT_SECRETS = frozenset(("none", "null", "true", "false", "''", '""'))
 _AUTH_SCHEME = re.compile(
     r"""(?:bearer|basic|digest|token|apikey)[ \t]+(?:\\?["'])?(?P<v>[^\s"',;]+)""", re.I
@@ -161,7 +220,7 @@ def _plain(value):
 
 _NAMES = (
     r"(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|token|secret|password|passwd"
-    r"|private[_-]?key)"
+    r"|passphrase|pwd|private[_-]?key)"
 )
 _FLAG = r"""--(?:[a-z0-9]{1,32}[-_]){0,4}(?P<n>""" + _NAMES + r""")"""
 _PLURAL_NAMES = r"""(?:""" + _NAMES + r"""|credential)s?"""
@@ -176,10 +235,17 @@ _PATTERNS = tuple(
             r"(?P<v>-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|\Z))",
             re.S,
         ),
+        # Words follow one another, so _apply() takes the rest of the line, and
+        # this runs before the key patterns can cut one word out.
+        (
+            "passphrase",
+            r"""(?P<n>passphrase)s?[ \t]*(?::=|=|:(?!=))[ \t]*(?=(?P<v>[^\s"'\[{(<]{1,256}))""",
+            re.I,
+        ),
         (
             "header",
             r"""(?P<n>""" + _HEADERS + r""")"""
-            r"""(?:\\?["'])?[ \t]*[:=][ \t]*"""
+            r"""(?:\\?["'])?[ \t]*(?::=|=|:(?!=))[ \t]*"""
             r"""(?:b?(?P<q>\\?["'])(?P<qv>""" + _QUOTED + r"""*)(?P=q)(?!;)"""
             r"""|(?=(?P<v>[^ \t\r\n]{1,%d}(?:[ \t]+[^ \t\r\n]{1,%d})?)))"""
             % (_UNQUOTED_WORD, _UNQUOTED_WORD),
@@ -189,6 +255,8 @@ _PATTERNS = tuple(
         (
             "key_prefix",
             r"(?<![A-Za-z0-9])(?P<v>(?:sk_live_|glpat-|sk-|gh[pousr]_|github_pat_|xox[abposr]-|tskey-|hf_)[A-Za-z0-9_-]{16,}"
+            r"|(?:sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/=]{16,}"
+            r"|npm_[A-Za-z0-9]{30,}|pypi-AgE[A-Za-z0-9_-]{16,}"
             r"|A[KS]IA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{35})",
             0,
         ),
@@ -198,6 +266,12 @@ _PATTERNS = tuple(
             0,
         ),
         ("url_password", r"""://[^/\s:@"']{0,256}:(?P<v>[^/\s@"']{1,512})(?=@)""", 0),
+        # A token given as the whole user name; "git@host" is too short to match.
+        (
+            "url_userinfo",
+            r"""://(?=[^/?#\s:@"'0-9]{0,512}[0-9])(?P<v>[^/?#\s:@"']{16,512})(?=:?@)""",
+            0,
+        ),
         (
             "assignment",
             r"""(?P<n>""" + _PLURAL_NAMES + r"""|signature|(?<=[?&])(?:sig|key))="""
@@ -206,20 +280,20 @@ _PATTERNS = tuple(
         ),
         (
             "collection",
-            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:\\?["'])?[ \t]*[:=][ \t]*"""
+            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:\\?["'])?[ \t]*(?::=|=|:(?!=))[ \t]*"""
             r"""(?:[\[({][ \t]*){1,4}(?P<v>[^\[\](){}\r\n]+)""",
             re.I,
         ),
         (
             "quoted_assignment",
             r"""(?P<n>""" + _PLURAL_NAMES + r""")"""
-            r"""(?:\\?["'][ \t]*[:=][ \t]*|[ \t]*[:=][ \t]*(?=b?\\?["']))"""
+            r"""(?:\\?["'][ \t]*(?::=|=|:(?!=))[ \t]*|[ \t]*(?::=|=|:(?!=))[ \t]*(?=b?\\?["']))"""
             r"""b?(?P<q>\\?["'])(?P<v>""" + _QUOTED + r"""+)""",
             re.I,
         ),
         (
             "labelled",
-            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|=[ \t]+)"""
+            r"""(?P<n>""" + _PLURAL_NAMES + r""")(?:[ \t]*:=?[ \t]*|[ \t]+=[ \t]*|=[ \t]+)"""
             r"""(?P<v>[^\s"'&:=;,)}<>{\[][^\s"'&;,)}<>{\[]*)""",
             re.I,
         ),
@@ -265,6 +339,11 @@ def _is_secret(pattern, name, value, quoted):
             and (name != "bearer" or _shaped(value))
         )
     name = name.lower()
+    if pattern == "passphrase":
+        return value.lower().rstrip(".,;") not in _NOT_SECRETS
+    # A bare "pwd" is as often the working directory.
+    if name == "pwd" and (value.startswith(_PATH_STARTS) or _DRIVE.match(value)):
+        return False
     if pattern == "header":
         scheme = name.endswith("authorization") and _AUTH_SCHEME.match(value)
         if scheme and scheme["v"].strip(".").lower() not in _SCHEME_WORDS:
@@ -283,7 +362,7 @@ def _is_secret(pattern, name, value, quoted):
     # An identifier after a label is usually what went missing: DATABASE_URL, end_of_file.
     if pattern == "labelled" and re.fullmatch(r"[a-z_]+|[A-Z_]+", value.rstrip(".:!?")):
         return False
-    vague = name.endswith(_VAGUE_FIELDS) or name == "key"
+    vague = name.endswith(_VAGUE_FIELDS) or name in ("key", "pwd")
     # max_tokens=200_000 and "tokens: input=1200" are counts, not tokens.
     if vague and _COUNT.fullmatch(value):
         return False
@@ -374,7 +453,13 @@ class _Cleaner:
             if start < done:
                 continue
             unquoted_header = name == "header" and group == "v"
-            if not _is_secret(name, introduced, match[group], group == "qv"):
+            if introduced.lower() == "pwd":
+                at = match.start("n")
+                if _PREFIX.search(value, max(0, at - 5), at):
+                    introduced = "db_pwd"
+            # "none" or "null" followed by more words is the start of a passphrase.
+            more = name == "passphrase" and _MORE.match(value, end) and value[end - 1] not in ".,;"
+            if not more and not _is_secret(name, introduced, match[group], group == "qv"):
                 # A cookie header is secret wherever in its line the "=" is.
                 if not (unquoted_header and introduced.lower().endswith("cookie")):
                     continue
@@ -389,6 +474,9 @@ class _Cleaner:
                     continue
             if unquoted_header:
                 end = _header_end(introduced.lower(), value, start)
+            elif name == "passphrase":
+                newline = value.find("\n", start)
+                end = len(value) if newline < 0 else newline
             kept += (value[done:start], _REDACTED)
             done = end
             self.patterns.add(name)
@@ -644,20 +732,18 @@ class StreamRedactor:
     The caller bounds the size of each chunk it reads.
 
     :meth:`feed` returns the lines that are safe to store: each complete event,
-    redacted again, followed by an error record the first time this stream's
-    call site and pattern need it. A line that is over ``RECORD_BYTES`` or is
+    redacted again, followed by an error record for each pattern that matched
+    in it. A line that is over ``RECORD_BYTES`` or is
     not an event is replaced by a fixed ``log_rejected`` record. Nothing of an
     unfinished line is returned. The envelope is not validated, and ``service``,
     ``logger``, ``file`` and ``line`` remain the producer's claims; the caller
-    attaches tenancy and workload identity. ``reported`` may be one set shared
-    by several streams.
+    attaches tenancy and workload identity.
     """
 
-    def __init__(self, *, service, environment, component="collector", reported=None):
+    def __init__(self, *, service, environment, component="collector"):
         self._source = _source(service, component, environment)
         self._instance = uuid.uuid4().hex
         self._sequence = 0
-        self._reported = set() if reported is None else reported
         self._buffer = b""
         self._oversized = False
 
@@ -716,10 +802,6 @@ class StreamRedactor:
             number = clean.get("line")
             where["line"] = number if type(number) is int else 0
             for pattern in sorted(cleaner.patterns):
-                site = (_label(clean.get("service")), where["file"], where["line"], pattern)
-                if site in self._reported or len(self._reported) >= _REPORTED_SITES:
-                    continue
-                self._reported.add(site)
                 out.append(
                     self._own(
                         "credential redacted by the collector",
@@ -762,15 +844,29 @@ class JsonHandler(logging.Handler):
         if unknown:
             raise ValueError(f"not correlation fields: {', '.join(sorted(unknown))}")
         super().__init__()
-        # Our own descriptor: the number the host closes may be reused at once.
-        self._fd = os.dup(fd)
+        self._attach(fd)
         self._source = _source(service, component, environment)
         self._fields = fields
+        # For the records the handler makes itself, which skip _emit's cleaning.
+        cleaned = ((key, _Cleaner().value(value)) for key, value in fields.items())
+        self._fixed = {
+            k: v[:256] if isinstance(v, str) else v
+            for k, v in cleaned
+            if isinstance(v, (str, int, float))
+        }
         self._exception_messages = exception_messages
         self._queue_size = queue_size
         self._flush_timeout = flush_timeout
         self._closed = False
-        self._start()
+        try:
+            self._start()
+        except BaseException:
+            self._release()
+            raise
+
+    def _attach(self, fd):
+        # Our own descriptor: the number the host closes may be reused at once.
+        self._fd = os.dup(fd)
 
     def _start(self):
         self._pid = os.getpid()
@@ -778,11 +874,13 @@ class JsonHandler(logging.Handler):
         self._sequence = 0
         self.dropped = 0
         self._reported_drops = 0
-        self._reported_sites = set()
         self._queue = deque()
         self._condition = threading.Condition()
         self._writing = False
         self._stalled = False
+        self._broken = False  # a part line may be out
+        self._down = False  # no reader to wait for
+        self._retry_now = False  # a flush is waiting
         threading.Thread(target=self._write_loop, name="jsonlog", daemon=True).start()
 
     def handle(self, record):
@@ -827,6 +925,7 @@ class JsonHandler(logging.Handler):
             "logger": _label(record.name, cleaner),
             "file": _label(record.pathname, cleaner),
             "line": record.lineno if isinstance(record.lineno, int) else 0,
+            **self._fixed,
             **more,
         }
         if self.dropped:
@@ -884,17 +983,14 @@ class JsonHandler(logging.Handler):
         self._report(record, cleaner.patterns, {k: event[k] for k in CORRELATION & event.keys()})
 
     def _report(self, record, patterns, correlation):
-        """Say where a credential was logged, once per call site and pattern.
+        """Say where a credential was logged, once for each pattern in the record.
 
-        It carries the correlation fields of that first record.
+        It carries the correlation fields of that record.
 
         Built from fixed text and restricted labels and put straight on the
         queue, so it cannot recurse.
         """
         for pattern in sorted(patterns):
-            site = (record.pathname, record.lineno, pattern)
-            if site in self._reported_sites or len(self._reported_sites) >= _REPORTED_SITES:
-                continue
             event = self._event(
                 record.created,
                 "ERROR",
@@ -903,8 +999,7 @@ class JsonHandler(logging.Handler):
                 **{**correlation, "error_code": "log_redacted"},
                 attributes={"pattern": pattern},
             )
-            if self._put(event):
-                self._reported_sites.add(site)
+            self._put(event)
 
     def _put(self, event, force=False):
         line = _serialise(event)
@@ -918,50 +1013,61 @@ class JsonHandler(logging.Handler):
 
     def _write_loop(self):
         condition, queue = self._condition, self._queue
-        broken = False
         while True:
             with condition:
                 condition.wait_for(lambda: queue or self._closed)
                 if not queue:
-                    os.close(self._fd)
-                    self._fd = None
+                    self._release()
                     return
                 line = queue.popleft()
                 self._writing = True
-            view = memoryview(b"\n" + line if broken else line)
-            try:
-                while view:
-                    try:
-                        view = view[os.write(self._fd, view) :]
-                    except BlockingIOError:
-                        # A non-blocking descriptor; select() fails above 1023.
-                        time.sleep(0.01)
-                broken = False
-            except OSError:
-                # A part line may be out; start the next one on a new line.
-                broken = True
+            if not self._write(line):
                 self.dropped += 1
             with condition:
                 self._writing = self._stalled = False
                 condition.notify_all()
 
-    def flush(self):
-        """Wait for the queue to reach ``fd``, at most ``flush_timeout``."""
-        if self._pid != os.getpid() or self._stalled:
-            return
-        with self._condition:
-            drained = self._condition.wait_for(
-                lambda: not self._queue and not self._writing, self._flush_timeout
-            )
-            # One wait per stall: logging.shutdown() calls flush() and then close().
-            self._stalled = not drained
+    def _write(self, line):
+        view = memoryview(b"\n" + line if self._broken else line)
+        try:
+            while view:
+                try:
+                    view = view[os.write(self._fd, view) :]
+                except BlockingIOError:
+                    # A non-blocking descriptor; select() fails above 1023.
+                    time.sleep(0.01)
+        except OSError:
+            # Start the next one on a new line.
+            self._broken = True
+            return False
+        self._broken = False
+        return True
 
-    def close(self):
-        # A forked child lets go of the parent's pipe so the collector can see its end.
-        if self._pid != os.getpid() and self._fd is not None:
+    def _release(self):
+        if self._fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self._fd)
             self._fd = None
+
+    def flush(self):
+        """Wait for the queue to reach the reader, at most ``flush_timeout``."""
+        if self._pid != os.getpid() or self._stalled:
+            return
+        with self._condition:
+            # Try for the reader again now; one may have come back.
+            self._down, self._retry_now = False, True
+            self._condition.notify_all()
+            self._condition.wait_for(
+                lambda: self._down or (not self._queue and not self._writing), self._flush_timeout
+            )
+            # One wait per stall: logging.shutdown() calls flush() and then close().
+            # Giving up on an absent reader costs nothing, so do try again.
+            self._stalled = not self._down and bool(self._queue or self._writing)
+
+    def close(self):
+        # A forked child lets go of the parent's stream so the collector can see its end.
+        if self._pid != os.getpid():
+            self._release()
         if self._pid == os.getpid() and not self._closed:
             if self.dropped > self._reported_drops:
                 record = logging.makeLogRecord({"name": __name__, "pathname": __file__})
@@ -982,6 +1088,127 @@ class JsonHandler(logging.Handler):
                 self._queue.clear()
                 self._condition.notify_all()
         super().close()
+
+
+class JsonSocketHandler(JsonHandler):
+    """A :class:`JsonHandler` that connects to the Unix stream socket at ``path``.
+
+    Takes the same keyword arguments. ``socket_path`` is what a host passes to a
+    child process, which connects for itself. A write may take
+    ``write_timeout`` seconds before the connection is given up, and connection
+    attempts back off between the two ``retry_delays``.
+    """
+
+    write_timeout = 5.0
+    retry_delays = (0.1, 5.0)
+
+    def _attach(self, path):
+        path = os.fspath(path)
+        if not _usable_path(path):
+            raise ValueError("not an absolute Unix socket path")
+        self.socket_path = path
+        self._sock = None
+
+    def _write(self, line):
+        shortest, longest = self.retry_delays
+        delay = shortest
+        while not self._closed:
+            if self._sock is not None or self._connect():
+                view = memoryview(line)
+                deadline = time.monotonic() + self.write_timeout
+                try:
+                    while view:
+                        try:
+                            view = view[self._sock.send(view, _NOSIGNAL) :]
+                        except BlockingIOError:
+                            if self._closed or time.monotonic() > deadline:
+                                raise
+                            time.sleep(0.01)
+                    return True
+                except OSError:
+                    self._release()
+                    if len(view) < len(line):
+                        return False  # the reader discards an unfinished line
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or self._retry_now, delay)
+                hurried, self._retry_now = self._retry_now, False
+            delay = shortest if hurried else min(delay * 2, longest)
+        return False
+
+    def _connect(self):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            # Fails at once, rather than waiting, when the backlog is full.
+            sock.setblocking(False)
+            sock.connect(self.socket_path)
+        except OSError as error:
+            if sock is not None:
+                sock.close()
+            # A full backlog is a busy reader, which flush() waits for.
+            if not isinstance(error, BlockingIOError):
+                with self._condition:
+                    self._down = True
+                    self._condition.notify_all()
+            return False
+        self._sock, self._down = sock, False
+        return True
+
+    def _release(self):
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
+def _usable_path(path):
+    return (
+        isinstance(path, str)
+        and os.path.isabs(path)
+        and "\0" not in path
+        and len(os.fsencode(path)) <= _SOCKET_PATH_BYTES
+    )
+
+
+def handler_from_env(environ=None, *, service, component, **kwargs):
+    """The handler for the launcher's log stream, or None to leave logging off.
+
+    ``environ`` is a mutable mapping, ``os.environ`` by default;
+    ``ANNEALAGE_LOG_FD`` and ``ANNEALAGE_LOG_SOCKET`` are removed from it. The
+    descriptor must be a pipe or socket above stderr, and is made
+    non-inheritable. ``environment`` defaults to ``ANNEALAGE_LOG_ENVIRONMENT``,
+    and other keyword arguments go to the handler. The job's generation, image
+    digest, request and trace variables are removed too; a malformed one is
+    ignored.
+    """
+    if environ is None:
+        environ = os.environ
+    number = environ.pop(LOG_FD, "")
+    path = environ.pop(LOG_SOCKET, "")
+    for variable, pattern, fields in _ENV_FIELDS:
+        match = pattern.fullmatch(environ.pop(variable, ""))
+        # trace_id and span_id go together, so a caller's one keeps both out.
+        if match and not any(field in kwargs for field in fields):
+            for field, value in zip(fields, match.groups(), strict=True):
+                kwargs[field] = value
+    kwargs.setdefault("environment", environ.get("ANNEALAGE_LOG_ENVIRONMENT") or "unknown")
+    kwargs.update(service=service, component=component)
+    try:
+        if number:
+            if (
+                not (number.isascii() and number.isdigit() and len(number) <= 10)
+                or int(number) <= 2
+            ):
+                return None
+            fd = int(number)
+            mode = os.fstat(fd).st_mode
+            if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+                return None
+            os.set_inheritable(fd, False)
+            return JsonHandler(fd, **kwargs)
+        return JsonSocketHandler(path, **kwargs) if _usable_path(path) else None
+    except (OSError, OverflowError, RuntimeError):  # no spare descriptor or thread
+        return None
 
 
 def install_hooks(logger, loop=None):

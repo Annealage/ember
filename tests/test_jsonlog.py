@@ -143,15 +143,33 @@ def test_nothing_secret_reaches_the_sink_by_any_route():
     assert set(events[0]["error"][0]["stack"][0]) == {"file", "line", "function"}
 
 
-def test_redaction_is_reported_once_per_call_site():
+def test_every_redacted_record_is_reported_once_for_each_pattern():
     sink = Sink()
     for _ in range(3):
-        sink.logger.info("Authorization: %s", SECRET)
-    reports = [e for e in sink.events() if e.get("error_code") == "log_redacted"]
-    assert len(reports) == 1
-    assert reports[0]["file"].endswith("test_jsonlog.py") and reports[0]["attributes"] == {
-        "pattern": "header"
-    }
+        sink.logger.info("password=%s sent as Bearer %s", SECRET, SECRET)
+    events = sink.events()
+    assert SECRET.encode() not in sink.raw
+    reports = [e for e in events if e.get("error_code") == "log_redacted"]
+    assert [e["attributes"] for e in reports] == [
+        {"pattern": "assignment"},
+        {"pattern": "bearer"},
+    ] * 3
+    assert all(e["file"].endswith("test_jsonlog.py") for e in reports)
+
+
+def test_alerts_that_do_not_fit_the_queue_are_counted():
+    sink = Sink(queue_size=5)
+    for _ in range(100):
+        sink.logger.info("password=%s " + "x" * 4000, SECRET)
+    sink.reader.start()
+    sink.handler.flush()
+    sink.handler.close()
+    os.close(sink.write)
+    sink.reader.join(5)
+    events = [json.loads(line) for line in sink.raw.splitlines()]
+    assert events[-1]["error_code"] == "log_dropped"
+    # 100 records, their 100 alerts and the drop report: each written or counted.
+    assert len(events) + events[-1]["log_records_dropped"] == events[-1]["sequence"] == 201
 
 
 def test_extra_and_context_cannot_replace_the_envelope():
@@ -354,7 +372,7 @@ def test_short_word_like_credential_in_explicit_context_is_redacted(value):
     assert b"abc" not in line and json.loads(report)["error_code"] == "log_redacted"
 
 
-def test_collector_redacts_reassembled_frames_and_reports_once():
+def test_collector_redacts_reassembled_frames_and_reports_each():
     event = {
         "message": f"Bearer {SECRET}",
         "service": "trace",
@@ -367,7 +385,7 @@ def test_collector_redacts_reassembled_frames_and_reports_once():
     out = stream.feed(data[:20]) + stream.feed(data[20:] + b"\n" + data)
     assert SECRET.encode() not in b"".join(out)
     events = [json.loads(line) for line in out]
-    assert [e.get("error_code") for e in events] == [None, "log_redacted", None]
+    assert [e.get("error_code") for e in events] == [None, "log_redacted"] * 2
     assert (events[1]["producer_service"], events[1]["file"], events[1]["line"]) == (
         "trace",
         "f.py",
@@ -683,3 +701,74 @@ def test_large_structures_are_not_walked_to_decide_on_redaction():
 @pytest.mark.parametrize("text", ["token=12345678901234567890", "--token 12345678901234567890"])
 def test_long_numeric_token_is_redacted(text):
     assert "1234567890" not in jsonlog.redact(text)[0]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "password := hunter2horse",
+        'password := "hunter2 horse"',
+        "password:=hunter2horse",
+        "passphrase: correct horse battery",
+        "passphrase=correct horse battery",
+        "old passphrase := correct horse battery",
+        "cookie := theme=dark; session=S3cretPassw0rd99",
+        'passphrase: "correct horse battery"',
+        "db_pwd=S3cretPassw0rd99",
+        "db_pwd=/S3cretPassw0rd99",
+        "DB_PWD: ~S3cretPassw0rd99",
+        "connect --db-pwd /S3cretPassw0rd99",
+        "passphrase: true horse staple",
+        "passphrase: sk-abcdefghijklmnopqrstuv horse staple",
+        "pwd: S3cretPassw0rd99",
+        "connect --db-pwd S3cretPassw0rd99",
+        "key sk_test_" + "4eC39HqLyjWZpT1234567890 rejected",
+        "rk_live_" + "4eC39HqLyjWZpT1234567890",
+        "rk_test_" + "4eC39HqLyjWZpT1234567890",
+        "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLa+Sw/4=",
+        "npm_abcdefghij0123456789abcdefghij012345",
+        "pypi-AgEIcHlwaS5vcmcCJDU5ZjcxNzU0",
+        "cloning https://a1b2c3d4e5f6a7b8c9d0@example.com/org/repo.git",
+        "cloning https://a1b2c3d4e5f6a7b8c9d0:@example.com/org/repo.git",
+        {"passphrase": "correct horse battery"},
+        {"db_pwd": "S3cretPassw0rd99"},
+    ],
+)
+def test_more_credential_forms_are_redacted(value):
+    clean, patterns = jsonlog.redact(value)
+    text = json.dumps(clean)
+    for secret in ("hunter2", "horse", "S3cret", "4eC39", "MfKQ", "ghij0123", "HlwaS5", "a1b2c3"):
+        assert secret not in text
+    assert patterns and jsonlog.redact(clean) == (clean, frozenset())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "git@example.com:org/repo.git",
+        "ssh://git@example.com/org/repo.git",
+        "https://deployment-service-account@example.com/",
+        "pwd: /home/x",
+        "PWD=/home/x/project2 OLDPWD=~/src",
+        "pwd := ./build/Out1",
+        "PWD=C:\\Users\\Me2 pwd=build pwd=.. pwd=$HOME/src",
+        "OLD_PWD=/home/x/project2",
+        "https://example.com?email=bob1@example.com",
+        "rk_test_something_or_other_name whsec_configuration_missing_value",
+        "pypi-Agent-something-long-name-here",
+        "max_tokens=4096",
+        "max_tokens := 4096",
+        "missing Authorization: header",
+        "passphrase: none",
+        "Enter passphrase:",
+        "npm_config_registry_url_for_this_project",
+        {"pwd": "/home/x"},
+    ],
+)
+def test_ordinary_text_like_a_credential_form_is_kept(value):
+    assert jsonlog.redact(value) == (value, frozenset())
+
+
+def test_redacting_a_passphrase_stops_at_the_end_of_its_line():
+    clean, _ = jsonlog.redact("passphrase: none, passphrase: correct horse\nstatus: 500")
+    assert clean == "passphrase: none, passphrase: [redacted]\nstatus: 500"
