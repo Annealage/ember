@@ -173,6 +173,8 @@ _ALREADY = re.compile(
 # A value redacted already, perhaps still inside the brackets around it.
 _PLACEHOLDER = re.compile(r"[\[({]{0,4}" + re.escape(_REDACTED))
 _ESCAPED_QUOTE = re.compile(r"""\\["']""")
+# All that may follow a header's quoted value without being more of the header.
+_CLOSERS = re.compile(r"[ \t\r)\]}.,;]*(?![^\n])")
 _PATH_STARTS = ("/", "~", ".", "$", "`")
 _MORE = re.compile(r"[ \t]+\S")
 _DRIVE = re.compile(r"[A-Za-z]:[\\/]")
@@ -592,6 +594,14 @@ class _Cleaner:
                 bool(groups.get("t"))
                 and not value.startswith(groups["q"] * 3, end)
                 and not _cut_placeholder(value[start:end])
+            )
+            # "Cookie: b'first' second": a header written as a line goes on past
+            # its quotes. A quoted name is a dict or JSON entry, which does not.
+            ambiguous = ambiguous or (
+                name == "header"
+                and group == "qv"
+                and value[match.end("n")] not in "\"'\\"
+                and not _CLOSERS.match(value, end + len(groups["q"]))
             )
             if ambiguous:
                 newline = value.find("\n", end)

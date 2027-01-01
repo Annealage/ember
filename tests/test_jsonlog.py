@@ -1063,3 +1063,26 @@ def test_an_unclosed_triple_quote_does_not_expose_a_later_credential():
     clean, _ = jsonlog.redact(f'password: """secret: "{SECRET}">')
     assert SECRET not in clean
     assert jsonlog.redact(clean) == (clean, frozenset())
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "Cookie: b'first' {}",
+        'Set-Cookie: "first" {}',
+        "X-Api-Key: b'first' {}",
+        "Authorization: 'first', {}",
+        "Cookie: '' {}",
+    ],
+)
+def test_text_after_a_quoted_header_value_goes_with_it(form):
+    sink = Sink()
+    sink.logger.info("%s", form.format(SECRET) + "\nstatus: 500")
+    record, report = sink.events()
+    assert SECRET.encode() not in sink.raw and record["message"].endswith("\nstatus: 500")
+    assert len(_stream().feed(sink.raw)) == 2
+
+
+def test_a_quoted_header_entry_keeps_the_entries_after_it():
+    clean, _ = jsonlog.redact(f"{{'Cookie': '{SECRET}', 'status': 500}}")
+    assert clean == "{'Cookie': '[redacted]', 'status': 500}"
